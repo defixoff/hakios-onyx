@@ -1,0 +1,14 @@
+# drivers/gpu/conf: the GPU.
+# CONFIG_HAKIOS_<NAME>=y in a defconfig builds a driver into the kernel; "standard" files are always built.
+# tools/hakios-config.py reads this file; docs/drivers-config.md says what each word means and how it reaches XNU.
+
+standard iokit/Kernel/hakios.gpu.cpp iokitcpp
+	help    HakiosGPU, the IOKit service Mesa, Metal and the window server draw through (gpu=1, adreno_keep=1; docs/reference/metal.md)
+
+driver ADRENO
+	file    bsd/dev/hakios.adreno.c
+	help    the Adreno 642L of the SC7280 woken step by step (adreno=N), with HakiosGPU support (gpu=1, adreno_keep=1; docs/reference/metal.md). Needs the GPU's firmware from the phone (fw-gpu/)
+
+driver ONYX_ADRENO
+	file    bsd/dev/hakios.onyx_adreno.c
+	help    the Adreno 825 (gen8_6_0) of SM8735 (onyx) woken step by step (adreno=N), with HakiosGPU support (gpu=1, adreno_keep=1). Needs fw/gen80600_gmu.bin, gen80000_sqe.fw, gen80000_aqe.fw, gen80000_zap.mbn (fw-gpu/)
