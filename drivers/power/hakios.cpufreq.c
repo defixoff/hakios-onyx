@@ -455,25 +455,37 @@ rsc_phys(void)
 static uint32_t
 rsc_active_tcs(void)
 {
-	/* SM8735 apps_rsc drv-2 qcom,tcs-config: 3 wake (0..2), 2 active (3..4), 2 sleep (5..6), 1 fast (7). */
-	uint32_t tcs = is_sm8735() ? 3u : 0u;
+	/* Active TCS 0 is first in apps_rsc drv-2 (matches hakios.goodix.c on both SC7280 and SM8735). */
+	uint32_t tcs = 0u;
 
 	PE_parse_boot_argn("ddr_tcs", &tcs, sizeof(tcs));
 	return tcs;
 }
 
+static bool ddr_rsc_v3;
+#define RSC_DRV_ID                      0x00
+#define TCS_WAIT_FOR_COMPLETION         (ddr_rsc_v3 ? 0x20 : 0x10)
+#define TCS_CONTROL                     (ddr_rsc_v3 ? 0x24 : 0x14)
+#define TCS_STATUS                      (ddr_rsc_v3 ? 0x28 : 0x18)
+#define TCS_CMD_ENABLE                  (ddr_rsc_v3 ? 0x2c : 0x1c)
+#define TCS_CMD_MSGID(n)                (ddr_rsc_v3 ? 0x34 + 24 * (n) : 0x30 + 20 * (n))
+#define TCS_CMD_ADDR(n)                 (ddr_rsc_v3 ? 0x38 + 24 * (n) : 0x34 + 20 * (n))
+#define TCS_CMD_DATA(n)                 (ddr_rsc_v3 ? 0x3c + 24 * (n) : 0x38 + 20 * (n))
+
 static void
 ddr_slots(void)
 {
 	vm_offset_t rsc = ml_io_map(rsc_phys(), RSC_SIZE);
+	uint32_t ver = (*(volatile uint32_t *)(rsc + RSC_DRV_ID) >> 16) & 0xff;
+	ddr_rsc_v3 = ver >= 3;
 
 	for (unsigned t = 0; t < RSC_TCS_COUNT; t++) {
-		uint32_t enabled = *(volatile uint32_t *)(rsc + RSC_TCS(t, 0x1c));
+		uint32_t enabled = *(volatile uint32_t *)(rsc + RSC_TCS(t, TCS_CMD_ENABLE));
 
 		for (unsigned c = 0; c < RSC_CMDS; c++) {
-			uint32_t msgid = *(volatile uint32_t *)(rsc + RSC_TCS(t, 0x30 + 20 * c));
-			uint32_t address = *(volatile uint32_t *)(rsc + RSC_TCS(t, 0x34 + 20 * c));
-			uint32_t data = *(volatile uint32_t *)(rsc + RSC_TCS(t, 0x38 + 20 * c));
+			uint32_t msgid = *(volatile uint32_t *)(rsc + RSC_TCS(t, TCS_CMD_MSGID(c)));
+			uint32_t address = *(volatile uint32_t *)(rsc + RSC_TCS(t, TCS_CMD_ADDR(c)));
+			uint32_t data = *(volatile uint32_t *)(rsc + RSC_TCS(t, TCS_CMD_DATA(c)));
 
 			if (address == 0 && data == 0) {
 				continue;
@@ -540,7 +552,7 @@ cmd_db_address(const char *name)
 	return 0;
 }
 
-/* Up to three writes through command slot set 0, and the wait until RPMh has done them (as drivers/input/hakios.goodix.c) */
+/* Up to three writes through active TCS, and the wait until RPMh has done them (as drivers/input/hakios.goodix.c) */
 static bool
 ddr_rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 {
@@ -548,40 +560,40 @@ ddr_rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 	uint32_t irq_enable = *(volatile uint32_t *)DRV_REG(0x00);
 	bool done = false;
 
-	for (int i = 0; (*(volatile uint32_t *)TCS_REG(0x18) & 1) == 0; i++) {
+	for (int i = 0; (*(volatile uint32_t *)TCS_REG(TCS_STATUS) & 1) == 0; i++) {
 		if (i > 2000) {
-			tell("ddr: RPMh: active TCS %u stays busy\n", ddr_tcs);
+			tell("ddr: RPMh: active TCS %u stays busy (RSC v%u)\n", ddr_tcs, ddr_rsc_v3 ? 3u : 2u);
 			return false;
 		}
 		delay_for_interval(100, NSEC_PER_USEC);
 	}
-	*(volatile uint32_t *)TCS_REG(0x14) &= ~(1u << 24);
-	*(volatile uint32_t *)TCS_REG(0x14) &= ~(1u << 16);
+	*(volatile uint32_t *)TCS_REG(TCS_CONTROL) &= ~(1u << 24);
+	*(volatile uint32_t *)TCS_REG(TCS_CONTROL) &= ~(1u << 16);
 	*(volatile uint32_t *)DRV_REG(0x08) = irq_bit;
 	for (unsigned i = 0; i < count; i++) {
-		*(volatile uint32_t *)TCS_REG(0x30 + 20 * i) = 0x10008 | 0x100;        /* a 4-byte write, with a response */
-		*(volatile uint32_t *)TCS_REG(0x34 + 20 * i) = address[i];
-		*(volatile uint32_t *)TCS_REG(0x38 + 20 * i) = data[i];
+		*(volatile uint32_t *)TCS_REG(TCS_CMD_MSGID(i)) = 0x10008 | 0x100;      /* a 4-byte write, with a response */
+		*(volatile uint32_t *)TCS_REG(TCS_CMD_ADDR(i)) = address[i];
+		*(volatile uint32_t *)TCS_REG(TCS_CMD_DATA(i)) = data[i];
 	}
-	*(volatile uint32_t *)TCS_REG(0x10) = (1u << count) - 1;
-	*(volatile uint32_t *)TCS_REG(0x1c) = (1u << count) - 1;
+	*(volatile uint32_t *)TCS_REG(TCS_WAIT_FOR_COMPLETION) = (1u << count) - 1;
+	*(volatile uint32_t *)TCS_REG(TCS_CMD_ENABLE) = (1u << count) - 1;
 	*(volatile uint32_t *)DRV_REG(0x00) = irq_enable | irq_bit;
-	*(volatile uint32_t *)TCS_REG(0x14) = 1u << 16;
-	*(volatile uint32_t *)TCS_REG(0x14) = 1u << 16 | 1u << 24;
+	*(volatile uint32_t *)TCS_REG(TCS_CONTROL) = 1u << 16;
+	*(volatile uint32_t *)TCS_REG(TCS_CONTROL) = 1u << 16 | 1u << 24;
 	for (int i = 0; i < 2000 && !done; i++) {
 		done = (*(volatile uint32_t *)DRV_REG(0x04) & irq_bit) != 0;
 		if (!done) {
 			delay_for_interval(100, NSEC_PER_USEC);
 		}
 	}
-	*(volatile uint32_t *)TCS_REG(0x14) &= ~(1u << 24);
-	*(volatile uint32_t *)TCS_REG(0x14) &= ~(1u << 16);
-	*(volatile uint32_t *)TCS_REG(0x1c) = 0;
-	*(volatile uint32_t *)TCS_REG(0x10) = 0;
+	*(volatile uint32_t *)TCS_REG(TCS_CONTROL) &= ~(1u << 24);
+	*(volatile uint32_t *)TCS_REG(TCS_CONTROL) &= ~(1u << 16);
+	*(volatile uint32_t *)TCS_REG(TCS_CMD_ENABLE) = 0;
+	*(volatile uint32_t *)TCS_REG(TCS_WAIT_FOR_COMPLETION) = 0;
 	*(volatile uint32_t *)DRV_REG(0x08) = irq_bit;
 	*(volatile uint32_t *)DRV_REG(0x00) = irq_enable;
 	if (!done) {
-		tell("ddr: RPMh: no answer to the vote (TCS %u)\n", ddr_tcs);
+		tell("ddr: RPMh: no answer to the vote (TCS %u, RSC v%u)\n", ddr_tcs, ddr_rsc_v3 ? 3u : 2u);
 	}
 	return done;
 }
@@ -610,8 +622,10 @@ ddr_raise(void)
 	}
 	ddr_tcs = rsc_active_tcs();
 	ddr_rsc = ml_io_map(rsc_phys(), RSC_SIZE);
+	ddr_rsc_v3 = ((*(volatile uint32_t *)(ddr_rsc + RSC_DRV_ID) >> 16) & 0xff) >= 3;
 	ddr_voted = ddr_vote(vote);
-	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0, ddr_voted ? "" : ": FAILED");
+	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x) [RSC v%u TCS %u]%s\n", vote, ddr_mc0, ddr_sh0,
+	    ddr_rsc_v3 ? 3u : 2u, ddr_tcs, ddr_voted ? "" : ": FAILED");
 }
 
 /* On the way back to the loader (osfmk/arm64/loader_return.c: loader_return(), whatever the reason; the other processors are stopped) */

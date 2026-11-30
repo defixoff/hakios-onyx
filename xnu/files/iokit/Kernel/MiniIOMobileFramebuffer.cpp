@@ -447,7 +447,7 @@ public:
 	static void beamProbeMain(void * self, wait_result_t result);
 	void beamProbe(void);
 	uint64_t beamNextScan(uint64_t now);
-	void beamWait(const struct RowJob * job, int32_t lastRow);
+	void beamWait(const struct RowJob * job, int32_t firstRow, int32_t lastRow);
 	void beamShareDone(const struct RowJob * job, unsigned share, int32_t firstRow, int32_t lastRow, uint64_t began);
 	/* the scaling shared out (fb_threads): fThreads drawers, the presenter and fThreads - 1 helpers */
 	unsigned        fThreads;
@@ -889,15 +889,53 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			const uint32_t * __restrict column = fColumn + cx0;
 			const uint16_t * __restrict weights = fColumnWeight + cx0;
 			uint32_t * __restrict out = to + cx0;
+			uint32_t n = (uint32_t) (cx1 - cx0);
+			uint32_t i = 0;
 
-			for (uint32_t i = 0, n = (uint32_t) (cx1 - cx0); i < n; i++) {
+			if (n > 0 && (((uintptr_t) out) & 4)) {
+				uint32_t c = column[0], w = weights[0], a = from[c];
+				out[0] = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
+				out++;
+				column++;
+				weights++;
+				n--;
+			}
+			uint64_t * __restrict out64 = (uint64_t *) out;
+			for (; i + 2 <= n; i += 2) {
+				uint32_t c0 = column[i], w0 = weights[i], a0 = from[c0];
+				uint32_t c1 = column[i + 1], w1 = weights[i + 1], a1 = from[c1];
+				uint32_t p0 = w0 == 0 || a0 == from[c0 + 1] ? a0 : blend(a0, from[c0 + 1], w0);
+				uint32_t p1 = w1 == 0 || a1 == from[c1 + 1] ? a1 : blend(a1, from[c1 + 1], w1);
+
+				out64[i >> 1] = (uint64_t) p0 | ((uint64_t) p1 << 32);
+			}
+			for (; i < n; i++) {
 				uint32_t c = column[i], w = weights[i], a = from[c];
 
 				out[i] = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
 			}
 		} else {
-			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = from[fColumn[x]];
+			const uint32_t * __restrict col = fColumn + cx0;
+			uint32_t * __restrict out = to + cx0;
+			uint32_t n = (uint32_t) (cx1 - cx0);
+			uint32_t i = 0;
+
+			if (n > 0 && (((uintptr_t) out) & 4)) {
+				out[0] = from[col[0]];
+				out++;
+				col++;
+				n--;
+			}
+			uint64_t * __restrict out64 = (uint64_t *) out;
+			for (; i + 4 <= n; i += 4) {
+				uint64_t p0 = (uint64_t) from[col[i]] | ((uint64_t) from[col[i + 1]] << 32);
+				uint64_t p1 = (uint64_t) from[col[i + 2]] | ((uint64_t) from[col[i + 3]] << 32);
+
+				out64[i >> 1] = p0;
+				out64[(i >> 1) + 1] = p1;
+			}
+			for (; i < n; i++) {
+				out[i] = from[col[i]];
 			}
 		}
 	}
@@ -931,7 +969,7 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		y0 = job->ry0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
 		y1 = job->ry0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
 		blend = fb->fHelperBlend[index];
-		fb->beamWait(job, y1);
+		fb->beamWait(job, y0, y1);
 		{
 			uint64_t began = mach_absolute_time();
 
@@ -1036,17 +1074,25 @@ IOMobileFramebuffer::beamNextScan(uint64_t now)
 	return scan;
 }
 
-/* fb_beam: a share of the rows that ends at lastRow waits for the scan before the frame's to have passed it. */
+/* fb_beam: a share of the rows [firstRow, lastRow) waits until it can write behind the previous scan without overtaking it. */
 void
-IOMobileFramebuffer::beamWait(const struct RowJob * job, int32_t lastRow)
+IOMobileFramebuffer::beamWait(const struct RowJob * job, int32_t firstRow, int32_t lastRow)
 {
 	if (job->scan != 0) {
 		/* (the lines of the blanking are counted before the first row, as far as one can tell: taken as a margin either way) */
-		uint64_t lines = (uint64_t) lastRow + (fBeamLines - fPanelHeight);
-		uint64_t passed = job->scan - fBeamPeriod + fBeamPeriod * lines / fBeamLines;
+		uint64_t blank = fBeamLines - fPanelHeight;
+		uint64_t tFirst = job->scan - fBeamPeriod + fBeamPeriod * ((uint64_t) firstRow + blank) / fBeamLines;
+		uint64_t tLast = job->scan - fBeamPeriod + fBeamPeriod * ((uint64_t) lastRow + blank) / fBeamLines;
+		/* Lead by half of the average share draw time (never earlier than 25% into the band) so the last share finishes right at vsync. */
+		uint64_t lead = fBeamShare / 2;
+		uint64_t earliest = tFirst + (tLast - tFirst) / 4;
+		uint64_t target = tLast > lead ? tLast - lead : earliest;
+		if (target < earliest) {
+			target = earliest;
+		}
 
-		if (mach_absolute_time() < passed) {
-			clock_delay_until(passed);
+		if (mach_absolute_time() < target) {
+			clock_delay_until(target);
 		}
 	}
 }
@@ -1205,7 +1251,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		int32_t last = job.ry0 + (int32_t) ((int64_t) (job.ry1 - job.ry0) / fThreads);
 		uint64_t wrote;
 
-		beamWait(&job, last);
+		beamWait(&job, job.ry0, last);
 		wrote = mach_absolute_time();
 		drawRows(&job, job.ry0, last, fBlendRow);
 		beamShareDone(&job, 0, job.ry0, last, wrote);
@@ -1397,7 +1443,12 @@ IOMobileFramebuffer::presenter(void)
 				surfaces[layer] = NULL;
 			}
 		}
-		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
+		IOLockLock(fSwapLock);
+		bool idle = (fSwapsWaiting == 0);
+		IOLockUnlock(fSwapLock);
+		if (idle) {
+			MiniIOSurfaceClearKept();       /* only clear kept surfaces when no next frame is queued */
+		}
 	}
 }
 

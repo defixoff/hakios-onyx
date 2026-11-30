@@ -182,8 +182,37 @@ struct hakios_show {
 #define GPU_SUBMIT_CMDS         128
 #define GPU_SUBMIT_BOS          8192
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
-#define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
-#define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again for a submission this long after the last */
+#define GPU_ASK_AGAIN_US        50              /* initial poll interval while waiting for the core */
+#define GPU_ASK_AGAIN_SLOW_US   150             /* poll interval after 2 ms of waiting */
+#define GPU_PUSH_AGAIN_MS       16              /* unchanged-seed IOSurface periodic re-flush interval */
+
+static inline void
+gpuCleanInvalidateRange(const void * start, uint64_t size)
+{
+	uintptr_t line = (uintptr_t) start & ~(uintptr_t) 63;
+	uintptr_t end = (uintptr_t) start + (uintptr_t) size;
+
+	for (; line < end; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line));
+	}
+}
+
+static inline void
+gpuCleanRange(const void * start, uint64_t size)
+{
+	uintptr_t line = (uintptr_t) start & ~(uintptr_t) 63;
+	uintptr_t end = (uintptr_t) start + (uintptr_t) size;
+
+	for (; line < end; line += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (line));
+	}
+}
+
+static inline void
+gpuCacheBarrier(void)
+{
+	__asm__ volatile ("dsb sy" : : : "memory");
+}
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
 static bool gGPUReported;
@@ -202,23 +231,37 @@ static struct {
 static bool
 gpuWait(uint32_t fence, uint64_t milliseconds)
 {
-	uint64_t began = mach_absolute_time(), patience;
+	if (hakios_gpu_done(fence)) {
+		return true;
+	}
+	if (milliseconds == 0 || __atomic_load_n(&gGPUReported, __ATOMIC_RELAXED)) {
+		return false;
+	}
+
+	uint64_t began = mach_absolute_time(), patience, fast_window;
 
 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
-	for (bool waited = false;; waited = true) {
+	nanoseconds_to_absolutetime(2 * NSEC_PER_MSEC, &fast_window);
+	IOLockUnlock(gGPULock);
+	bool done = false;
+	for (;;) {
+		uint64_t elapsed = mach_absolute_time() - began;
+		uint32_t step = elapsed < fast_window ? GPU_ASK_AGAIN_US : GPU_ASK_AGAIN_SLOW_US;
+
+		delay_for_interval(step, NSEC_PER_USEC);
 		if (hakios_gpu_done(fence)) {
-			if (waited) {
-				gGPUStat.waits++;
-				gGPUStat.waiting += mach_absolute_time() - began;
-			}
-			return true;
+			done = true;
+			break;
 		}
-		if (mach_absolute_time() - began >= patience || gGPUReported) {
+		if (mach_absolute_time() - began >= patience || __atomic_load_n(&gGPUReported, __ATOMIC_RELAXED)) {
 			break;                  /* (a GPU that has stopped answering is not waited for again) */
 		}
-		IOLockUnlock(gGPULock);
-		delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
-		IOLockLock(gGPULock);
+	}
+	IOLockLock(gGPULock);
+	if (done) {
+		gGPUStat.waits++;
+		gGPUStat.waiting += mach_absolute_time() - began;
+		return true;
 	}
 	if (milliseconds >= 1000 && !gGPUReported) {
 		gGPUReported = true;
@@ -234,6 +277,9 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 	bool done = true;
 
 	if (fence != 0 && gGPULock != NULL) {
+		if (!hakios_gpu_ready() || hakios_gpu_done(fence)) {
+			return true;
+		}
 		IOLockLock(gGPULock);
 		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
 		IOLockUnlock(gGPULock);
@@ -262,14 +308,20 @@ slowWait(const char * kind, uint64_t began)
 	}
 }
 
-/* How long from now a time of msm's is, in milliseconds; 0: now or past. */
+/* How long from now a time of msm's is, in milliseconds; 0: now or past.
+ * Userspace (hakios-drm) passes CLOCK_MONOTONIC (uptime since XNU boot: calendar - boottime),
+ * whereas mach_continuous_time() includes pre-boot CNTPCT_EL0 time (hundreds of seconds in ABL/xnuloader). */
 static uint64_t
 millisecondsUntil(const struct msm_timespec * when)
 {
-	uint64_t now;
-	int64_t left, end;
+	clock_sec_t cal_sec = 0, boot_sec = 0;
+	clock_nsec_t cal_nsec = 0, boot_nsec = 0;
+	uint64_t now_cont;
+	int64_t now_mono, left, end;
 
-	absolutetime_to_nanoseconds(mach_continuous_time(), &now);
+	if (when->seconds == 0 && when->nanoseconds == 0) {
+		return 0;
+	}
 	/* the seconds are the caller's: a number too big to be nanoseconds is a time far ahead (or far behind), not a wrapped one */
 	if (__builtin_mul_overflow(when->seconds, (int64_t) NSEC_PER_SEC, &end) || __builtin_add_overflow(end, when->nanoseconds, &end)) {
 		return when->seconds > 0 && when->nanoseconds >= 0 ? GPU_PATIENCE_MS : 0;
@@ -277,11 +329,24 @@ millisecondsUntil(const struct msm_timespec * when)
 	if (end <= 0) {
 		return 0;                       /* (the clock's reading is never negative: this is past) */
 	}
-	left = end - (int64_t) now;
+	clock_get_calendar_nanotime(&cal_sec, &cal_nsec);
+	clock_get_boottime_nanotime(&boot_sec, &boot_nsec);
+	now_mono = ((int64_t) cal_sec - (int64_t) boot_sec) * (int64_t) NSEC_PER_SEC + ((int64_t) cal_nsec - (int64_t) boot_nsec);
+	left = end - now_mono;
+	if (left > (int64_t) GPU_PATIENCE_MS * (int64_t) NSEC_PER_MSEC) {
+		/* Caller may have used mach_continuous_time() instead of CLOCK_MONOTONIC */
+		absolutetime_to_nanoseconds(mach_continuous_time(), &now_cont);
+		int64_t left_cont = end - (int64_t) now_cont;
+
+		if (left_cont >= 0 && left_cont <= (int64_t) GPU_PATIENCE_MS * (int64_t) NSEC_PER_MSEC) {
+			left = left_cont;
+		}
+	}
 	if (left <= 0) {
 		return 0;
 	}
-	return (uint64_t) left / NSEC_PER_MSEC > GPU_PATIENCE_MS ? GPU_PATIENCE_MS : (uint64_t) left / NSEC_PER_MSEC;
+	uint64_t ms = ((uint64_t) left + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC;
+	return ms > GPU_PATIENCE_MS ? GPU_PATIENCE_MS : ms;
 }
 
 /*
@@ -411,10 +476,10 @@ struct gpu_kept {
 	uint64_t                        address, size, since;
 	uint32_t                        flags;
 };
-#define GPU_KEPT                48
+#define GPU_KEPT                96
 #define GPU_KEPT_BYTES          (160ull << 20)
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
-#define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
+#define GPU_KEEP_FROM           (16u << 10)     /* bytes: recycle command/staging/texture buffers >= 16 KB */
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
 
 class HakiosGPUUserClient : public IOUserClient
@@ -501,10 +566,9 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 	fBufferBytes -= b->size;
 
 	bool busy = hakios_gpu_ready() && b->fence != 0 && !hakios_gpu_done(b->fence);
-	/* Client-wired pages (gemFromPages or wrapped MiniIOSurface) hold entry->wired_count > 0 in the
-	 * client vm_map. Deferring them to fLeft[] deadlocks mach_vm_deallocate() in vm_map_entry_wait()
-	 * if the client unmaps the backing memory right after closing the GEM handle. Wait & unwire now. */
-	bool must_unwire = b->client || (b->surface != NULL && b->surface->client != NULL);
+	/* Only stall synchronously if pages are wired directly in fTask's vm_map (fallback path when kremap == 0). */
+	bool must_unwire = (b->client && b->kremap == 0) ||
+	    (b->surface != NULL && b->surface->client != NULL && b->surface->clientKRemap == 0);
 
 	if (busy && (must_unwire || fLeftCount == GPU_LEFT)) {
 		busy = !gpuWait(b->fence, 1000);        /* (nowhere to keep it, or client vm_map wiring must drop now) */
@@ -515,6 +579,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 		left->memory = b->memory;
 		left->surface = b->surface;
 		left->client = b->client;
+		left->kremap = b->kremap;
 		left->address = b->address;
 		left->size = b->size;
 		left->fence = b->fence;
@@ -663,11 +728,19 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 		IOLog("HakiosGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
 		return NULL;
 	}
-	for (uint64_t offset = 0; offset < size && mapped; offset += 4096) {
+	for (uint64_t offset = 0; offset < size && mapped;) {
 		IOByteCount length = 0;
 		addr64_t phys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
 
-		mapped = phys != 0 && hakios_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
+		if (phys == 0 || length < 4096) {
+			mapped = false;
+			break;
+		}
+		uint64_t run = MIN((uint64_t) length, size - offset) & ~4095ULL;
+		for (uint64_t p = 0; p < run && mapped; p += 4096) {
+			mapped = hakios_gpu_map(b->address + offset + p, phys + p, flags & MSM_BO_GPU_READONLY);
+		}
+		offset += run;
 	}
 	hakios_gpu_mapped();
 	if (!mapped) {
@@ -973,9 +1046,16 @@ HakiosGPUUserClient::userBuffer(struct hakios_user_memory * request)
 	b = newBuffer(memory, 0, request->size, request->flags, &request->handle);
 	if (b != NULL) {
 		b->memory = memory;
-		b->kernel = NULL;
+		b->kernel = kremap != 0 ? (uint8_t *) kremap : NULL;
+		b->kremap = kremap;
 		b->client = true;
 		b->seen = true;
+		if ((request->flags & MSM_BO_GPU_READONLY) && b->kernel != NULL) {
+			/* Immutable in client vm_map: clean to PoC once here, never re-flush on submit. */
+			gpuCleanRange(b->kernel, b->size);
+			gpuCacheBarrier();
+			b->pushed = 1;
+		}
 		gGPUStat.surfaces++;
 	}
 	gGPUStat.taking += mach_absolute_time() - began;
@@ -1074,7 +1154,20 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			b->seed = seed;
 			b->pushed = began;
 		} else if (b->client) {
-			/* the client's own pages are ordinary memory: out of the cache every time, by their physical addresses */
+			if ((b->flags & MSM_BO_GPU_READONLY) && b->pushed != 0) {
+				continue;
+			}
+			if (b->kernel != NULL) {
+				if (b->flags & MSM_BO_GPU_READONLY) {
+					gpuCleanRange(b->kernel, b->size);
+					b->pushed = began ? began : 1;
+				} else {
+					gpuCleanInvalidateRange(b->kernel, b->size);
+				}
+				gGPUStat.flushed += b->size;
+				continue;
+			}
+			/* Fallback when kremap failed: flush by physical segments. */
 			for (uint64_t offset = 0; offset < b->size;) {
 				IOByteCount length = 0;
 				addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
@@ -1086,15 +1179,18 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				flush_dcache64(phys, (unsigned) length, TRUE);
 				offset += length;
 			}
+			if (b->flags & MSM_BO_GPU_READONLY) {
+				b->pushed = began ? began : 1;
+			}
 			gGPUStat.flushed += b->size;
 			continue;
 		} else if (!b->seen || !gGPUCached) {
 			continue;
 		}
-		hakios_gpu_to_memory(b->kernel, b->size);
+		gpuCleanInvalidateRange(b->kernel, b->size);
 		gGPUStat.flushed += b->size;
 	}
-	hakios_gpu_to_memory(NULL, 0);                 /* (and what was written last is in memory: a barrier) */
+	gpuCacheBarrier();                             /* one barrier for all flushed buffers */
 	gGPUStat.flushing += mach_absolute_time() - began;
 	gGPUStat.buffers += request->nr_bos;
 	for (uint32_t i = 0; i < request->nr_cmds; i++) {
@@ -1302,14 +1398,21 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	case kMsmGemInfo:
 		ret = gemInfo(&r.gemInfo);
 		break;
-	case kMsmGemCpuPrep:                            /* is the GPU done with a buffer: with all it has been given, here */
+	case kMsmGemCpuPrep:                            /* is the GPU done with this buffer's last submission */
 		waitBegan = mach_absolute_time();
 		IOLockLock(gGPULock);
-		patience = (r.cpuPrep.op & MSM_PREP_NOSYNC) ? 0 : millisecondsUntil(&r.cpuPrep.timeout);
-		if (!gpuWait(hakios_gpu_last(), patience)) {
-			ret = kIOReturnBusy;
-			if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
-				waitOver(&r.cpuPrep.timeout, hakios_gpu_last());
+		b = buffer(r.cpuPrep.handle);
+		{
+			uint32_t target = (b != NULL) ? b->fence : hakios_gpu_last();
+
+			if (target != 0) {
+				patience = (r.cpuPrep.op & MSM_PREP_NOSYNC) ? 0 : millisecondsUntil(&r.cpuPrep.timeout);
+				if (!gpuWait(target, patience)) {
+					ret = kIOReturnBusy;
+					if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
+						waitOver(&r.cpuPrep.timeout, target);
+					}
+				}
 			}
 		}
 		IOLockUnlock(gGPULock);
@@ -1319,6 +1422,16 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		ret = submit(&r.submit);
 		break;
 	case kMsmWaitFence:
+		/* Lock-free fast path for already-completed fences and non-blocking polls (timeout == 0). */
+		if ((int32_t)(r.waitFence.fence - hakios_gpu_last()) <= 0) {
+			if (hakios_gpu_done(r.waitFence.fence)) {
+				break;
+			}
+			if (r.waitFence.timeout.seconds == 0 && r.waitFence.timeout.nanoseconds == 0) {
+				ret = kIOReturnTimeout;
+				break;
+			}
+		}
 		waitBegan = mach_absolute_time();
 		IOLockLock(gGPULock);
 		/* a fence that was never issued is never done: refuse it, so that waiting for it cannot make gpuWait() declare the GPU dead for every client */
@@ -1330,7 +1443,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		patience = millisecondsUntil(&r.waitFence.timeout);
 		if (!gpuWait(r.waitFence.fence, patience)) {
 			ret = kIOReturnTimeout;
-			if (patience == 0) {
+			if (patience == 0 && (r.waitFence.timeout.seconds != 0 || r.waitFence.timeout.nanoseconds != 0)) {
 				waitOver(&r.waitFence.timeout, r.waitFence.fence);
 			}
 		}
