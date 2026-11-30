@@ -1,5 +1,7 @@
 # HakiOS — Xiaomi Redmi Turbo 4 Pro / POCO F7 (`onyx`, SM8735)
 
+English · [Русский](README.ru.md)
+
 **iOS 16.5 (Apple's open-source Darwin / XNU 8796.121.2) running natively on Xiaomi Redmi Turbo 4 Pro / POCO F7 (`onyx`, Qualcomm SM8735, Adreno 825)** — 100% RAM-only via `fastboot boot`, nothing is flashed to the phone, and a reboot returns cleanly to Android.
 
 ## Onyx Port Highlights (verified on live hardware, 2026-11-30)
@@ -37,8 +39,6 @@ fastboot oem run
 ---
 
 # HakiOS
-
-English · [中文](README.zh.md) · [Українська](README.uk.md)
 
 **Apple's open-source Darwin kernel (XNU, xnu-8796.121.2) on Android phones**, the way Android is Linux on phones: a boot loader of its
 own, drivers of its own, a configuration system and a version of its own. The same kernel runs in QEMU with nothing of Apple's and
