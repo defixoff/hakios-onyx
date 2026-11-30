@@ -1701,13 +1701,22 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 	*last_seq = seq;
 	*seq_init = true;
 
+	int32_t hold_thresh = (thresh * 60) / 100;
+	if (hold_thresh < 40) hold_thresh = 40;
+
+	/* Scan 18x39 mutual-cap diff grid for local 3x3 maxima above hold_thresh. */
+	int16_t cand_val[32];
+	uint8_t cand_x[32], cand_y[32];
+	unsigned ncands = 0;
+
 	for (unsigned y = 0; y < ONYX_NVT_THP_Y; y++) {
 		for (unsigned x = 0; x < ONYX_NVT_THP_X; x++) {
 			int16_t v = onyx_thp_cell(grid, x, y);
 			if (v < min_v) min_v = v;
 			if (v > max_v) max_v = v;
 			if (v > onyx_thp_max_v) onyx_thp_max_v = v;
-			if (v < thresh) {
+			/* Reject corrupted SPI spikes (>12000) and values below hold threshold. */
+			if (v < hold_thresh || v > 12000) {
 				continue;
 			}
 			bool is_peak = true;
@@ -1721,6 +1730,9 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 						continue;
 					}
 					int16_t nb = onyx_thp_cell(grid, (unsigned)nx, (unsigned)ny);
+					if (nb > 12000) {
+						continue;
+					}
 					if (nb > v || (nb == v && (ny < (int)y || (ny == (int)y && nx < (int)x)))) {
 						is_peak = false;
 						break;
@@ -1735,12 +1747,39 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 			if (!is_peak || (nb_max < 25 && nb_sum < 45)) {
 				continue;
 			}
-			if (npeaks < ONYX_NVT_MAX_TOUCHES) {
-				peak_x[npeaks] = (uint8_t)x;
-				peak_y[npeaks] = (uint8_t)y;
-				peak_val[npeaks] = v;
-				npeaks++;
+			if (ncands < 32) {
+				cand_x[ncands] = (uint8_t)x;
+				cand_y[ncands] = (uint8_t)y;
+				cand_val[ncands] = v;
+				ncands++;
 			}
+		}
+	}
+	/* Sort candidates strongest-first and apply 5x5 non-maximum suppression so a wide thumb never splits into two ghost touches. */
+	for (unsigned i = 0; i < ncands; i++) {
+		for (unsigned j = i + 1; j < ncands; j++) {
+			if (cand_val[j] > cand_val[i]) {
+				int16_t tv = cand_val[i]; cand_val[i] = cand_val[j]; cand_val[j] = tv;
+				uint8_t tx = cand_x[i]; cand_x[i] = cand_x[j]; cand_x[j] = tx;
+				uint8_t ty = cand_y[i]; cand_y[i] = cand_y[j]; cand_y[j] = ty;
+			}
+		}
+	}
+	for (unsigned i = 0; i < ncands && npeaks < ONYX_NVT_MAX_TOUCHES; i++) {
+		bool suppressed = false;
+		for (unsigned j = 0; j < npeaks; j++) {
+			int dx = (int)cand_x[i] - (int)peak_x[j];
+			int dy = (int)cand_y[i] - (int)peak_y[j];
+			if (dx >= -2 && dx <= 2 && dy >= -2 && dy <= 2) {
+				suppressed = true;
+				break;
+			}
+		}
+		if (!suppressed) {
+			peak_x[npeaks] = cand_x[i];
+			peak_y[npeaks] = cand_y[i];
+			peak_val[npeaks] = cand_val[i];
+			npeaks++;
 		}
 	}
 	if (onyx_touch_dump && (*touches_seen < 6) && npeaks > 0) {
@@ -1757,7 +1796,7 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 					continue;
 				}
 				int16_t w = onyx_thp_cell(grid, (unsigned)nx, (unsigned)ny);
-				if (w > 15) {
+				if (w > 20 && w <= 12000) {
 					wsum += w;
 					wx += (int64_t)w * nx;
 					wy += (int64_t)w * ny;
@@ -1769,8 +1808,9 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 			wx = peak_x[i];
 			wy = peak_y[i];
 		}
-		int64_t sx = (wx * 65535) / ((int64_t)(ONYX_NVT_THP_X - 1) * wsum);
-		int64_t sy = (wy * 65535) / ((int64_t)(ONYX_NVT_THP_Y - 1) * wsum);
+		/* Map cell centers (centroid + 0.5) / N across [0..65535] so touch coordinates align accurately with the display. */
+		int64_t sx = ((2 * wx + wsum) * 65535) / (2 * (int64_t)ONYX_NVT_THP_X * wsum);
+		int64_t sy = ((2 * wy + wsum) * 65535) / (2 * (int64_t)ONYX_NVT_THP_Y * wsum);
 		new_x[i] = sx < 0 ? 0 : (sx > 65535 ? 65535U : (uint32_t)sx);
 		new_y[i] = sy < 0 ? 0 : (sy > 65535 ? 65535U : (uint32_t)sy);
 	}
@@ -1778,7 +1818,7 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 	for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
 		onyx_contact[id].seen = false;
 	}
-	/* Match active contacts to nearest detected peaks for stable slot IDs. */
+	/* Match active contacts to nearest detected peaks for stable slot IDs (hysteresis: hold_thresh keeps them alive). */
 	for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
 		if (!onyx_contact[id].down) {
 			continue;
@@ -1801,7 +1841,12 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 			unsigned bi = (unsigned)best;
 			used[bi] = true;
 			onyx_contact[id].seen = true;
-			if (onyx_contact[id].x != new_x[bi] || onyx_contact[id].y != new_y[bi]) {
+			int64_t mdx = (int64_t)new_x[bi] - (int64_t)onyx_contact[id].x;
+			int64_t mdy = (int64_t)new_y[bi] - (int64_t)onyx_contact[id].y;
+			if (mdx < 0) mdx = -mdx;
+			if (mdy < 0) mdy = -mdy;
+			/* Small deadzone (~0.7 px) prevents stationary finger jitter from cancelling iOS taps. */
+			if (mdx + mdy >= 45) {
 				if (onyx_touch_dump && (*touches_seen < 24) && ((*touches_seen % 4) == 0)) {
 					printf("onyx-touch: thp MOVE id=%u cell=(%u,%u) val=%d norm=(%u,%u)\n",
 					    id, peak_x[bi], peak_y[bi], peak_val[bi], new_x[bi], new_y[bi]);
@@ -1813,8 +1858,9 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 			(*touches_seen)++;
 		}
 	}
+	/* New contacts require the full down threshold (thresh) to avoid hover/noise ghost taps. */
 	for (unsigned i = 0; i < npeaks; i++) {
-		if (used[i]) {
+		if (used[i] || peak_val[i] < thresh) {
 			continue;
 		}
 		for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
@@ -1860,7 +1906,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 {
 	static uint8_t thp_pkt[ONYX_NVT_THP_FRAME_BYTES + 2];
 	uint32_t poll_us = default_poll_us, touches = 0, reads = 0, polls = 0;
-	int32_t thresh = 80;
+	int32_t thresh = 130;
 	uint64_t before = 0;
 	uint8_t report[ONYX_NVT_REPORT];
 	uint16_t last_seq = 0;
@@ -1873,7 +1919,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 	}
 	PE_parse_boot_argn("touch_thp_thresh", &thresh, sizeof(thresh));
 	if (thresh < 20 || thresh > 5000) {
-		thresh = 80;
+		thresh = 130;
 	}
 	PE_parse_boot_argn("touch_max_x", &onyx_max_x, sizeof(onyx_max_x));
 	PE_parse_boot_argn("touch_max_y", &onyx_max_y, sizeof(onyx_max_y));
@@ -1955,7 +2001,7 @@ onyx_touch_run(void)
 	onyx_gpio_configure(ONYX_PIN_CS, ONYX_PIN_FUNCTION_SPI, ONYX_PULL_NONE, false);
 	onyx_spi_transfer = onyx_geni_transfer;
 	onyx_nvt_probe(false);
-	onyx_touch_poll_loop(8000);
+	onyx_touch_poll_loop(4000);
 }
 
 /* Direct GPIO SPI transport: avoids GPI-only SE4 and SMMU while preserving display TE/vsync. */
@@ -1973,7 +2019,7 @@ onyx_touch_bitbang_run(void)
 	onyx_spi_transfer = onyx_bitbang_transfer;
 	PE_parse_boot_argn("onyx_touch_reset", &reset, sizeof(reset));
 	onyx_nvt_probe(reset == 1);
-	onyx_touch_poll_loop(8000);
+	onyx_touch_poll_loop(4000);
 }
 
 /* Staged GPI/SMMU transport for QUP1 SE4. */
@@ -2039,7 +2085,7 @@ onyx_touch_gpi_run(void)
 	onyx_spi_transfer = onyx_gpi_transfer;
 	PE_parse_boot_argn("onyx_touch_reset", &reset, sizeof(reset));
 	onyx_nvt_probe(reset == 1);
-	onyx_touch_poll_loop(8000);
+	onyx_touch_poll_loop(4000);
 }
 
 static void
