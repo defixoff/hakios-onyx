@@ -507,9 +507,9 @@ step_clocks(void)
 		return false;
 	}
 
-	announce("in gpucc: set gmu_clk_src to 200 MHz (gpll0_div/1.5) and hub_clk_src to 200 MHz (gpll0/3)");
+	announce("in gpucc: set gmu_clk_src to 200 MHz (gpll0_div/1.5) and hub_clk_src to 300 MHz (gpll0/2)");
 	if (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||
-	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0(6))) {
+	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0(4))) {
 		return false;
 	}
 
@@ -1757,7 +1757,7 @@ step_core_power(void)
 	};
 	static uint32_t perf_tbl[64];
 	static struct hfi_bw_table bw;
-	uint32_t core_start[2] = { 0, 0 }, start[1] = { 0 }, vote[4] = { 0, 1, 5, HFI_NO_INDEX };
+	uint32_t core_start[2] = { 0, 0 }, start[1] = { 0 }, vote[4] = { 0, 1, 5, 1 };
 	uint32_t granted = 0, speed = 0;
 	uint16_t gfx[16], cx[16], mx[16], gmxc[16], gbx[16];
 	unsigned gfx_levels = 0, cx_levels = 0, mx_levels = 0, gmxc_levels = 0, gbx_levels = 0;
@@ -1820,13 +1820,16 @@ step_core_power(void)
 	perf_tbl[idx++] = cx1;
 	perf_tbl[idx++] = 200000;
 
-	bw.levels = 1;
+	bw.levels = 2;
 	bw.ddr_commands = 3;
 	bw.ddr_wait = 7;
 	bw.ddr_address[0] = rpmh_resource("SH0", NULL, NULL);
 	bw.ddr_address[1] = rpmh_resource("MC0", NULL, NULL);
 	bw.ddr_address[2] = rpmh_resource("ACV", NULL, NULL);
 	bw.ddr_data[0][0] = bw.ddr_data[0][1] = bw.ddr_data[0][2] = 0x40000000;
+	bw.ddr_data[1][0] = 0x6fffffff; /* SH0: commit|valid|max(16383,16383) */
+	bw.ddr_data[1][1] = 0x6fffffff; /* MC0: commit|valid|max(16383,16383) */
+	bw.ddr_data[1][2] = 0x60000008; /* ACV: commit|valid|active */
 	bw.cnoc_commands = 1;
 	bw.cnoc_wait = 1;
 	bw.cnoc_address[0] = rpmh_resource("CN0", NULL, NULL);
@@ -2364,7 +2367,8 @@ static uint32_t gpu_timed;
 static uint64_t gpu_ticks;
 static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];
-static uint32_t gpu_exact = 1;
+static uint32_t gpu_exact = 0;
+static uint32_t gpu_smmu_cached = 1;
 uint32_t gpu_log;
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern vm_offset_t pe_arm_get_soc_base_phys(void);
@@ -2529,7 +2533,8 @@ hakios_gpu_address_free(uint64_t address, uint64_t size)
 bool
 hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 {
-	return space_map(&core_space, address, phys, PTE_CORE | (read_only ? PTE_READ_ONLY : 0));
+	return space_map(&core_space, address, phys,
+	    PTE_CORE | (gpu_smmu_cached ? PTE_CACHED : 0) | (read_only ? PTE_READ_ONLY : 0));
 }
 
 void
@@ -2864,6 +2869,7 @@ hakios_adreno_init(void)
 		if (done >= 21 && core_runs) {
 			gpu_reset_state();
 			PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
+			PE_parse_boot_argn("gpu_smmu_cached", &gpu_smmu_cached, sizeof(gpu_smmu_cached));
 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 			gpu_kept = true;
 			quiet = true;

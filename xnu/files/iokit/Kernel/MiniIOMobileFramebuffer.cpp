@@ -920,12 +920,39 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			uint32_t n = (uint32_t) (cx1 - cx0);
 			uint32_t i = 0;
 
-			if (n > 0 && (((uintptr_t) out) & 4)) {
-				out[0] = from[col[0]];
-				out++;
-				col++;
+			if (y + 1 < y1 && (uint32_t) (y + 1) < fPanelHeight) {
+				const uint8_t * nextRow = pixels + (size_t) (sy + (int64_t) (y + 1 - py0) * sh / (py1 - py0)) * stride;
+				__builtin_prefetch(nextRow, 0, 0);
+				__builtin_prefetch(nextRow + 128, 0, 0);
+			}
+			while (n > 0 && (((uintptr_t) out) & 15)) {
+				*out++ = from[*col++];
 				n--;
 			}
+#if defined(__aarch64__)
+			uint64_t * __restrict out64 = (uint64_t *) out;
+			for (; i + 8 <= n; i += 8) {
+				uint64_t p0 = (uint64_t) from[col[i]]     | ((uint64_t) from[col[i + 1]] << 32);
+				uint64_t p1 = (uint64_t) from[col[i + 2]] | ((uint64_t) from[col[i + 3]] << 32);
+				uint64_t p2 = (uint64_t) from[col[i + 4]] | ((uint64_t) from[col[i + 5]] << 32);
+				uint64_t p3 = (uint64_t) from[col[i + 6]] | ((uint64_t) from[col[i + 7]] << 32);
+				uint64_t * dst = out64 + (i >> 1);
+
+				__asm__ volatile (
+				    "stnp %0, %1, [%4]\n\t"
+				    "stnp %2, %3, [%4, #16]"
+				    :
+				    : "r"(p0), "r"(p1), "r"(p2), "r"(p3), "r"(dst)
+				    : "memory");
+			}
+			for (; i + 4 <= n; i += 4) {
+				uint64_t p0 = (uint64_t) from[col[i]]     | ((uint64_t) from[col[i + 1]] << 32);
+				uint64_t p1 = (uint64_t) from[col[i + 2]] | ((uint64_t) from[col[i + 3]] << 32);
+
+				out64[i >> 1] = p0;
+				out64[(i >> 1) + 1] = p1;
+			}
+#else
 			uint64_t * __restrict out64 = (uint64_t *) out;
 			for (; i + 4 <= n; i += 4) {
 				uint64_t p0 = (uint64_t) from[col[i]] | ((uint64_t) from[col[i + 1]] << 32);
@@ -934,6 +961,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				out64[i >> 1] = p0;
 				out64[(i >> 1) + 1] = p1;
 			}
+#endif
 			for (; i < n; i++) {
 				out[i] = from[col[i]];
 			}
@@ -1079,19 +1107,33 @@ void
 IOMobileFramebuffer::beamWait(const struct RowJob * job, int32_t firstRow, int32_t lastRow)
 {
 	if (job->scan != 0) {
+		/*
+		 * In low-latency mode (fb_beam=1, default), never stall presenter() for 5-7 ms waiting
+		 * for the beam to reach lower bands when another frame is already queued or the beam
+		 * has not entered this band yet: only pace a share if the previous scan is actively
+		 * scanning inside [firstRow, lastRow). Use fb_beam=2 for strict full-scan chasing.
+		 */
+		if (gBeam == 1 && __atomic_load_n(&fSwapsWaiting, __ATOMIC_RELAXED) > 0) {
+			return;
+		}
 		/* (the lines of the blanking are counted before the first row, as far as one can tell: taken as a margin either way) */
 		uint64_t blank = fBeamLines - fPanelHeight;
 		uint64_t tFirst = job->scan - fBeamPeriod + fBeamPeriod * ((uint64_t) firstRow + blank) / fBeamLines;
 		uint64_t tLast = job->scan - fBeamPeriod + fBeamPeriod * ((uint64_t) lastRow + blank) / fBeamLines;
-		/* Lead by half of the average share draw time (never earlier than 25% into the band) so the last share finishes right at vsync. */
-		uint64_t lead = fBeamShare / 2;
+		uint64_t now = mach_absolute_time();
+
+		if (gBeam == 1 && (now < tFirst || now >= tLast)) {
+			return;
+		}
+		/* Lead by a full average share draw time so the band finishes right at tLast without overshooting vsync. */
+		uint64_t lead = fBeamShare;
 		uint64_t earliest = tFirst + (tLast - tFirst) / 4;
 		uint64_t target = tLast > lead ? tLast - lead : earliest;
 		if (target < earliest) {
 			target = earliest;
 		}
 
-		if (mach_absolute_time() < target) {
+		if (now < target) {
 			clock_delay_until(target);
 		}
 	}

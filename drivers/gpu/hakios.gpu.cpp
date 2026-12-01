@@ -184,7 +184,8 @@ struct hakios_show {
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_ASK_AGAIN_US        50              /* initial poll interval while waiting for the core */
 #define GPU_ASK_AGAIN_SLOW_US   150             /* poll interval after 2 ms of waiting */
-#define GPU_PUSH_AGAIN_MS       16              /* unchanged-seed IOSurface periodic re-flush interval */
+#define GPU_PUSH_AGAIN_MS       100             /* unchanged-seed / large client BO periodic re-flush interval */
+#define GPU_CLIENT_FAST_BYTES   (64u << 10)     /* small dynamic client BOs (uniforms/rings) always flushed */
 
 static inline void
 gpuCleanInvalidateRange(const void * start, uint64_t size)
@@ -498,6 +499,10 @@ class HakiosGPUUserClient : public IOUserClient
 	uint32_t                fLeftCount;
 	struct gpu_kept         fKept[GPU_KEPT];
 	uint64_t                fKeptBytes;
+	IOLock *                fSubmitLock;
+	struct msm_gem_submit_bo *  fSubmitBos;
+	uint32_t                fSubmitBosCap;
+	struct msm_gem_submit_cmd * fSubmitCmds;
 
 	struct gpu_buffer * buffer(uint32_t handle);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle);
@@ -541,7 +546,12 @@ HakiosGPUUserClient::start(IOService * provider)
 		return false;
 	}
 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
-	return fBuffers != NULL;
+	fSubmitLock = IOLockAlloc();
+	fSubmitCmds = IONew(struct msm_gem_submit_cmd, GPU_SUBMIT_CMDS);
+	if (fBuffers == NULL || fSubmitLock == NULL || fSubmitCmds == NULL) {
+		return false;
+	}
+	return true;
 }
 
 /*
@@ -684,6 +694,19 @@ HakiosGPUUserClient::clientClose(void)
 void
 HakiosGPUUserClient::free(void)
 {
+	if (fSubmitBos != NULL) {
+		IODelete(fSubmitBos, struct msm_gem_submit_bo, fSubmitBosCap);
+		fSubmitBos = NULL;
+		fSubmitBosCap = 0;
+	}
+	if (fSubmitCmds != NULL) {
+		IODelete(fSubmitCmds, struct msm_gem_submit_cmd, GPU_SUBMIT_CMDS);
+		fSubmitCmds = NULL;
+	}
+	if (fSubmitLock != NULL) {
+		IOLockFree(fSubmitLock);
+		fSubmitLock = NULL;
+	}
 	if (fBuffers != NULL) {
 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
 		fBuffers = NULL;
@@ -1114,12 +1137,23 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		IOLog("HakiosGPU: a submission of %u command buffers in %u buffers: not taken\n", request->nr_cmds, request->nr_bos);
 		return kIOReturnBadArgument;
 	}
-	bos = IONew(struct msm_gem_submit_bo, request->nr_bos);
-	cmds = IONew(struct msm_gem_submit_cmd, request->nr_cmds);
-	if (bos == NULL || cmds == NULL) {
-		ret = kIOReturnNoMemory;
-		goto out;
+	IOLockLock(fSubmitLock);
+	if (request->nr_bos > fSubmitBosCap) {
+		uint32_t newCap = request->nr_bos < 2048 ? 2048 : request->nr_bos;
+		struct msm_gem_submit_bo * newBos = IONew(struct msm_gem_submit_bo, newCap);
+
+		if (newBos == NULL) {
+			IOLockUnlock(fSubmitLock);
+			return kIOReturnNoMemory;
+		}
+		if (fSubmitBos != NULL) {
+			IODelete(fSubmitBos, struct msm_gem_submit_bo, fSubmitBosCap);
+		}
+		fSubmitBos = newBos;
+		fSubmitBosCap = newCap;
 	}
+	bos = fSubmitBos;
+	cmds = fSubmitCmds;
 	if (copyin((user_addr_t) request->bos, bos, request->nr_bos * sizeof(*bos)) != 0 ||
 	    copyin((user_addr_t) request->cmds, cmds, request->nr_cmds * sizeof(*cmds)) != 0) {
 		ret = kIOReturnVMError;
@@ -1157,13 +1191,22 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 			if ((b->flags & MSM_BO_GPU_READONLY) && b->pushed != 0) {
 				continue;
 			}
+			/*
+			 * Turnip passes the entire global BO list (~1650 BOs) on every submit.
+			 * Small dynamic client BOs (<= 64 KB, uniforms/staging rings) are always flushed;
+			 * large writable client BOs (textures/assets in malloc heap) are flushed on first
+			 * use, after kMsmGemCpuPrep, or periodically (GPU_PUSH_AGAIN_MS).
+			 */
+			if (b->size > GPU_CLIENT_FAST_BYTES && b->pushed != 0 && began - b->pushed < again) {
+				continue;
+			}
 			if (b->kernel != NULL) {
 				if (b->flags & MSM_BO_GPU_READONLY) {
 					gpuCleanRange(b->kernel, b->size);
-					b->pushed = began ? began : 1;
 				} else {
 					gpuCleanInvalidateRange(b->kernel, b->size);
 				}
+				b->pushed = began ? began : 1;
 				gGPUStat.flushed += b->size;
 				continue;
 			}
@@ -1179,9 +1222,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				flush_dcache64(phys, (unsigned) length, TRUE);
 				offset += length;
 			}
-			if (b->flags & MSM_BO_GPU_READONLY) {
-				b->pushed = began ? began : 1;
-			}
+			b->pushed = began ? began : 1;
 			gGPUStat.flushed += b->size;
 			continue;
 		} else if (!b->seen || !gGPUCached) {
@@ -1290,12 +1331,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	IOLockUnlock(gGPULock);
 	ret = request->fence != 0 ? kIOReturnSuccess : kIOReturnTimeout;
 out:
-	if (bos != NULL) {
-		IODelete(bos, struct msm_gem_submit_bo, request->nr_bos);
-	}
-	if (cmds != NULL) {
-		IODelete(cmds, struct msm_gem_submit_cmd, request->nr_cmds);
-	}
+	IOLockUnlock(fSubmitLock);
 	return ret;
 }
 
@@ -1402,6 +1438,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		waitBegan = mach_absolute_time();
 		IOLockLock(gGPULock);
 		b = buffer(r.cpuPrep.handle);
+		if (b != NULL && b->client && !(b->flags & MSM_BO_GPU_READONLY)) {
+			b->pushed = 0;                  /* CPU may write after cpuPrep: re-flush on next submit */
+		}
 		{
 			uint32_t target = (b != NULL) ? b->fence : hakios_gpu_last();
 

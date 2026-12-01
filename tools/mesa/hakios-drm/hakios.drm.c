@@ -540,7 +540,8 @@ submit_with_syncobjs(struct drm_msm_gem_submit *submit, unsigned long size)
 		uint32_t h = x->handle;
 		uint64_t p = x->point;
 		int r = drmSyncobjTimelineWait(0, &h, &p, 1, now_ns() + 10000000000LL,
-		    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+		    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
+		    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, NULL);
 		if (r != 0) return r;
 		if (x->flags & MSM_SUBMIT_SYNCOBJ_RESET) drmSyncobjReset(0, &h, 1);
 	}
