@@ -64,6 +64,7 @@ void hakios_gpu_to_memory(void * start, uint64_t size);
 uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
 extern uint32_t gpu_log;
 bool hakios_gpu_done(uint32_t fence);
+void hakios_gpu_wait_event(uint32_t fence, uint32_t poll_us);
 uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void hakios_gpu_report(const char * why);
@@ -249,7 +250,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		uint64_t elapsed = mach_absolute_time() - began;
 		uint32_t step = elapsed < fast_window ? GPU_ASK_AGAIN_US : GPU_ASK_AGAIN_SLOW_US;
 
-		delay_for_interval(step, NSEC_PER_USEC);
+		hakios_gpu_wait_event(fence, step);
 		if (hakios_gpu_done(fence)) {
 			done = true;
 			break;
@@ -440,6 +441,8 @@ struct gpu_buffer {
 	uint64_t                        pushed;         /* ... and when that was */
 	bool                            seen;           /* by the program: mapped, and from then on written by it */
 	uint32_t                        fence;          /* the last submission that names it (0: none has) */
+	uint32_t                        createdFence;   /* fLastFence when allocated (for O(1) fence tracking) */
+	int32_t                         flushIdx;       /* index in fFlushBos (-1 if not tracked) */
 };
 
 /*
@@ -503,8 +506,15 @@ class HakiosGPUUserClient : public IOUserClient
 	struct msm_gem_submit_bo *  fSubmitBos;
 	uint32_t                fSubmitBosCap;
 	struct msm_gem_submit_cmd * fSubmitCmds;
+	uint32_t *              fFlushBos;              /* compact list of dirty/surface/client BO indices in fBuffers */
+	uint32_t                fFlushCount;
+	uint32_t                fLastFence;             /* last fence submitted via fastList (O(1) for non-tracked WC BOs) */
 
 	struct gpu_buffer * buffer(uint32_t handle);
+	void trackFlushBo(struct gpu_buffer * b);
+	void untrackFlushBo(struct gpu_buffer * b);
+	uint32_t effectiveFence(const struct gpu_buffer * b) const;
+	void flushOneBo(struct gpu_buffer * b, uint64_t began, uint64_t again);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle);
 	void freeBuffer(struct gpu_buffer * b);
 	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
@@ -548,7 +558,8 @@ HakiosGPUUserClient::start(IOService * provider)
 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
 	fSubmitLock = IOLockAlloc();
 	fSubmitCmds = IONew(struct msm_gem_submit_cmd, GPU_SUBMIT_CMDS);
-	if (fBuffers == NULL || fSubmitLock == NULL || fSubmitCmds == NULL) {
+	fFlushBos = IONew(uint32_t, GPU_BUFFERS);
+	if (fBuffers == NULL || fSubmitLock == NULL || fSubmitCmds == NULL || fFlushBos == NULL) {
 		return false;
 	}
 	return true;
@@ -560,13 +571,51 @@ HakiosGPUUserClient::start(IOService * provider)
  * written, and must not be somebody else's by then.
  */
 void
+HakiosGPUUserClient::trackFlushBo(struct gpu_buffer * b)
+{
+	if (b->flushIdx < 0 && fFlushBos != NULL && fFlushCount < GPU_BUFFERS) {
+		b->flushIdx = (int32_t) fFlushCount;
+		fFlushBos[fFlushCount++] = (uint32_t) (b - fBuffers);
+	}
+}
+
+void
+HakiosGPUUserClient::untrackFlushBo(struct gpu_buffer * b)
+{
+	if (b->flushIdx >= 0 && fFlushCount > 0) {
+		uint32_t pos = (uint32_t) b->flushIdx;
+		uint32_t last = fFlushBos[--fFlushCount];
+		if (pos < fFlushCount) {
+			fFlushBos[pos] = last;
+			fBuffers[last].flushIdx = (int32_t) pos;
+		}
+		b->flushIdx = -1;
+	}
+}
+
+uint32_t
+HakiosGPUUserClient::effectiveFence(const struct gpu_buffer * b) const
+{
+	uint32_t f = b->fence;
+	if (b->flushIdx < 0 && fLastFence != 0 && (int32_t) (fLastFence - b->createdFence) > 0) {
+		if (f == 0 || (int32_t) (fLastFence - f) > 0) {
+			f = fLastFence;
+		}
+	}
+	return f;
+}
+
+void
 HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 {
 	/*
 	 * gpuWait() below lets go of the lock: take the buffer out of its handle first and work on a copy, so that
 	 * a second close of the same handle (or the client's closing) cannot free the same memory and address twice.
 	 */
+	uint32_t bfence = effectiveFence(slot);
+	untrackFlushBo(slot);
 	struct gpu_buffer saved = *slot;
+	saved.fence = bfence;
 	struct gpu_buffer * b = &saved;
 
 	slot->memory = NULL;
@@ -703,6 +752,11 @@ HakiosGPUUserClient::free(void)
 		IODelete(fSubmitCmds, struct msm_gem_submit_cmd, GPU_SUBMIT_CMDS);
 		fSubmitCmds = NULL;
 	}
+	if (fFlushBos != NULL) {
+		IODelete(fFlushBos, uint32_t, GPU_BUFFERS);
+		fFlushBos = NULL;
+		fFlushCount = 0;
+	}
 	if (fSubmitLock != NULL) {
 		IOLockFree(fSubmitLock);
 		fSubmitLock = NULL;
@@ -778,6 +832,8 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	b->pushed = 0;
 	b->seen = false;
 	b->fence = 0;
+	b->createdFence = fLastFence;
+	b->flushIdx = -1;
 	b->surface = NULL;
 	b->client = false;
 	b->kremap = 0;
@@ -978,6 +1034,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		b->memory = memory;
 		b->kernel = s->kbase + PAGE_SIZE;
 		b->surface = s;
+		trackFlushBo(b);
 		gGPUStat.surfaces++;
 	}
 	gGPUStat.taking += mach_absolute_time() - began;
@@ -1078,6 +1135,8 @@ HakiosGPUUserClient::userBuffer(struct hakios_user_memory * request)
 			gpuCleanRange(b->kernel, b->size);
 			gpuCacheBarrier();
 			b->pushed = 1;
+		} else {
+			trackFlushBo(b);
 		}
 		gGPUStat.surfaces++;
 	}
@@ -1123,14 +1182,71 @@ HakiosGPUUserClient::gemInfo(struct msm_gem_info * request)
 	return ret;
 }
 
+void
+HakiosGPUUserClient::flushOneBo(struct gpu_buffer * b, uint64_t began, uint64_t again)
+{
+	if (b->surface != NULL) {
+		uint32_t seed = b->surface->shared()->seed;
+
+		if (seed == b->seed && !b->seen && began - b->pushed < again) {
+			return;
+		}
+		b->seed = seed;
+		b->pushed = began;
+	} else if (b->client) {
+		if ((b->flags & MSM_BO_GPU_READONLY) && b->pushed != 0) {
+			return;
+		}
+		/*
+		 * Small dynamic client BOs (<= 64 KB, uniforms/staging rings) are always flushed;
+		 * large writable client BOs (textures/assets in malloc heap) are flushed on first
+		 * use, after kMsmGemCpuPrep, or periodically (GPU_PUSH_AGAIN_MS).
+		 */
+		if (b->size > GPU_CLIENT_FAST_BYTES && b->pushed != 0 && began - b->pushed < again) {
+			return;
+		}
+		if (b->kernel != NULL) {
+			if (b->flags & MSM_BO_GPU_READONLY) {
+				gpuCleanRange(b->kernel, b->size);
+			} else {
+				gpuCleanInvalidateRange(b->kernel, b->size);
+			}
+			b->pushed = began ? began : 1;
+			gGPUStat.flushed += b->size;
+			return;
+		}
+		/* Fallback when kremap failed: flush by physical segments. */
+		for (uint64_t offset = 0; offset < b->size;) {
+			IOByteCount length = 0;
+			addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+
+			if (phys == 0 || length == 0) {
+				break;
+			}
+			length = MIN(length, b->size - offset);
+			flush_dcache64(phys, (unsigned) length, TRUE);
+			offset += length;
+		}
+		b->pushed = began ? began : 1;
+		gGPUStat.flushed += b->size;
+		return;
+	} else if (!b->seen || !gGPUCached) {
+		return;
+	}
+	gpuCleanInvalidateRange(b->kernel, b->size);
+	gGPUStat.flushed += b->size;
+}
+
 IOReturn
 HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 {
 	struct msm_gem_submit_bo * bos = NULL;
 	struct msm_gem_submit_cmd * cmds = NULL;
+	uint32_t cmdHandles[GPU_SUBMIT_CMDS];
 	uint64_t addresses[GPU_SUBMIT_CMDS];
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
 	uint64_t began, nanos, again;
+	bool fastList = request->nr_bos > 64 && !gpu_log;
 	IOReturn ret = kIOReturnBadArgument;
 
 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
@@ -1138,104 +1254,80 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		return kIOReturnBadArgument;
 	}
 	IOLockLock(fSubmitLock);
-	if (request->nr_bos > fSubmitBosCap) {
-		uint32_t newCap = request->nr_bos < 2048 ? 2048 : request->nr_bos;
-		struct msm_gem_submit_bo * newBos = IONew(struct msm_gem_submit_bo, newCap);
-
-		if (newBos == NULL) {
-			IOLockUnlock(fSubmitLock);
-			return kIOReturnNoMemory;
-		}
-		if (fSubmitBos != NULL) {
-			IODelete(fSubmitBos, struct msm_gem_submit_bo, fSubmitBosCap);
-		}
-		fSubmitBos = newBos;
-		fSubmitBosCap = newCap;
-	}
-	bos = fSubmitBos;
 	cmds = fSubmitCmds;
-	if (copyin((user_addr_t) request->bos, bos, request->nr_bos * sizeof(*bos)) != 0 ||
-	    copyin((user_addr_t) request->cmds, cmds, request->nr_cmds * sizeof(*cmds)) != 0) {
+	if (copyin((user_addr_t) request->cmds, cmds, request->nr_cmds * sizeof(*cmds)) != 0) {
 		ret = kIOReturnVMError;
 		goto out;
 	}
+	if (fastList) {
+		/*
+		 * Turnip passes its entire global BO list (~1500-2000 BOs) on every submit.
+		 * Avoid copying ~32 KB and scanning 2000 handles under gGPULock: only fetch the
+		 * 1-4 command-buffer BO entries needed for IB addresses, and walk the compact
+		 * fFlushBos list (~20-80 surface/client BOs) for cache maintenance and fences.
+		 */
+		for (uint32_t i = 0; i < request->nr_cmds; i++) {
+			struct msm_gem_submit_bo cbo;
+
+			if (cmds[i].type != MSM_SUBMIT_CMD_BUF) {
+				cmdHandles[i] = 0;
+				continue;
+			}
+			if (cmds[i].submit_idx >= request->nr_bos) {
+				cmdHandles[i] = 0;
+				continue;
+			}
+			if (copyin((user_addr_t) request->bos + (user_addr_t) cmds[i].submit_idx * sizeof(cbo),
+			    &cbo, sizeof(cbo)) != 0) {
+				ret = kIOReturnVMError;
+				goto out;
+			}
+			cmdHandles[i] = cbo.handle;
+		}
+	} else {
+		if (request->nr_bos > fSubmitBosCap) {
+			uint32_t newCap = request->nr_bos < 2048 ? 2048 : request->nr_bos;
+			struct msm_gem_submit_bo * newBos = IONew(struct msm_gem_submit_bo, newCap);
+
+			if (newBos == NULL) {
+				IOLockUnlock(fSubmitLock);
+				return kIOReturnNoMemory;
+			}
+			if (fSubmitBos != NULL) {
+				IODelete(fSubmitBos, struct msm_gem_submit_bo, fSubmitBosCap);
+			}
+			fSubmitBos = newBos;
+			fSubmitBosCap = newCap;
+		}
+		bos = fSubmitBos;
+		if (copyin((user_addr_t) request->bos, bos, request->nr_bos * sizeof(*bos)) != 0) {
+			ret = kIOReturnVMError;
+			goto out;
+		}
+	}
 	IOLockLock(gGPULock);
-	/*
-	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
-	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to
-	 * draw into it again) goes out of the cache now: when the surface is said to have changed
-	 * (its seed: who writes one is to lock it, and so does a program that has had the GPU draw
-	 * into one: userland/src/eagl.c), and in any case once in a few milliseconds, which is once
-	 * a frame and not once a submission: not everybody who draws into a surface says so (an
-	 * application drawing a picture that is on the screen meanwhile). A surface this program
-	 * has mapped, every time. The buffers made here need none of that, unless they are
-	 * ordinary memory (gpu_cached=1).
-	 */
 	began = mach_absolute_time();
 	nanoseconds_to_absolutetime(GPU_PUSH_AGAIN_MS * NSEC_PER_MSEC, &again);
-	for (uint32_t i = 0; i < request->nr_bos; i++) {
-		struct gpu_buffer * b = buffer(bos[i].handle);
-
-		if (b == NULL) {
-			continue;
+	if (fastList) {
+		for (uint32_t i = 0; i < fFlushCount; i++) {
+			flushOneBo(&fBuffers[fFlushBos[i]], began, again);
 		}
-		if (b->surface != NULL) {
-			uint32_t seed = b->surface->shared()->seed;
+	} else {
+		for (uint32_t i = 0; i < request->nr_bos; i++) {
+			struct gpu_buffer * b = buffer(bos[i].handle);
 
-			if (seed == b->seed && !b->seen && began - b->pushed < again) {
-				continue;
+			if (b != NULL) {
+				flushOneBo(b, began, again);
 			}
-			b->seed = seed;
-			b->pushed = began;
-		} else if (b->client) {
-			if ((b->flags & MSM_BO_GPU_READONLY) && b->pushed != 0) {
-				continue;
-			}
-			/*
-			 * Turnip passes the entire global BO list (~1650 BOs) on every submit.
-			 * Small dynamic client BOs (<= 64 KB, uniforms/staging rings) are always flushed;
-			 * large writable client BOs (textures/assets in malloc heap) are flushed on first
-			 * use, after kMsmGemCpuPrep, or periodically (GPU_PUSH_AGAIN_MS).
-			 */
-			if (b->size > GPU_CLIENT_FAST_BYTES && b->pushed != 0 && began - b->pushed < again) {
-				continue;
-			}
-			if (b->kernel != NULL) {
-				if (b->flags & MSM_BO_GPU_READONLY) {
-					gpuCleanRange(b->kernel, b->size);
-				} else {
-					gpuCleanInvalidateRange(b->kernel, b->size);
-				}
-				b->pushed = began ? began : 1;
-				gGPUStat.flushed += b->size;
-				continue;
-			}
-			/* Fallback when kremap failed: flush by physical segments. */
-			for (uint64_t offset = 0; offset < b->size;) {
-				IOByteCount length = 0;
-				addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
-
-				if (phys == 0 || length == 0) {
-					break;
-				}
-				length = MIN(length, b->size - offset);
-				flush_dcache64(phys, (unsigned) length, TRUE);
-				offset += length;
-			}
-			b->pushed = began ? began : 1;
-			gGPUStat.flushed += b->size;
-			continue;
-		} else if (!b->seen || !gGPUCached) {
-			continue;
 		}
-		gpuCleanInvalidateRange(b->kernel, b->size);
-		gGPUStat.flushed += b->size;
 	}
 	gpuCacheBarrier();                             /* one barrier for all flushed buffers */
 	gGPUStat.flushing += mach_absolute_time() - began;
-	gGPUStat.buffers += request->nr_bos;
+	gGPUStat.buffers += fastList ? fFlushCount : request->nr_bos;
 	for (uint32_t i = 0; i < request->nr_cmds; i++) {
-		struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ? buffer(bos[cmds[i].submit_idx].handle) : NULL;
+		uint32_t handle = fastList ? cmdHandles[i] :
+		    (cmds[i].submit_idx < request->nr_bos ? bos[cmds[i].submit_idx].handle : 0);
+		struct gpu_buffer * b = handle != 0 ? buffer(handle) : NULL;
 
 		if (cmds[i].type != MSM_SUBMIT_CMD_BUF) {
 			continue;                               /* the other kinds are for a GPU shared between address spaces */
@@ -1270,19 +1362,27 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	if (request->flags & MSM_SUBMIT_FENCE_FD_OUT) {
 		request->fence_fd = -1;
 	}
-	/*
-	 * The surfaces named are being drawn into, or read, until this submission is done: the
-	 * display's driver waits for that before it puts one on the panel (MiniIOSurfaceDrawn()).
-	 * (freedreno names every buffer for reading and writing alike, so which it is cannot be
-	 * told; the last submission of a frame names the surface the frame is drawn into.)
-	 */
-	for (uint32_t i = 0; request->fence != 0 && i < request->nr_bos; i++) {
-		struct gpu_buffer * b = buffer(bos[i].handle);
+	if (request->fence != 0) {
+		if (fastList) {
+			fLastFence = request->fence;
+			for (uint32_t i = 0; i < fFlushCount; i++) {
+				struct gpu_buffer * b = &fBuffers[fFlushBos[i]];
 
-		if (b != NULL) {
-			b->fence = request->fence;
-			if (b->surface != NULL) {
-				b->surface->drawn = request->fence;
+				b->fence = request->fence;
+				if (b->surface != NULL) {
+					b->surface->drawn = request->fence;
+				}
+			}
+		} else {
+			for (uint32_t i = 0; i < request->nr_bos; i++) {
+				struct gpu_buffer * b = buffer(bos[i].handle);
+
+				if (b != NULL) {
+					b->fence = request->fence;
+					if (b->surface != NULL) {
+						b->surface->drawn = request->fence;
+					}
+				}
 			}
 		}
 	}
@@ -1375,6 +1475,9 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
 	if (b != NULL) {
 		b->memory->retain();
 		b->seen = true;
+		if (gGPUCached) {
+			trackFlushBo(b);
+		}
 		*memory = b->memory;
 		*options = 0;
 		ret = kIOReturnSuccess;
@@ -1442,7 +1545,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			b->pushed = 0;                  /* CPU may write after cpuPrep: re-flush on next submit */
 		}
 		{
-			uint32_t target = (b != NULL) ? b->fence : hakios_gpu_last();
+			uint32_t target = (b != NULL) ? effectiveFence(b) : hakios_gpu_last();
 
 			if (target != 0) {
 				patience = (r.cpuPrep.op & MSM_PREP_NOSYNC) ? 0 : millisecondsUntil(&r.cpuPrep.timeout);

@@ -79,6 +79,7 @@ epss_domain_count(void)
 {
 	return is_sm8735() ? 4u : 3u;
 }
+#define EPSS_DOMAIN_STATE       0x20            /* [7:0] active L-val (multiples of 19.2 MHz) */
 #define EPSS_FREQ_TABLE         0x100           /* a word per row: [31:30] clock source, [7:0] multiple of 19.2 MHz */
 #define EPSS_TABLE_ROWS         40
 #define EPSS_PERF_STATE         0x320           /* the row that is wanted */
@@ -150,8 +151,11 @@ raise_domain(uint32_t domain, uint32_t cores)
 	}
 	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top;
 	delay_for_interval(20, NSEC_PER_MSEC);
-	tell("cpufreq: group %u (%u of our cores): row %u (%u MHz) -> %u (%u MHz)\n",
-	    domain, cores, was, was_khz / 1000, top, top_khz / 1000);
+	uint32_t now = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
+	uint32_t dstate = *(volatile uint32_t *)(base + EPSS_DOMAIN_STATE);
+	uint32_t cur_mhz = ((dstate & 0xffu) * XO_KHZ) / 1000u;
+	tell("cpufreq: group %u (%u of our cores): row %u (%u MHz) -> %u (%u MHz), readback row=%u dstate=%#x (%u MHz)\n",
+	    domain, cores, was, was_khz / 1000, top, top_khz / 1000, now, dstate, cur_mhz);
 }
 
 /*
@@ -620,10 +624,19 @@ ddr_raise(void)
 		tell("ddr: no vote (MC0 %#x, SH0 %#x, ACV %#x, vote %u)\n", ddr_mc0, ddr_sh0, ddr_acv, vote);
 		return;
 	}
-	ddr_tcs = rsc_active_tcs();
+	uint32_t forced_tcs = 0;
+	bool has_forced_tcs = PE_parse_boot_argn("ddr_tcs", &forced_tcs, sizeof(forced_tcs));
+	ddr_tcs = has_forced_tcs ? forced_tcs : rsc_active_tcs();
 	ddr_rsc = ml_io_map(rsc_phys(), RSC_SIZE);
 	ddr_rsc_v3 = ((*(volatile uint32_t *)(ddr_rsc + RSC_DRV_ID) >> 16) & 0xff) >= 3;
 	ddr_voted = ddr_vote(vote);
+	if (!ddr_voted && !has_forced_tcs && is_sm8735()) {
+		/* SM8735 apps_rsc drv-2 has 3 ACTIVE_TCS (0, 1, 2) per qcom,tcs-config = <2 3 ...>. */
+		for (uint32_t t = 1; t < 3 && !ddr_voted; t++) {
+			ddr_tcs = t;
+			ddr_voted = ddr_vote(vote);
+		}
+	}
 	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x) [RSC v%u TCS %u]%s\n", vote, ddr_mc0, ddr_sh0,
 	    ddr_rsc_v3 ? 3u : 2u, ddr_tcs, ddr_voted ? "" : ": FAILED");
 }
@@ -657,12 +670,12 @@ hakios_cpufreq_init(void)
 	uint32_t domains = epss_domain_count();
 
 	load_start();
-	enabled = is_sm8735() ? 0 : 2;
-	PE_parse_boot_argn("ddr", &enabled, sizeof(enabled));
+	enabled = 2;
+	bool ddr_explicit = PE_parse_boot_argn("ddr", &enabled, sizeof(enabled));
 	if (enabled == 1) {
 		ddr_look();
 		ddr_slots();
-	} else if (enabled == 2 && cpufreq_wanted()) {
+	} else if (enabled == 2 && (cpufreq_wanted() || ddr_explicit)) {
 		ddr_raise();
 	}
 	enabled = 0;

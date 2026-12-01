@@ -2169,7 +2169,10 @@ hm_boot_arg_set(const char *what)
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/build.sh M2V=1): its own objects, from the device down */
 	if (native_bridge_metal_open != NULL && hm_boot_arg_set("metal_m2v=1")) {
-		setenv("NMB_LOG_STDERR", "1", 0);
+		bool m2v_log = hm_boot_arg_set("m2v_log=1");
+		if (m2v_log) {
+			setenv("NMB_LOG_STDERR", "1", 0);
+		}
 		/* boot-arg tu_debug=FLAGS[,FLAGS]: Turnip's TU_DEBUG in the window server (sysmem, gmem, forcebin, ...) */
 		{
 			char args[1024] = "", value[64] = "";
@@ -2183,8 +2186,8 @@ hm_boot_arg_set(const char *what)
 				hm_print("metal2vulkan: TU_DEBUG=%s\n", value);
 			}
 		}
-		/* Turnip's and the runtime's own messages (stderr) into this log: the first 200 lines */
-		{
+		/* Turnip's and the runtime's own messages (stderr) into this log only when m2v_log=1 */
+		if (m2v_log) {
 			static int pipe_fds[2];
 
 			hm_print("metal2vulkan: stderr into this log\n");    /* (hm_print_fd decided first: then kept aside from fd 2) */

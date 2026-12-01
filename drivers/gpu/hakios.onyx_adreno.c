@@ -25,6 +25,8 @@
  *   adreno_return=1    return to xnuloader immediately after steps
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -38,6 +40,10 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
 extern void loader_log_putc(char c);
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
+extern void gic_v3_spi_detach(uint32_t intid);
 extern void loader_return(void);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 
@@ -507,9 +513,13 @@ step_clocks(void)
 		return false;
 	}
 
-	announce("in gpucc: set gmu_clk_src to 200 MHz (gpll0_div/1.5) and hub_clk_src to 300 MHz (gpll0/2)");
+	uint32_t hub_600 = 1;
+	PE_parse_boot_argn("gpu_hub_600", &hub_600, sizeof(hub_600));
+	announce(hub_600 ?
+	    "in gpucc: set gmu_clk_src to 200 MHz (gpll0_div/1.5) and hub_clk_src to 600 MHz (gpll0/1; hub_div=1 -> 300 MHz)" :
+	    "in gpucc: set gmu_clk_src to 200 MHz (gpll0_div/1.5) and hub_clk_src to 300 MHz (gpll0/2)");
 	if (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||
-	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, RCG_GPLL0(4))) {
+	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, hub_600 ? RCG_GPLL0(2) : RCG_GPLL0(4))) {
 		return false;
 	}
 
@@ -602,6 +612,73 @@ static struct block gbif = { "gbif", 0x03d00000 + 4 * 0x3c00, 0x1000 };
 #define GBIF_QSB_SIDE3          (4 * 0x06)
 #define GBIF_HALT               (4 * 0x45)
 #define GBIF_HALT_ACK           (4 * 0x46)
+
+/*
+ * SM8735 (tuna) LLCC broadcast registers (dt: cache-controller@24800000):
+ *   llcc_broadcast_or_base  = 0x26800000
+ *   llcc_broadcast_and_base = 0x26c00000
+ *   SCID 9 = LLCC_GPU, SCID 11 = LLCC_GPUHTW
+ */
+static struct block llcc_bcast_or  = { "llcc_or",  0x26800000, 0x20000 };
+static struct block llcc_bcast_and = { "llcc_and", 0x26c00000, 0x20000 };
+#define LLCC_TRP_ACT_CTRLn(n)          ((n) * 0x1000u)
+#define LLCC_TRP_STATUSn(n)            (4u + (n) * 0x1000u)
+#define LLCC_ACT_CTRL_ACT_TRIG         (1u << 0)
+#define LLCC_ACT_CTRL_OPCODE_ACTIVATE  (1u << 1)
+#define LLCC_STATUS_ACT_COMPLETE       (1u << 0)
+#define LLCC_SCID_GPU                  9u
+#define LLCC_SCID_GPUHTW               11u
+static bool llcc_active;
+
+static bool
+llcc_activate_slice(uint32_t scid)
+{
+	need(&llcc_bcast_or);
+	need(&llcc_bcast_and);
+	uint32_t st = rd(llcc_bcast_and.base + LLCC_TRP_STATUSn(scid));
+	if (st == 0xffffffffu) {
+		printf("adreno: LLCC scid=%u unreadable (%#x); skipping\n", scid, st);
+		return false;
+	}
+	if ((st & LLCC_STATUS_ACT_COMPLETE) == 0) {
+		wr(llcc_bcast_or.base + LLCC_TRP_ACT_CTRLn(scid), LLCC_ACT_CTRL_OPCODE_ACTIVATE);
+		wr(llcc_bcast_or.base + LLCC_TRP_ACT_CTRLn(scid), LLCC_ACT_CTRL_OPCODE_ACTIVATE | LLCC_ACT_CTRL_ACT_TRIG);
+		for (int i = 0; i < 50; i++) {
+			st = rd(llcc_bcast_and.base + LLCC_TRP_STATUSn(scid));
+			if (st & LLCC_STATUS_ACT_COMPLETE) {
+				break;
+			}
+			sleep_us(100);
+		}
+	}
+	return (st & LLCC_STATUS_ACT_COMPLETE) != 0;
+}
+
+static void
+llcc_setup_gpu(void)
+{
+	uint32_t enable = 1;
+	PE_parse_boot_argn("gpu_llcc", &enable, sizeof(enable));
+	if (!enable) {
+		return;
+	}
+	bool gpu_ok = llcc_activate_slice(LLCC_SCID_GPU);
+	bool htw_ok = llcc_activate_slice(LLCC_SCID_GPUHTW);
+	if (gpu_ok) {
+		uint32_t scid = LLCC_SCID_GPU;
+		uint32_t cntl1 = (scid << 0) | (scid << 5) | (scid << 10) |
+		    (scid << 15) | (scid << 20) | (scid << 25);
+		uint32_t cntl0 = (scid << 10) | (1u << 8);
+		put(&gbif, "scache_cntl1", GBIF_SCACHE_CNTL1, cntl1);
+		put(&gbif, "scache_cntl0", GBIF_SCACHE_CNTL0, cntl0);
+		llcc_active = true;
+		printf("adreno: LLCC activated (gpu=%u htw=%u scache_cntl0=%#x scache_cntl1=%#x)\n",
+		    gpu_ok ? 1 : 0, htw_ok ? 1 : 0, cntl0, cntl1);
+	} else {
+		printf("adreno: LLCC slice activation failed (gpu=%u htw=%u); leaving GBIF scache off\n",
+		    gpu_ok ? 1 : 0, htw_ok ? 1 : 0);
+	}
+}
 
 static struct block cx_misc = { "cx_misc", 0x03d9e000, 0x2000 };
 #define CX_MISC_TCM_RET_CNTL            (4 * 0x0039)
@@ -2067,6 +2144,7 @@ step_core_start(void)
 	put(&gpu, "rbbm_perfctr_cntl", A8XX_RBBM_PERFCTR_CNTL, 1);
 	put(&gpu, "rbbm_qos", A8XX_RBBM_GBIF_CLIENT_QOS_CNTL, 0x22122212);
 	put(&gpu, "uche_gbif", A8XX_UCHE_GBIF_GX_CONFIG, 0x010240e0);
+	llcc_setup_gpu();
 	put(&gpu, "uche_ways", A8XX_UCHE_CACHE_WAYS, 1u << 23);
 	put(&gpu, "uche_mode", A8XX_UCHE_MODE_CNTL, 0x00080000);
 	put(&gpu, "uche_cche_mode", A8XX_UCHE_CCHE_MODE_CNTL, 0x00001000);
@@ -2354,6 +2432,77 @@ hakios_adreno_quiesce(void)
 #define CP_SET_MARKER                0x65
 #define EVENT_CACHE_CLEAN            0x31
 #define EVENT_WRITE_ENABLED          (1u << 27)
+#define EVENT_IRQ                    (1u << 31)
+#define GPU_IRQ_INTID                (32u + 0x12cu)  /* dt: kgsl_3d0_irq = SPI 0x12c, level-high */
+
+static uint32_t gpu_irq_event;
+static bool gpu_irq_attached;
+static uint32_t gpu_irq_storm;
+static uint32_t gpu_irq_last_fence;
+static uint64_t gpu_irq_hits;
+
+static void
+gpu_irq_handler(void *context, uint32_t intid)
+{
+	(void)context;
+	(void)intid;
+	if (gpu.base == 0) {
+		return;
+	}
+	uint32_t st = rd(gpu.base + A8XX_RBBM_INT_0_STATUS);
+	if (st != 0) {
+		wr(gpu.base + A8XX_RBBM_INT_CLEAR_CMD, st);
+	}
+	gpu_irq_hits++;
+	uint32_t cur = *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	if (cur == gpu_irq_last_fence) {
+		if (++gpu_irq_storm > 2000) {
+			/* Safety valve against unacknowledged level-IRQ storm */
+			gic_v3_spi_mask(GPU_IRQ_INTID);
+			gpu_irq_attached = false;
+			thread_wakeup((event_t)&gpu_irq_event);
+			return;
+		}
+	} else {
+		gpu_irq_last_fence = cur;
+		gpu_irq_storm = 0;
+	}
+	thread_wakeup((event_t)&gpu_irq_event);
+}
+
+static void
+gpu_irq_start(void)
+{
+	uint32_t enable = 1;
+	PE_parse_boot_argn("gpu_irq", &enable, sizeof(enable));
+	if (!enable || gpu_irq_attached || gpu.base == 0) {
+		return;
+	}
+	/* Clear any pending status and enable only CP_CACHE_FLUSH_TS + CP_SW + CP_HW_ERROR/AHB_ERROR */
+	wr(gpu.base + A8XX_RBBM_INT_CLEAR_CMD, 0xffffffffu);
+	wr(gpu.base + A8XX_RBBM_INT_0_MASK, (1u << 20) | (1u << 14));
+	gpu_irq_storm = 0;
+	gpu_irq_last_fence = 0;
+	gpu_irq_hits = 0;
+	kern_return_t kr = gic_v3_spi_attach(GPU_IRQ_INTID, false, gpu_irq_handler, NULL);
+	if (kr == KERN_SUCCESS) {
+		gpu_irq_attached = true;
+		printf("adreno: GPU GIC SPI IRQ %u attached (level-high)\n", GPU_IRQ_INTID);
+	} else {
+		printf("adreno: GPU GIC SPI IRQ %u attach failed (kr=%d); falling back to polling\n", GPU_IRQ_INTID, kr);
+	}
+}
+
+static void
+gpu_irq_stop(void)
+{
+	if (gpu_irq_attached) {
+		gpu_irq_attached = false;
+		gic_v3_spi_detach(GPU_IRQ_INTID);
+		thread_wakeup((event_t)&gpu_irq_event);
+		printf("adreno: GPU GIC SPI IRQ %u detached (hits=%llu)\n", GPU_IRQ_INTID, gpu_irq_hits);
+	}
+}
 #define EVENT_INVALIDATE_DEPTH       0x18
 #define EVENT_INVALIDATE_COLOR       0x19
 #define CP_SET_THREAD_BR             1u
@@ -2405,6 +2554,23 @@ hakios_gpu_done(uint32_t fence)
 }
 
 void
+hakios_gpu_wait_event(uint32_t fence, uint32_t poll_us)
+{
+	if (gpu_irq_attached) {
+		uint64_t deadline;
+		clock_interval_to_deadline(2000, NSEC_PER_USEC, &deadline);
+		assert_wait_deadline((event_t)&gpu_irq_event, THREAD_UNINT, deadline);
+		if (hakios_gpu_done(fence)) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			return;
+		}
+		thread_block(THREAD_CONTINUE_NULL);
+		return;
+	}
+	delay_for_interval(poll_us, NSEC_PER_USEC);
+}
+
+void
 hakios_gpu_stop(void)
 {
 	if (gpu_kept) {
@@ -2417,6 +2583,12 @@ hakios_gpu_stop(void)
 			waited++;
 		}
 		core_stuck = !hakios_gpu_done(gpu_fence);
+		gpu_irq_stop();
+		if (llcc_active && gbif.base != 0) {
+			wr(gbif.base + GBIF_SCACHE_CNTL0, 0);
+			wr(gbif.base + GBIF_SCACHE_CNTL1, 0);
+			llcc_active = false;
+		}
 		printf("adreno: the run is about to end: the GPU is given back (%s after %u us)\n",
 		    core_stuck ? "STILL AT WORK" : "it had finished what it was given", 100 * waited);
 		gpu_block_stop();
@@ -2679,7 +2851,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	ring(0);
 	ring(gpu_fence);
 	ring_command(CP_EVENT_WRITE, 4);
-	ring(EVENT_CACHE_CLEAN | EVENT_WRITE_ENABLED);
+	ring(EVENT_CACHE_CLEAN | EVENT_WRITE_ENABLED | (gpu_irq_attached ? EVENT_IRQ : 0u));
 	ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
 	ring(0);
 	ring(gpu_fence);
@@ -2873,6 +3045,7 @@ hakios_adreno_init(void)
 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 			gpu_kept = true;
 			quiet = true;
+			gpu_irq_start();
 			printf("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");
 			HakiosGPUStart();
 			return;

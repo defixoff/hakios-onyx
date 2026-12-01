@@ -261,7 +261,20 @@ static TUNABLE(uint32_t, gMeasure, "fb_measure", 0);
  * starts, with fb_measure's reads, and if it does not count as a line counter should, frames stay on their beat.
  */
 static TUNABLE(uint32_t, gBeam, "fb_beam", 1);
+/* Boot-arg fb_flip=1: hardware DPU SSPP double-buffer page-flip inside cont_splash_region (zero-tear, zero beamWait). */
+static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+extern "C" uint64_t kvtophys(vm_offset_t va);
+#define DPU_SM8735_MDP_BASE     0x0ae00000UL    /* DT mdss_mdp reg=<0xae00000 0x93800>; sspp/ctl offsets are relative to this */
+#define DPU_SM8735_MDP_SIZE     0x00040000UL
+#define DPU_CONT_SPLASH_BASE    0xfc800000ULL
+#define DPU_CONT_SPLASH_SIZE    0x02b00000ULL
+#define DPU_FLIP_STRIDE_BYTES   0x00e00000ULL   /* 14 MB: fits 1280x2772x4 = 13.54 MB with alignment */
+#define SSPP_SRC0_ADDR          0x014u
+#define SSPP_SRC_YSTRIDE0       0x024u
+#define CTL_FLUSH               0x018u
+#define CTL_INTF_ACTIVE         0x0f4u
 static inline uint32_t refreshHz(void);
 
 /*
@@ -392,6 +405,17 @@ public:
 	uint64_t        fBeamPeriod;            /* ... how long a scan takes */
 	uint64_t        fBeamScan;              /* ... when the scan that shows the frame being written begins */
 	uint64_t        fBeamShare;             /* ... how long a thread's share of the rows takes to write */
+	bool            fFlipEnabled;           /* fb_flip: DPU hardware SSPP double-buffer page-flip active */
+	vm_offset_t     fFlipMdp;               /* mapped MDP register base */
+	uint32_t        fFlipSsppOff[2];        /* active SSPP offset(s) (1 or 2 for dual-pipe) */
+	uint32_t        fFlipSsppDelta[2];      /* address offset from fbPhys per SSPP */
+	unsigned        fFlipSsppCount;         /* number of active SSPPs (1 or 2) */
+	uint32_t        fFlipCtlOff;            /* active CTL offset */
+	uint32_t        fFlipFlushBit;          /* CTL_FLUSH bitmask for active SSPP(s) */
+	uint8_t *       fFlipBuf[2];            /* front/back buffers in cont_splash_region */
+	uint32_t        fFlipPhys[2];           /* physical addresses for SSPP_SRC0_ADDR */
+	unsigned        fFlipBack;              /* back-buffer index (0 or 1) */
+	char            fFlipDiag[256];         /* diagnostic summary re-logged at t=60s */
 	uint32_t        fStatScans, fStatScansMissed;   /* ... frames in time for the next scan, and those that were not */
 	/* ... for each thread's share of the rows: how many, their time, begun after the scan reached them or not done before it left them, and done after it reached them */
 	uint64_t        fStatShareTime[8];
@@ -446,6 +470,7 @@ public:
 	static void helperMain(void * self, wait_result_t result);
 	static void beamProbeMain(void * self, wait_result_t result);
 	void beamProbe(void);
+	void dpuFlipProbe(void);
 	uint64_t beamNextScan(uint64_t now);
 	void beamWait(const struct RowJob * job, int32_t firstRow, int32_t lastRow);
 	void beamShareDone(const struct RowJob * job, unsigned share, int32_t firstRow, int32_t lastRow, uint64_t began);
@@ -1027,7 +1052,7 @@ IOMobileFramebuffer::beamProbe(void)
 	uint32_t first, frames, line, lines = 0, smallest = ~0u;
 	uint64_t began, ended, until;
 
-	IOSleep(60000);
+	IOSleep(5000);
 	intf = panelInterface();
 	if (intf == 0) {
 		IOLog("MiniIOMobileFramebuffer: fb_beam: no display interface known for this SoC (fb_intf=): frames stay on their beat\n");
@@ -1072,6 +1097,113 @@ IOMobileFramebuffer::beamProbe(void)
 	    fBeamLines, began / NSEC_PER_USEC);
 	__atomic_thread_fence(__ATOMIC_RELEASE);
 	fBeamIntf = intf;
+	if (gFlip != 0) {
+		dpuFlipProbe();
+		if (fFlipDiag[0] != '\0') {
+			IOSleep(55000);
+			IOLog("MiniIOMobileFramebuffer: fb_flip (t=60s): %s\n", fFlipDiag);
+		}
+	}
+}
+
+void
+IOMobileFramebuffer::dpuFlipProbe(void)
+{
+	static const struct { uint32_t off; uint32_t flush; const char *name; } sspps[] = {
+		{ 0x05000u, 1u << 0,  "VIG0" },
+		{ 0x07000u, 1u << 1,  "VIG1" },
+		{ 0x25000u, 1u << 11, "DMA0" },
+		{ 0x27000u, 1u << 12, "DMA1" },
+		{ 0x29000u, 1u << 24, "DMA2" },
+		{ 0x2b000u, 1u << 25, "DMA3" },
+		{ 0x2d000u, 1u << 13, "DMA4" },
+	};
+	static const uint32_t ctls[] = { 0x16000u, 0x17000u, 0x18000u, 0x19000u };
+	char version[128] = "";
+
+	if (!PE_parse_boot_argn("hakios_kver", version, sizeof(version)) || strnstr(version, "-sm8735-", sizeof(version)) == NULL) {
+		return;
+	}
+	uint64_t fbPhys = kvtophys((vm_offset_t) fBase);
+	uint64_t fbBytes = (uint64_t) fPanelHeight * fRowBytes;
+	if (fbPhys < DPU_CONT_SPLASH_BASE || fbBytes == 0 || fbBytes > DPU_FLIP_STRIDE_BYTES ||
+	    fbPhys + DPU_FLIP_STRIDE_BYTES + fbBytes > DPU_CONT_SPLASH_BASE + DPU_CONT_SPLASH_SIZE) {
+		snprintf(fFlipDiag, sizeof(fFlipDiag), "boot fb %#llx (%llu B) outside cont_splash; disabled", fbPhys, fbBytes);
+		IOLog("MiniIOMobileFramebuffer: fb_flip: %s\n", fFlipDiag);
+		return;
+	}
+	vm_offset_t mdp = ml_io_map(DPU_SM8735_MDP_BASE, DPU_SM8735_MDP_SIZE);
+	if (mdp == 0) {
+		return;
+	}
+	unsigned matchCount = 0;
+	uint32_t matchOff[2] = { 0, 0 }, matchDelta[2] = { 0, 0 }, matchFlush = 0;
+	const char *matchName[2] = { "", "" };
+	char dump[192] = "";
+	int dpos = 0;
+	for (unsigned i = 0; i < sizeof(sspps) / sizeof(sspps[0]); i++) {
+		uint32_t addr = *(volatile uint32_t *)(mdp + sspps[i].off + SSPP_SRC0_ADDR);
+		uint32_t stride = *(volatile uint32_t *)(mdp + sspps[i].off + SSPP_SRC_YSTRIDE0);
+		if (addr != 0 && addr != 0xffffffffu && dpos < (int)sizeof(dump) - 32) {
+			dpos += snprintf(dump + dpos, sizeof(dump) - dpos, "%s=%#x/%u ", sspps[i].name, addr, stride & 0xffffu);
+		}
+		if (matchCount < 2 && addr >= (uint32_t) fbPhys && addr < (uint32_t)(fbPhys + fbBytes) &&
+		    (stride & 0xffffu) == fRowBytes) {
+			matchOff[matchCount] = sspps[i].off;
+			matchDelta[matchCount] = addr - (uint32_t) fbPhys;
+			matchName[matchCount] = sspps[i].name;
+			matchFlush |= sspps[i].flush;
+			matchCount++;
+		}
+	}
+	int foundCtl = -1;
+	uint32_t ctlActive = 0;
+	for (unsigned i = 0; i < sizeof(ctls) / sizeof(ctls[0]); i++) {
+		uint32_t active = *(volatile uint32_t *)(mdp + ctls[i] + CTL_INTF_ACTIVE);
+		if (active != 0 && active != 0xffffffffu) {
+			foundCtl = (int) i;
+			ctlActive = active;
+			break;
+		}
+	}
+	if (matchCount == 0) {
+		snprintf(fFlipDiag, sizeof(fFlipDiag), "no SSPP matched fb=%#llx stride=%u (ctl=%d/%#x) sspps:[%s]",
+		    fbPhys, fRowBytes, foundCtl, ctlActive, dump);
+		IOLog("MiniIOMobileFramebuffer: fb_flip: %s\n", fFlipDiag);
+		return;
+	}
+	if (foundCtl < 0) {
+		snprintf(fFlipDiag, sizeof(fFlipDiag), "no active CTL for %s (fb=%#llx) sspps:[%s]",
+		    matchName[0], fbPhys, dump);
+		IOLog("MiniIOMobileFramebuffer: fb_flip: %s\n", fFlipDiag);
+		return;
+	}
+	uint64_t phys1 = fbPhys + DPU_FLIP_STRIDE_BYTES;
+	vm_offset_t map1 = ml_io_map_wcomb((vm_offset_t) phys1, (vm_size_t) fbBytes);
+	if (map1 == 0) {
+		return;
+	}
+	IOLockLock(fLock);
+	fFlipMdp = mdp;
+	fFlipSsppCount = matchCount;
+	for (unsigned i = 0; i < matchCount; i++) {
+		fFlipSsppOff[i] = matchOff[i];
+		fFlipSsppDelta[i] = matchDelta[i];
+	}
+	fFlipFlushBit = matchFlush;
+	fFlipCtlOff = ctls[foundCtl];
+	fFlipBuf[0] = fBase;
+	fFlipBuf[1] = (uint8_t *) map1;
+	fFlipPhys[0] = (uint32_t) fbPhys;
+	fFlipPhys[1] = (uint32_t) phys1;
+	fFlipBack = 1;
+	fBase = fFlipBuf[1];
+	fFlipEnabled = true;
+	IOLockUnlock(fLock);
+	snprintf(fFlipDiag, sizeof(fFlipDiag), "ACTIVE %u pipe(s) (%s+%#x%s%s) CTL%d+%#x(intf=%#x) flush=%#x bufs=%#x/%#x",
+	    matchCount, matchName[0], matchOff[0], matchCount > 1 ? "+" : "", matchCount > 1 ? matchName[1] : "",
+	    foundCtl, fFlipCtlOff, ctlActive, fFlipFlushBit, fFlipPhys[0], fFlipPhys[1]);
+	IOLog("MiniIOMobileFramebuffer: fb_flip: %s\n", fFlipDiag);
 }
 
 /* When the next scan the frame can be whole for begins: the first share has to be written before that scan reaches it. */
@@ -1277,7 +1409,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.ry1 = py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py1;
 	job.filter = filter;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
-	job.scan = fSettling ? 0 : fBeamScan;
+	job.scan = (fSettling || fFlipEnabled) ? 0 : fBeamScan;
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
 		drawRows(&job, job.ry0, job.ry1, fBlendRow);
 		return;
@@ -1640,6 +1772,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				gShownSurface = sid;
 			}
 		}
+	}
+	if (fFlipEnabled) {
+		__asm__ volatile ("dsb sy" ::: "memory");
+		for (unsigned i = 0; i < fFlipSsppCount; i++) {
+			*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[i] + SSPP_SRC0_ADDR) = fFlipPhys[fFlipBack] + fFlipSsppDelta[i];
+		}
+		*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
+		fFlipBack ^= 1;
+		fBase = fFlipBuf[fFlipBack];
 	}
 	drawn = mach_absolute_time();
 	if (recorded != NULL) {
