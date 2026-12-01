@@ -60,6 +60,7 @@
 
 extern void loader_return(void);
 extern void loader_log_putc(char c);
+extern void loader_log_line(const char *line);
 extern unsigned long gVirtBase, gPhysBase;
 
 /* The firmware is called with HVC, not SMC. (start.s reads this too, at its physical address.) */
@@ -134,9 +135,19 @@ psci_smp_cpu_reached(uint32_t stage)
 }
 
 /* ... all the way: from GenericARMCPU::initCPU(), where the scheduler takes it. */
+#define psci_smp_log(fmt, ...) do { \
+	char _psci_line[256]; \
+	snprintf(_psci_line, sizeof(_psci_line), fmt, ##__VA_ARGS__); \
+	loader_log_line(_psci_line); \
+	printf("%s", _psci_line); \
+} while (0)
+
 void
 psci_smp_cpu_running(void)
 {
+	if (os_atomic_load(&psci_smp_stopping, acquire)) {
+		psci_smp_cpu_off();
+	}
 	psci_smp_cpu_reached(PSCI_SMP_CPU_RUNNING);
 }
 
@@ -183,13 +194,19 @@ psci_smp_start_cpu(int cpu)
 			CleanPoC_DcacheRegion((vm_offset_t)cpu_datap(other), sizeof(cpu_data_t));
 		}
 	}
+	if (cdp->intstack_top != 0) {
+		CleanPoC_DcacheRegion(cdp->intstack_top - INTSTACK_SIZE, INTSTACK_SIZE);
+	}
+	if (cdp->excepstack_top != 0) {
+		CleanPoC_DcacheRegion(cdp->excepstack_top - EXCEPSTACK_SIZE, EXCEPSTACK_SIZE);
+	}
 	__builtin_arm_dsb(DSB_SY);
 
 	os_atomic_store(&psci_smp_cpu_stage[cpu], PSCI_SMP_CPU_ASKED, release);
 	status = psci_call(PSCI_CPU_ON, phys_id, entry, 0);
 	if (status != 0) {
 		os_atomic_store(&psci_smp_cpu_stage[cpu], 0, release);
-		printf("psci: cpu %d (MPIDR 0x%x) was not started: the firmware answers %lld (%s)\n",
+		psci_smp_log("psci: cpu %d (MPIDR 0x%x) was not started: the firmware answers %lld (%s)\n",
 		    cpu, phys_id, status, psci_error(status));
 		return KERN_FAILURE;
 	}
@@ -214,12 +231,12 @@ psci_smp_start_cpu(int cpu)
 		struct psci_smp_start_fault *f = &psci_smp_start_fault;
 		uint64_t to_virtual = gVirtBase - gPhysBase;
 
-		printf("psci: cpu %d (MPIDR 0x%llx) took an exception on its way in and has switched itself off: "
+		psci_smp_log("psci: cpu %d (MPIDR 0x%llx) took an exception on its way in and has switched itself off: "
 		    "ESR 0x%llx ELR 0x%llx FAR 0x%llx LR 0x%llx SP 0x%llx (ELR and LR as kernel addresses: 0x%llx 0x%llx)\n",
 		    cpu, f->mpidr, f->esr, f->elr, f->far, f->lr, f->sp, f->elr + to_virtual, f->lr + to_virtual);
 		os_atomic_andnot(&psci_smp_started, 1u << cpu, relaxed);        /* nothing of it is left to stop */
 	} else {
-		printf("psci: cpu %d (MPIDR 0x%x) was started %d seconds ago and has not joined: %s\n",
+		psci_smp_log("psci: cpu %d (MPIDR 0x%x) was started %d seconds ago and has not joined: %s\n",
 		    cpu, phys_id, PSCI_SMP_START_SECONDS,
 		    stage >= PSCI_SMP_CPU_IN_KERNEL ? "it got as far as arm_init_cpu()" : "no sign of it since the firmware took the request");
 	}

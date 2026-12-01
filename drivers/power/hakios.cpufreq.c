@@ -79,6 +79,8 @@ epss_domain_count(void)
 {
 	return is_sm8735() ? 4u : 3u;
 }
+#define EPSS_ENABLE             0x00            /* [0]: hardware controls this domain */
+#define EPSS_CORE_COUNT(entry)  (((entry) >> 16) & 7u)
 #define EPSS_DOMAIN_STATE       0x20            /* [7:0] active L-val (multiples of 19.2 MHz) */
 #define EPSS_FREQ_TABLE         0x100           /* a word per row: [31:30] clock source, [7:0] multiple of 19.2 MHz */
 #define EPSS_TABLE_ROWS         40
@@ -125,17 +127,27 @@ epss_row_khz(vm_offset_t base, uint32_t row)
 }
 
 static void
-raise_domain(uint32_t domain, uint32_t cores)
+raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 {
 	uint32_t top = 0, top_khz = 0, was, was_khz = 0;
+	uint32_t allow_turbo = 0;
 	vm_offset_t base;
 
 	base = ml_io_map(epss_phys_base() + domain * EPSS_DOMAIN_SIZE, EPSS_DOMAIN_SIZE);
+	if ((*(volatile uint32_t *)(base + EPSS_ENABLE) & 1u) == 0) {
+		tell("cpufreq: group %u (%u cores): EPSS disabled, skipping\n", domain, cores);
+		return;
+	}
+	PE_parse_boot_argn("cpufreq_turbo", &allow_turbo, sizeof(allow_turbo));
 	for (uint32_t row = 0; row < EPSS_TABLE_ROWS; row++) {
+		uint32_t entry = *(volatile uint32_t *)(base + EPSS_FREQ_TABLE + 4 * row);
 		uint32_t khz = epss_row_khz(base, row);
 
 		if (row > 0 && khz <= top_khz) {
 			break;                  /* the table ends by repeating its last row */
+		}
+		if (!allow_turbo && EPSS_CORE_COUNT(entry) == 1 && row > 0) {
+			continue;               /* skip single-core turbo row unless cpufreq_turbo=1 */
 		}
 		top = row;
 		top_khz = khz;
@@ -147,6 +159,14 @@ raise_domain(uint32_t domain, uint32_t cores)
 	if (top_khz == 0 || top_khz > 5000000) {
 		tell("cpufreq: group %u (%u cores): unexpected table (top=%u khz=%u, was=%u), skipping\n",
 		    domain, cores, top, top_khz, was);
+		return;
+	}
+	if (dry_run || was == top) {
+		uint32_t dstate = *(volatile uint32_t *)(base + EPSS_DOMAIN_STATE);
+		uint32_t cur_mhz = ((dstate & 0xffu) * XO_KHZ) / 1000u;
+		tell("cpufreq: group %u (%u of our cores): row %u (%u MHz) target %u (%u MHz) [%s], dstate=%#x (%u MHz)\n",
+		    domain, cores, was, was_khz / 1000, top, top_khz / 1000,
+		    dry_run ? "dry-run" : "unchanged", dstate, cur_mhz);
 		return;
 	}
 	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top;
@@ -688,9 +708,16 @@ hakios_cpufreq_init(void)
 	/* (whichever core this thread happens to be on, and stays on or not: it only goes to the log) */
 	here = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff;
 	before = loop_speed();
+	uint32_t skip_prime = 0;
+	PE_parse_boot_argn("cpufreq_skip_prime", &skip_prime, sizeof(skip_prime));
+	bool dry_run = (enabled == 2);
 	for (uint32_t domain = 0; domain < domains; domain++) {
 		if (cores[domain] != 0) {
-			raise_domain(domain, cores[domain]);
+			if (skip_prime && is_sm8735() && domain == 2) {
+				tell("cpufreq: group %u (%u cores): skipped (cpufreq_skip_prime=1)\n", domain, cores[domain]);
+				continue;
+			}
+			raise_domain(domain, cores[domain], dry_run);
 		}
 	}
 	printf("cpufreq: on core %u a loop ran at %u, now at %u\n", here, before, loop_speed());

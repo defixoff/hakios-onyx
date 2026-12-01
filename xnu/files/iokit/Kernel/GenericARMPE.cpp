@@ -266,17 +266,19 @@ GenericARMPE::start(IOService * provider)
 		uint32_t later = 28;
 		static thread_call_t later_call;
 
+		bool has_small = false;
 		PE_parse_boot_argn("small_cores_after", &later, sizeof(later));
 		cpus[master_cpu]->run();
 		for (unsigned int number = 0; number < MAX_CPUS; number++) {
 			if (cpus[number] != NULL && number != (unsigned int)master_cpu) {
 				if (later != 0 && ml_get_topology_info()->cpus[number].l2_access_penalty != 0) {
+					has_small = true;
 					continue;
 				}
 				cpus[number]->run();
 			}
 		}
-		if (later != 0) {
+		if (later != 0 && has_small) {
 			uint64_t deadline;
 
 			later_call = thread_call_allocate([](thread_call_param_t, thread_call_param_t) {
