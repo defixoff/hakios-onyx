@@ -442,7 +442,7 @@ struct gpu_buffer {
 	bool                            seen;           /* by the program: mapped, and from then on written by it */
 	uint32_t                        fence;          /* the last submission that names it (0: none has) */
 	uint32_t                        createdFence;   /* fLastFence when allocated (for O(1) fence tracking) */
-	int32_t                         flushIdx;       /* index in fFlushBos (-1 if not tracked) */
+	uint32_t                        flushPos;       /* 1-based index in fFlushBos (0 = not tracked, bzero-safe) */
 };
 
 /*
@@ -573,23 +573,26 @@ HakiosGPUUserClient::start(IOService * provider)
 void
 HakiosGPUUserClient::trackFlushBo(struct gpu_buffer * b)
 {
-	if (b->flushIdx < 0 && fFlushBos != NULL && fFlushCount < GPU_BUFFERS) {
-		b->flushIdx = (int32_t) fFlushCount;
+	if (b->flushPos == 0 && fFlushBos != NULL && fFlushCount < GPU_BUFFERS) {
 		fFlushBos[fFlushCount++] = (uint32_t) (b - fBuffers);
+		b->flushPos = fFlushCount;
 	}
 }
 
 void
 HakiosGPUUserClient::untrackFlushBo(struct gpu_buffer * b)
 {
-	if (b->flushIdx >= 0 && fFlushCount > 0) {
-		uint32_t pos = (uint32_t) b->flushIdx;
-		uint32_t last = fFlushBos[--fFlushCount];
-		if (pos < fFlushCount) {
-			fFlushBos[pos] = last;
-			fBuffers[last].flushIdx = (int32_t) pos;
+	if (b->flushPos != 0) {
+		uint32_t pos = b->flushPos - 1;
+		uint32_t idx = (uint32_t) (b - fBuffers);
+		if (pos < fFlushCount && fFlushBos[pos] == idx) {
+			uint32_t last = fFlushBos[--fFlushCount];
+			if (pos < fFlushCount) {
+				fFlushBos[pos] = last;
+				fBuffers[last].flushPos = pos + 1;
+			}
 		}
-		b->flushIdx = -1;
+		b->flushPos = 0;
 	}
 }
 
@@ -597,7 +600,7 @@ uint32_t
 HakiosGPUUserClient::effectiveFence(const struct gpu_buffer * b) const
 {
 	uint32_t f = b->fence;
-	if (b->flushIdx < 0 && fLastFence != 0 && (int32_t) (fLastFence - b->createdFence) > 0) {
+	if (b->flushPos == 0 && fLastFence != 0 && (int32_t) (fLastFence - b->createdFence) > 0) {
 		if (f == 0 || (int32_t) (fLastFence - f) > 0) {
 			f = fLastFence;
 		}
@@ -833,7 +836,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 	b->seen = false;
 	b->fence = 0;
 	b->createdFence = fLastFence;
-	b->flushIdx = -1;
+	b->flushPos = 0;
 	b->surface = NULL;
 	b->client = false;
 	b->kremap = 0;
@@ -932,6 +935,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 			b->address = found->address;
 			b->size = found->size;
 			b->flags = found->flags;
+			b->createdFence = fLastFence;
 			fNextBuffer = h + 1;
 			fBufferCount++;
 			fBufferBytes += size;

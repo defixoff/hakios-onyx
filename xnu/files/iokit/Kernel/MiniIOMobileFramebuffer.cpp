@@ -1147,10 +1147,13 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 		if (addr != 0 && addr != 0xffffffffu && dpos < (int)sizeof(dump) - 32) {
 			dpos += snprintf(dump + dpos, sizeof(dump) - dpos, "%s=%#x/%u ", sspps[i].name, addr, stride & 0xffffu);
 		}
-		if (matchCount < 2 && addr >= (uint32_t) fbPhys && addr < (uint32_t)(fbPhys + fbBytes) &&
-		    (stride & 0xffffu) == fRowBytes) {
+		/* Match either front (fbPhys) or warm-reboot back buffer (fbPhys + DPU_FLIP_STRIDE_BYTES). */
+		uint32_t phys1_u32 = (uint32_t)(fbPhys + DPU_FLIP_STRIDE_BYTES);
+		bool inBuf0 = addr >= (uint32_t) fbPhys && addr < (uint32_t)(fbPhys + fbBytes);
+		bool inBuf1 = addr >= phys1_u32 && addr < phys1_u32 + (uint32_t) fbBytes;
+		if (matchCount < 2 && (inBuf0 || inBuf1) && (stride & 0xffffu) == fRowBytes) {
 			matchOff[matchCount] = sspps[i].off;
-			matchDelta[matchCount] = addr - (uint32_t) fbPhys;
+			matchDelta[matchCount] = inBuf1 ? (addr - phys1_u32) : (addr - (uint32_t) fbPhys);
 			matchName[matchCount] = sspps[i].name;
 			matchFlush |= sspps[i].flush;
 			matchCount++;
@@ -1179,10 +1182,20 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 		return;
 	}
 	uint64_t phys1 = fbPhys + DPU_FLIP_STRIDE_BYTES;
-	vm_offset_t map1 = ml_io_map_wcomb((vm_offset_t) phys1, (vm_size_t) fbBytes);
-	if (map1 == 0) {
+	IOMemoryDescriptor * desc1 = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) phys1, (IOByteCount) fbBytes, kIODirectionInOut);
+	if (desc1 == NULL) {
+		snprintf(fFlipDiag, sizeof(fFlipDiag), "IOMemoryDescriptor::withPhysicalAddress(%#llx, %llu) failed", phys1, fbBytes);
+		IOLog("MiniIOMobileFramebuffer: fb_flip: %s\n", fFlipDiag);
 		return;
 	}
+	IOMemoryMap * mapObj1 = desc1->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+	desc1->release();
+	if (mapObj1 == NULL) {
+		snprintf(fFlipDiag, sizeof(fFlipDiag), "createMappingInTask(%#llx, %llu) failed", phys1, fbBytes);
+		IOLog("MiniIOMobileFramebuffer: fb_flip: %s\n", fFlipDiag);
+		return;
+	}
+	vm_offset_t map1 = (vm_offset_t) mapObj1->getVirtualAddress();
 	IOLockLock(fLock);
 	fFlipMdp = mdp;
 	fFlipSsppCount = matchCount;
@@ -1196,6 +1209,7 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 	fFlipBuf[1] = (uint8_t *) map1;
 	fFlipPhys[0] = (uint32_t) fbPhys;
 	fFlipPhys[1] = (uint32_t) phys1;
+	memcpy(fFlipBuf[1], fFlipBuf[0], (size_t) fbBytes);
 	fFlipBack = 1;
 	fBase = fFlipBuf[1];
 	fFlipEnabled = true;
@@ -1707,6 +1721,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 	IOLockUnlock(fSwapLock);
 	IOLockLock(fLock);
+	if (fFlipEnabled) {
+		/* Ensure DPU latched the previous flip on VSYNC before we draw into the former front buffer. */
+		for (unsigned w = 0; w < 50 && (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0; w++) {
+			IODelay(200);
+		}
+	}
 	if (fLastFrame != 0) {
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
 		nanos /= NSEC_PER_MSEC;
