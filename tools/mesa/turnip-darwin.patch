@@ -140,12 +140,16 @@ index 62ebfd0..adb4e9c 100644
 +   } else if (const VkImportMemoryHostPointerInfoEXT *host_info =
 +                 vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT)) {
 +      /* an IOSurface's memory: the kernel makes a buffer of the surface (as of a dma-buf, whose fd is its ID here) */
-+      /* any other pages: the kernel wires them (its userptr; "fd" -1 with the pointer beside it) */
++      /* any other pages (or stale/wrapped surface fallback): the kernel wires them (its userptr; "fd" -1) */
 +      uint32_t surface = hakios_drm_host_surface_at(host_info->pHostPointer, pAllocateInfo->allocationSize);
-+      if (surface == 0)
++      result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      if (surface != 0)
++         result = tu_bo_init_dmabuf(device, &mem->bo, pAllocateInfo->allocationSize, (int) surface);
++      if (result != VK_SUCCESS) {
 +         tu_darwin_host_pointer = host_info->pHostPointer;
-+      result = tu_bo_init_dmabuf(device, &mem->bo, pAllocateInfo->allocationSize, surface != 0 ? (int) surface : -1);
-+      tu_darwin_host_pointer = NULL;
++         result = tu_bo_init_dmabuf(device, &mem->bo, pAllocateInfo->allocationSize, -1);
++         tu_darwin_host_pointer = NULL;
++      }
 +#endif
     } else if (mem->vk.ahardware_buffer) {
  #if DETECT_OS_ANDROID

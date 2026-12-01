@@ -185,8 +185,10 @@ struct hakios_show {
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_ASK_AGAIN_US        50              /* initial poll interval while waiting for the core */
 #define GPU_ASK_AGAIN_SLOW_US   150             /* poll interval after 2 ms of waiting */
-#define GPU_PUSH_AGAIN_MS       100             /* unchanged-seed / large client BO periodic re-flush interval */
+#define GPU_PUSH_AGAIN_MS       100             /* large writable client BO periodic re-flush interval */
 #define GPU_CLIENT_FAST_BYTES   (64u << 10)     /* small dynamic client BOs (uniforms/rings) always flushed */
+/* Boot-arg gpu_surf_reflush_ms=N: periodic re-flush for unchanged-seed IOSurfaces (0 = seed-driven only). */
+static TUNABLE(uint32_t, gSurfaceReflushMs, "gpu_surf_reflush_ms", 0);
 
 static inline void
 gpuCleanInvalidateRange(const void * start, uint64_t size)
@@ -460,7 +462,7 @@ struct gpu_left {
 	uint64_t                        address, size;
 	uint32_t                        fence, flags;
 };
-#define GPU_LEFT                64
+#define GPU_LEFT                128
 
 /*
  * A buffer of the program's own given back, and done with: kept, memory and place in the GPU's
@@ -480,8 +482,8 @@ struct gpu_kept {
 	uint64_t                        address, size, since;
 	uint32_t                        flags;
 };
-#define GPU_KEPT                96
-#define GPU_KEPT_BYTES          (160ull << 20)
+#define GPU_KEPT                256
+#define GPU_KEPT_BYTES          (384ull << 20)
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
 #define GPU_KEEP_FROM           (16u << 10)     /* bytes: recycle command/staging/texture buffers >= 16 KB */
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
@@ -498,9 +500,9 @@ class HakiosGPUUserClient : public IOUserClient
 	uint64_t                fBufferBytes;
 	uint32_t                fSubmits;
 	uint32_t                fStrangers;             /* requests that named a buffer the client does not have */
-	struct gpu_left         fLeft[GPU_LEFT];
+	struct gpu_left *       fLeft;
 	uint32_t                fLeftCount;
-	struct gpu_kept         fKept[GPU_KEPT];
+	struct gpu_kept *       fKept;
 	uint64_t                fKeptBytes;
 	IOLock *                fSubmitLock;
 	struct msm_gem_submit_bo *  fSubmitBos;
@@ -556,10 +558,12 @@ HakiosGPUUserClient::start(IOService * provider)
 		return false;
 	}
 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
+	fLeft = IONewZero(struct gpu_left, GPU_LEFT);
+	fKept = IONewZero(struct gpu_kept, GPU_KEPT);
 	fSubmitLock = IOLockAlloc();
 	fSubmitCmds = IONew(struct msm_gem_submit_cmd, GPU_SUBMIT_CMDS);
 	fFlushBos = IONew(uint32_t, GPU_BUFFERS);
-	if (fBuffers == NULL || fSubmitLock == NULL || fSubmitCmds == NULL || fFlushBos == NULL) {
+	if (fBuffers == NULL || fLeft == NULL || fKept == NULL || fSubmitLock == NULL || fSubmitCmds == NULL || fFlushBos == NULL) {
 		return false;
 	}
 	return true;
@@ -729,8 +733,10 @@ HakiosGPUUserClient::clientClose(void)
 			}
 		}
 		reap();
-		for (uint32_t i = 0; i < GPU_KEPT; i++) {
-			dropKept(&fKept[i]);
+		if (fKept != NULL) {
+			for (uint32_t i = 0; i < GPU_KEPT; i++) {
+				dropKept(&fKept[i]);
+			}
 		}
 		if (fLeftCount != 0) {
 			IOLog("HakiosGPU: the GPU is not done with %u buffers of a program that is gone: they stay its own\n", fLeftCount);
@@ -763,6 +769,16 @@ HakiosGPUUserClient::free(void)
 	if (fSubmitLock != NULL) {
 		IOLockFree(fSubmitLock);
 		fSubmitLock = NULL;
+	}
+	if (fKept != NULL) {
+		IODelete(fKept, struct gpu_kept, GPU_KEPT);
+		fKept = NULL;
+		fKeptBytes = 0;
+	}
+	if (fLeft != NULL) {
+		IODelete(fLeft, struct gpu_left, GPU_LEFT);
+		fLeft = NULL;
+		fLeftCount = 0;
 	}
 	if (fBuffers != NULL) {
 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
@@ -1192,8 +1208,15 @@ HakiosGPUUserClient::flushOneBo(struct gpu_buffer * b, uint64_t began, uint64_t 
 	if (b->surface != NULL) {
 		uint32_t seed = b->surface->shared()->seed;
 
-		if (seed == b->seed && !b->seen && began - b->pushed < again) {
-			return;
+		if (seed == b->seed && !b->seen) {
+			if (gSurfaceReflushMs == 0) {
+				return;
+			}
+			uint64_t surfAgain;
+			nanoseconds_to_absolutetime((uint64_t) gSurfaceReflushMs * NSEC_PER_MSEC, &surfAgain);
+			if (began - b->pushed < surfAgain) {
+				return;
+			}
 		}
 		b->seed = seed;
 		b->pushed = began;

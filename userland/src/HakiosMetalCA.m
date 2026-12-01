@@ -2179,11 +2179,33 @@ hm_boot_arg_set(const char *what)
 			size_t size = sizeof(args) - 1;
 			const char *at;
 
-			if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "tu_debug=")) != NULL) {
-				strlcpy(value, at + 9, sizeof(value));
-				value[strcspn(value, " ")] = 0;
-				setenv("TU_DEBUG", value, 1);
-				hm_print("metal2vulkan: TU_DEBUG=%s\n", value);
+			if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+				if ((at = strstr(args, "tu_debug=")) != NULL) {
+					strlcpy(value, at + 9, sizeof(value));
+					value[strcspn(value, " ")] = 0;
+					setenv("TU_DEBUG", value, 1);
+					hm_print("metal2vulkan: TU_DEBUG=%s\n", value);
+				}
+				if ((at = strstr(args, "tu_autotune_algo=")) != NULL) {
+					strlcpy(value, at + 17, sizeof(value));
+					value[strcspn(value, " ")] = 0;
+					setenv("TU_AUTOTUNE_ALGO", value, 1);
+					hm_print("metal2vulkan: TU_AUTOTUNE_ALGO=%s\n", value);
+				}
+				if ((at = strstr(args, "tu_autotune_flags=")) != NULL) {
+					strlcpy(value, at + 18, sizeof(value));
+					value[strcspn(value, " ")] = 0;
+					if (value[0] != '\0' && strcmp(value, "none") != 0) {
+						setenv("TU_AUTOTUNE_FLAGS", value, 1);
+						hm_print("metal2vulkan: TU_AUTOTUNE_FLAGS=%s\n", value);
+					}
+				} else {
+					/* Route multi-draw compositing passes (>= 10 draws) directly to on-chip 2.4 MB GMEM
+					 * on Adreno 825 while keeping single-draw fullscreen passes on sysmem. */
+					setenv("TU_AUTOTUNE_FLAGS", "big_gmem", 0);
+				}
+			} else {
+				setenv("TU_AUTOTUNE_FLAGS", "big_gmem", 0);
 			}
 		}
 		/* Turnip's and the runtime's own messages (stderr) into this log only when m2v_log=1 */
