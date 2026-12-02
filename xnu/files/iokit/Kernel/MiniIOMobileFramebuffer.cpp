@@ -265,6 +265,51 @@ static TUNABLE(uint32_t, gBeam, "fb_beam", 1);
 static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 /* Boot-arg fb_hwscale=1: program DPU v10 VIG0 QSEED3LITE/QSEED4 hardware scaler (fWidth x fHeight -> panel) to avoid CPU scaling. */
 static TUNABLE(uint32_t, gHwScale, "fb_hwscale", 1);
+/* Boot-arg fb_direct=1: zero-copy direct scanout of fullscreen BGRA IOSurfaces from cont_splash_region via DPU VIG0. */
+static TUNABLE(uint32_t, gDirectScanout, "fb_direct", 1);
+static IOLock * gDirectLock;
+static bool gDirectReady;
+static uint32_t gDirectWidth, gDirectHeight;
+static uint64_t gDirectSlotSize;
+static uint64_t gDirectSlotPhys[2];
+static bool gDirectSlotUsed[2];
+
+bool
+MiniFBAllocScanoutSlot(uint32_t width, uint32_t height, uint32_t bpe, uint32_t format, uint64_t bytes, uint64_t * physOut)
+{
+	if (!gDirectReady || gDirectLock == NULL || bpe != 4 || format != 0x42475241u ||
+	    width != gDirectWidth || height != gDirectHeight || bytes > gDirectSlotSize) {
+		return false;
+	}
+	bool got = false;
+	IOLockLock(gDirectLock);
+	for (unsigned i = 0; i < 2; i++) {
+		if (!gDirectSlotUsed[i] && gDirectSlotPhys[i] != 0) {
+			gDirectSlotUsed[i] = true;
+			*physOut = gDirectSlotPhys[i];
+			got = true;
+			break;
+		}
+	}
+	IOLockUnlock(gDirectLock);
+	return got;
+}
+
+void
+MiniFBFreeScanoutSlot(uint64_t phys)
+{
+	if (gDirectLock == NULL || phys == 0) {
+		return;
+	}
+	IOLockLock(gDirectLock);
+	for (unsigned i = 0; i < 2; i++) {
+		if (gDirectSlotPhys[i] == phys) {
+			gDirectSlotUsed[i] = false;
+			break;
+		}
+	}
+	IOLockUnlock(gDirectLock);
+}
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern "C" uint64_t kvtophys(vm_offset_t va);
@@ -498,6 +543,9 @@ public:
 	unsigned        fFlipFront;             /* buffer currently scanned out by DPU */
 	int             fFlipPending;           /* buffer queued in CTL_FLUSH (-1 if none) */
 	unsigned        fFlipBack;              /* current draw target buffer index */
+	MiniIOSurface * fDirectCur;             /* surface currently scanned out by DPU (retained) */
+	MiniIOSurface * fDirectPrev;            /* previous surface kept until next flip completes */
+	uint32_t        fStatDirect;            /* frames presented via zero-copy direct scanout */
 	char            fFlipDiag[256];         /* diagnostic summary re-logged at t=60s */
 	uint32_t        fStatScans, fStatScansMissed;   /* ... frames in time for the next scan, and those that were not */
 	/* ... for each thread's share of the rows: how many, their time, begun after the scan reached them or not done before it left them, and done after it reached them */
@@ -1485,6 +1533,32 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 			fHwScaleEnabled = true;
 		}
 	}
+	if (gDirectScanout != 0 && fFlipEnabled && fHwScaleEnabled && fFlipSsppCount == 1 && fFlipCount >= 3) {
+		if (gDirectLock == NULL) {
+			gDirectLock = IOLockAlloc();
+		}
+		if (gDirectLock != NULL) {
+			/* Ensure DPU is scanning slot 0 before handing slots 1 & 2 to direct-scanout IOSurface pool. */
+			if (fFlipFront != 0) {
+				memcpy(fFlipBuf[0], fFlipBuf[fFlipFront], (size_t) fbBytes);
+				__asm__ volatile ("dsb sy" ::: "memory");
+				*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR) = fFlipPhys[0];
+				*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
+				fFlipFront = 0;
+				fFlipPending = -1;
+				fFlipBack = 0;
+				fBase = fFlipBuf[0];
+			}
+			gDirectWidth = fWidth;
+			gDirectHeight = fHeight;
+			gDirectSlotSize = DPU_FLIP_STRIDE_BYTES;
+			gDirectSlotPhys[0] = fFlipPhys[1];
+			gDirectSlotPhys[1] = fFlipPhys[2];
+			gDirectSlotUsed[0] = false;
+			gDirectSlotUsed[1] = false;
+			gDirectReady = true;
+		}
+	}
 	IOLockUnlock(fLock);
 	char scaleInfo[96] = "";
 	if (fHwScaleEnabled) {
@@ -1513,6 +1587,12 @@ void
 IOMobileFramebuffer::flipBegin(void)
 {
 	if (!fFlipEnabled) {
+		return;
+	}
+	if (gDirectReady) {
+		/* Slots 1 & 2 belong to the direct-scanout IOSurface pool; fallback copies draw into slot 0. */
+		fFlipBack = 0;
+		fBase = fFlipBuf[0];
 		return;
 	}
 	bool pending = (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0;
@@ -1549,6 +1629,9 @@ IOMobileFramebuffer::flipCommit(void)
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	for (unsigned i = 0; i < fFlipSsppCount; i++) {
+		if (gDirectReady) {
+			*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[i] + SSPP_SRC_YSTRIDE0) = fRowBytes;
+		}
 		*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[i] + SSPP_SRC0_ADDR) = fFlipPhys[fFlipBack] + fFlipSsppDelta[i];
 	}
 	*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
@@ -2074,7 +2157,26 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 	IOLockUnlock(fSwapLock);
 	IOLockLock(fLock);
-	flipBegin();
+	bool directFlip = false;
+	MiniIOSurface * directSurf = NULL;
+	if (gDirectReady && fFlipEnabled && fHwScaleEnabled && fFlipSsppCount == 1) {
+		uint32_t sid0 = swapWord(swap, SWAP_SURFACE(0));
+		if (sid0 != 0 && swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 &&
+		    swapWord(swap, SWAP_SURFACE(3)) == 0 && surfaces[0] != NULL && surfaces[0]->scanoutPhys != 0 &&
+		    surfaces[0]->info.bytesPerElement == 4 && surfaces[0]->info.planeCount == 0) {
+			int32_t dsrc[4], ddst[4];
+			memcpy(dsrc, swap + SWAP_SOURCE(0), sizeof(dsrc));
+			memcpy(ddst, swap + SWAP_DEST(0), sizeof(ddst));
+			if (dsrc[0] == 0 && dsrc[1] == 0 && dsrc[2] == (int32_t) fWidth && dsrc[3] == (int32_t) fHeight &&
+			    ddst[0] == 0 && ddst[1] == 0 && ddst[2] == (int32_t) fWidth && ddst[3] == (int32_t) fHeight) {
+				directFlip = true;
+				directSurf = surfaces[0];
+			}
+		}
+	}
+	if (!directFlip) {
+		flipBegin();
+	}
 	if (fLastFrame != 0) {
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
 		nanos /= NSEC_PER_MSEC;
@@ -2092,7 +2194,35 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+	if (directFlip) {
+		layers = 1;
+		uint32_t sid0 = swapWord(swap, SWAP_SURFACE(0));
+		for (unsigned i = 0; i < 8; i++) {
+			if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid0) {
+				fStatSurfaces[i] = sid0;
+				break;
+			}
+		}
+		if (!fGraphics) {
+			fGraphics = true;
+			PE_initialize_console(NULL, kPEGraphicsMode);
+		}
+		if (fDirectCur != directSurf) {
+			directSurf->retain();
+			if (fDirectPrev != NULL) {
+				fDirectPrev->release();
+			}
+			fDirectPrev = fDirectCur;
+			fDirectCur = directSurf;
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC_YSTRIDE0) = directSurf->info.bytesPerRow;
+		*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR) = directSurf->scanoutPhys;
+		*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
+		recorded = directSurf;
+		gShownSurface = sid0;
+		fStatDirect++;
+	} else for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 		int32_t src[4], dst[4];
 		MiniIOSurface * s;
@@ -2141,7 +2271,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			}
 		}
 	}
-	flipCommit();
+	if (!directFlip) {
+		flipCommit();
+	}
 	drawn = mach_absolute_time();
 	if (recorded != NULL) {
 		record(recorded);
@@ -2172,12 +2304,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		absolutetime_to_nanoseconds(fStatDrawing, &drawing);
 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
-		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver, after %llu us "
+		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver (direct=%u), after %llu us "
 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
 		    "%u gave up; %u swaps came a refresh late themselves; %u frames drawn again filtered; %u of %u too late for the next scan\n", fStatFrames, nanos / NSEC_PER_MSEC,
-		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
+		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC, fStatDirect,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
+		fStatDirect = 0;
 		fStatScans = fStatScansMissed = 0;
 		if (fBeamIntf != 0) {
 			char shares[8 * 24] = "";

@@ -58,6 +58,8 @@ bool hakios_gpu_parameter(uint32_t which, uint64_t * value);
 uint64_t hakios_gpu_address(uint64_t size);
 void hakios_gpu_address_free(uint64_t address, uint64_t size);
 bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+bool hakios_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only);
+bool hakios_gpu_recover(void);
 void hakios_gpu_mapped(void);
 void hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void * start, uint64_t size);
@@ -180,12 +182,12 @@ struct hakios_show {
 
 #define GPU_BUFFERS             8192            /* a client's, at most */
 #define GPU_BUFFER_MAX          (256u << 20)
-#define GPU_SUBMIT_CMDS         128
+#define GPU_SUBMIT_CMDS         512
 #define GPU_SUBMIT_BOS          8192
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_ASK_AGAIN_US        50              /* initial poll interval while waiting for the core */
 #define GPU_ASK_AGAIN_SLOW_US   150             /* poll interval after 2 ms of waiting */
-#define GPU_PUSH_AGAIN_MS       100             /* large writable client BO periodic re-flush interval */
+#define GPU_PUSH_AGAIN_MS       250             /* large writable client BO periodic re-flush interval */
 #define GPU_CLIENT_FAST_BYTES   (64u << 10)     /* small dynamic client BOs (uniforms/rings) always flushed */
 /* Boot-arg gpu_surf_reflush_ms=N: periodic re-flush for unchanged-seed IOSurfaces (0 = seed-driven only). */
 static TUNABLE(uint32_t, gSurfaceReflushMs, "gpu_surf_reflush_ms", 0);
@@ -271,8 +273,12 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		return true;
 	}
 	if (milliseconds >= 1000 && !gGPUReported) {
-		gGPUReported = true;
 		hakios_gpu_report("no answer");
+		if (hakios_gpu_recover()) {
+			IOLog("HakiosGPU: recovered GPU after hang (fence %u)\n", fence);
+			return true;
+		}
+		gGPUReported = true;
 	}
 	return false;
 }
@@ -485,11 +491,12 @@ struct gpu_kept {
 	uint64_t                        address, size, since;
 	uint32_t                        flags;
 };
-#define GPU_KEPT                512
+#define GPU_KEPT                1024
 #define GPU_KEPT_BYTES          (512ull << 20)
 #define GPU_KEPT_SECONDS        120             /* a buffer not asked for again in so long is let go */
 #define GPU_KEEP_FROM           PAGE_SIZE       /* bytes: recycle all page-sized+ command/staging/texture buffers */
-static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 2);      /* boot-arg gpu_keep=0: none kept; 1: unclean; 2 (default): cleared on reuse */
+static TUNABLE(uint32_t, gGPUSlab, "gpu_slab", 1);      /* boot-arg gpu_slab=1: quantize <=256KB GEM BOs to 16K/64K/256K slab buckets */
 struct gpu_surf_kept {
 	MiniIOSurface *                 surface;        /* NULL: free */
 	IOMemoryDescriptor *            memory;
@@ -523,6 +530,9 @@ class HakiosGPUUserClient : public IOUserClient
 	struct msm_gem_submit_bo *  fSubmitBos;
 	uint32_t                fSubmitBosCap;
 	struct msm_gem_submit_cmd * fSubmitCmds;
+	uint32_t *              fSubmitCmdHandles;
+	uint64_t *              fSubmitAddrs;
+	uint32_t *              fSubmitWords;
 	uint32_t *              fFlushBos;              /* compact list of dirty/surface/client BO indices in fBuffers */
 	uint32_t                fFlushCount;
 	uint32_t                fLastFence;             /* last fence submitted via fastList (O(1) for non-tracked WC BOs) */
@@ -580,8 +590,12 @@ HakiosGPUUserClient::start(IOService * provider)
 	fSurfCache = IONewZero(struct gpu_surf_kept, GPU_SURF_CACHE);
 	fSubmitLock = IOLockAlloc();
 	fSubmitCmds = IONew(struct msm_gem_submit_cmd, GPU_SUBMIT_CMDS);
+	fSubmitCmdHandles = IONew(uint32_t, GPU_SUBMIT_CMDS);
+	fSubmitAddrs = IONew(uint64_t, GPU_SUBMIT_CMDS);
+	fSubmitWords = IONew(uint32_t, GPU_SUBMIT_CMDS);
 	fFlushBos = IONew(uint32_t, GPU_BUFFERS);
-	if (fBuffers == NULL || fLeft == NULL || fKept == NULL || fSurfCache == NULL || fSubmitLock == NULL || fSubmitCmds == NULL || fFlushBos == NULL) {
+	if (fBuffers == NULL || fLeft == NULL || fKept == NULL || fSurfCache == NULL || fSubmitLock == NULL ||
+	    fSubmitCmds == NULL || fSubmitCmdHandles == NULL || fSubmitAddrs == NULL || fSubmitWords == NULL || fFlushBos == NULL) {
 		return false;
 	}
 	return true;
@@ -792,6 +806,18 @@ HakiosGPUUserClient::free(void)
 		IODelete(fSubmitCmds, struct msm_gem_submit_cmd, GPU_SUBMIT_CMDS);
 		fSubmitCmds = NULL;
 	}
+	if (fSubmitCmdHandles != NULL) {
+		IODelete(fSubmitCmdHandles, uint32_t, GPU_SUBMIT_CMDS);
+		fSubmitCmdHandles = NULL;
+	}
+	if (fSubmitAddrs != NULL) {
+		IODelete(fSubmitAddrs, uint64_t, GPU_SUBMIT_CMDS);
+		fSubmitAddrs = NULL;
+	}
+	if (fSubmitWords != NULL) {
+		IODelete(fSubmitWords, uint32_t, GPU_SUBMIT_CMDS);
+		fSubmitWords = NULL;
+	}
 	if (fFlushBos != NULL) {
 		IODelete(fFlushBos, uint32_t, GPU_BUFFERS);
 		fFlushBos = NULL;
@@ -869,9 +895,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 			break;
 		}
 		uint64_t run = MIN((uint64_t) length, size - offset) & ~4095ULL;
-		for (uint64_t p = 0; p < run && mapped; p += 4096) {
-			mapped = hakios_gpu_map(b->address + offset + p, phys + p, flags & MSM_BO_GPU_READONLY);
-		}
+		mapped = hakios_gpu_map_range(b->address + offset, phys, run, flags & MSM_BO_GPU_READONLY);
 		offset += run;
 	}
 	hakios_gpu_mapped();
@@ -1012,6 +1036,11 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 
 	if (size == 0 || size > GPU_BUFFER_MAX) {
 		return kIOReturnBadArgument;
+	}
+	if (gGPUSlab != 0 && size <= (256u << 10)) {
+		if (size <= (16u << 10)) size = 16u << 10;
+		else if (size <= (64u << 10)) size = 64u << 10;
+		else size = 256u << 10;
 	}
 	/*
 	 * Reclaim any GPU-completed buffers from fLeft before searching fKept, then prefer an
@@ -1427,9 +1456,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 {
 	struct msm_gem_submit_bo * bos = NULL;
 	struct msm_gem_submit_cmd * cmds = NULL;
-	uint32_t cmdHandles[GPU_SUBMIT_CMDS];
-	uint64_t addresses[GPU_SUBMIT_CMDS];
-	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
+	uint32_t * cmdHandles = fSubmitCmdHandles;
+	uint64_t * addresses = fSubmitAddrs;
+	uint32_t * words = fSubmitWords;
+	uint32_t count = 0;
 	uint64_t began, nanos, again;
 	bool fastList = request->nr_bos > 64 && !gpu_log;
 	IOReturn ret = kIOReturnBadArgument;
@@ -1573,8 +1603,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	}
 	reap();
 	if (request->fence == 0 && !gGPUReported) {
-		gGPUReported = true;
 		hakios_gpu_report("the ring is full");
+		if (hakios_gpu_recover()) {
+			request->fence = hakios_gpu_submit(addresses, words, count);
+		}
+		if (request->fence == 0) {
+			gGPUReported = true;
+		}
 	}
 	if (fSubmits++ < 4) {
 		/* (addresses and words are only set up to `count`: with no command buffer among the commands, the first would be stack garbage) */

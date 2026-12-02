@@ -105,8 +105,11 @@ class MiniIOSurface : public OSObject
 public:
 	uint32_t                        sid;
 	uint32_t                        holders;        /* clients, send rights, kernel users */
-	IOBufferMemoryDescriptor *      memory;         /* one page of shared state, then the pixels */
+	IOMemoryDescriptor *            memory;         /* one page of shared state, then the pixels */
+	IOMemoryMap *                   kmap;           /* kernel mapping when backed by cont_splash direct scanout */
 	uint8_t *                       kbase;          /* the same, in the kernel */
+	uint64_t                        scanoutSlotPhys;/* cont_splash slot base phys (0 = normal RAM) */
+	uint32_t                        scanoutPhys;    /* cont_splash pixel phys for DPU direct scanout (0 = none) */
 	/*
 	 * ... unless the surface was made around memory its maker has already (IOSurfaceAddress):
 	 * then the pixels are that memory, held in place and seen from the kernel as well, and
@@ -170,6 +173,8 @@ MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint3
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
 mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
+bool            MiniFBAllocScanoutSlot(uint32_t width, uint32_t height, uint32_t bpe, uint32_t format, uint64_t bytes, uint64_t * physOut);
+void            MiniFBFreeScanoutSlot(uint64_t phys);
 
 
 #endif /* _IOKIT_MINIIOSURFACE_H */

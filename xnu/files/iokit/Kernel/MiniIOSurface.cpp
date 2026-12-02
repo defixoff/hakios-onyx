@@ -302,8 +302,14 @@ MiniIOSurface::free(void)
 		vm_deallocate(kernel_map, (vm_address_t)clientKRemap, info.allocSize);
 		clientKRemap = 0;
 	}
-	if (memory != NULL) {
-		surfaceMemoryBack(memory);
+	if (scanoutSlotPhys != 0) {
+		OSSafeReleaseNULL(kmap);
+		OSSafeReleaseNULL(memory);
+		MiniFBFreeScanoutSlot(scanoutSlotPhys);
+		scanoutSlotPhys = 0;
+		scanoutPhys = 0;
+	} else if (memory != NULL) {
+		surfaceMemoryBack((IOBufferMemoryDescriptor *) memory);
 		memory = NULL;
 	}
 	OSObject::free();
@@ -642,15 +648,45 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		}
 	}
 
-	s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
-	if (s->memory == NULL) {
-		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
-		    gSurfaceBytes >> 20);
-		s->release();
-		*error = kIOReturnNoMemory;
-		return NULL;
+	uint64_t slotPhys = 0;
+	if (wrapped == NULL && planeCount == 0 && bpe == 4 && format == 0x42475241u &&
+	    MiniFBAllocScanoutSlot(width, height, bpe, format, (uint64_t) PAGE_SIZE + alloc, &slotPhys)) {
+		IOMemoryDescriptor * desc = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) slotPhys,
+		    (IOByteCount) (PAGE_SIZE + alloc), kIODirectionInOut);
+		IOMemoryMap * kmap = desc != NULL ? desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+		if (desc != NULL && kmap != NULL) {
+			s->memory = desc;
+			s->kmap = kmap;
+			s->kbase = (uint8_t *) kmap->getVirtualAddress();
+			s->scanoutSlotPhys = slotPhys;
+			s->scanoutPhys = (uint32_t) (slotPhys + PAGE_SIZE);
+			/* Avoid bzero (dc zva faults on Normal-NC/WC memory). */
+			volatile uint64_t * zp = (volatile uint64_t *) s->kbase;
+			size_t zwords = ((size_t) PAGE_SIZE + alloc) / sizeof(uint64_t);
+			for (size_t zi = 0; zi < zwords; zi++) {
+				zp[zi] = 0;
+			}
+			__asm__ volatile ("dsb sy" ::: "memory");
+			IOLog("MiniIOSurface: direct-scanout surface (%ux%u 'BGRA', stride %u) at cont_splash %#llx (pixels %#x)\n",
+			    width, height, bpr, slotPhys, s->scanoutPhys);
+		} else {
+			OSSafeReleaseNULL(kmap);
+			OSSafeReleaseNULL(desc);
+			MiniFBFreeScanoutSlot(slotPhys);
+		}
 	}
-	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
+	if (s->memory == NULL) {
+		IOBufferMemoryDescriptor * buf = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+		if (buf == NULL) {
+			IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
+			    gSurfaceBytes >> 20);
+			s->release();
+			*error = kIOReturnNoMemory;
+			return NULL;
+		}
+		s->memory = buf;
+		s->kbase = (uint8_t *) buf->getBytesNoCopy();
+	}
 	s->values = OSDictionary::withCapacity(4);
 	s->kpixels = s->kbase + PAGE_SIZE;
 	if (wrapped != NULL) {
@@ -1053,7 +1089,8 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 		fRefs = refs;
 		fRefCapacity = capacity;
 	}
-	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere);
+	map = surface->memory->createMappingInTask(fTask, 0,
+	    kIOMapAnywhere | (surface->scanoutSlotPhys != 0 ? kIOMapWriteCombineCache : 0));
 	if (map == NULL) {
 		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
 		return NULL;

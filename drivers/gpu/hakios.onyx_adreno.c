@@ -513,15 +513,17 @@ step_clocks(void)
 		return false;
 	}
 
-	uint32_t hub_600 = 1;
-	PE_parse_boot_argn("gpu_hub_600", &hub_600, sizeof(hub_600));
-	announce(hub_600 ?
-	    "in gpucc: set gmu_clk_src to 200 MHz (gpll0_div/1.5) and hub_clk_src to 600 MHz (gpll0/1; hub_div=1 -> 300 MHz)" :
-	    "in gpucc: set gmu_clk_src to 200 MHz (gpll0_div/1.5) and hub_clk_src to 300 MHz (gpll0/2)");
+	uint32_t hub_mhz = 400;
+	PE_parse_boot_argn("gpu_hub_mhz", &hub_mhz, sizeof(hub_mhz));
+	uint32_t hub_rcg = (hub_mhz >= 600) ? RCG_GPLL0(2) : ((hub_mhz >= 400) ? RCG_GPLL0(3) : RCG_GPLL0(2));
+	uint32_t hub_div = (hub_mhz >= 400) ? 0u : 1u;
+	announce("in gpucc: set gmu_clk_src to 200 MHz and hub_clk");
 	if (!clock_source("gmu_clk_src", GPUCC_GMU_RCGR, RCG_GPLL0_DIV(3)) ||
-	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, hub_600 ? RCG_GPLL0(2) : RCG_GPLL0(4))) {
+	    !clock_source("hub_clk_src", GPUCC_HUB_RCGR, hub_rcg)) {
 		return false;
 	}
+	put(&gpucc, "hub_div", GPUCC_HUB_DIV, hub_div);
+	printf("adreno: %u: hub_clk configured: target=%u MHz (rcg=%#x hub_div=%u)\n", step, hub_mhz, hub_rcg, hub_div);
 
 	announce("in gpucc: turn on the clocks of the GMU, hub and SMMU");
 	if (!clock_on(&gpucc, "cb", GPUCC_CB_CBCR, false) ||
@@ -882,8 +884,11 @@ step_gmu_memory(void)
 
 /* ---- SMMU page tables -------------------------------------------------------------------------------- */
 
+#define PTE_BLOCK               1ull
 #define PTE_TABLE               3ull
 #define PTE_PAGE                3ull
+#define SMMU_BLOCK_SIZE         (2ull << 20)
+#define SMMU_BLOCK_MASK         (SMMU_BLOCK_SIZE - 1ull)
 #define PTE_CACHED              (1ull << 2)
 #define PTE_UNPRIVILEGED        (1ull << 6)
 #define PTE_READ_ONLY           (1ull << 7)
@@ -1002,7 +1007,10 @@ space_next(struct gpu_space *space, uint64_t *entry)
 {
 	uint64_t *table;
 
-	if (*entry & 1) {
+	if ((*entry & 3) == PTE_BLOCK) {
+		return NULL;
+	}
+	if ((*entry & 3) == PTE_TABLE) {
 		for (uint32_t i = 0; i < space->table_count; i++) {
 			if (space->tables[i].phys == (*entry & PTE_ADDRESS)) {
 				return space->tables[i].table;
@@ -1044,6 +1052,57 @@ space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t att
 	level3[address >> 12 & 0x1ff] = phys == 0 && attributes == 0 ? 0 : phys | attributes | PTE_PAGE;
 	space_changed(space, level3);
 	return true;
+}
+
+static bool
+space_map_block(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t attributes)
+{
+	uint64_t *level2;
+
+	if (address >> 39 || (address & SMMU_BLOCK_MASK) || (phys & SMMU_BLOCK_MASK)) {
+		return false;
+	}
+	if (space->root == NULL && (space->root = space_new_table(space)) == NULL) {
+		return false;
+	}
+	level2 = space_next(space, &space->root[address >> 30 & 0x1ff]);
+	if (level2 == NULL) {
+		return false;
+	}
+	uint64_t *l2e = &level2[address >> 21 & 0x1ff];
+	if ((*l2e & 3) == PTE_TABLE) {
+		return false;
+	}
+	if (space->last_entry == l2e) {
+		space->last_entry = NULL;
+		space->last_table = NULL;
+	}
+	*l2e = (phys == 0 && attributes == 0) ? 0 : (phys | attributes | PTE_BLOCK);
+	space_changed(space, level2);
+	return true;
+}
+
+static bool
+space_is_block(struct gpu_space *space, uint64_t address)
+{
+	if (space->root == NULL || (address >> 39)) {
+		return false;
+	}
+	uint64_t l1e = space->root[address >> 30 & 0x1ff];
+	if ((l1e & 3) != PTE_TABLE) {
+		return false;
+	}
+	uint64_t *level2 = NULL;
+	for (uint32_t i = 0; i < space->table_count; i++) {
+		if (space->tables[i].phys == (l1e & PTE_ADDRESS)) {
+			level2 = space->tables[i].table;
+			break;
+		}
+	}
+	if (level2 == NULL) {
+		return false;
+	}
+	return (level2[address >> 21 & 0x1ff] & 3) == PTE_BLOCK;
 }
 
 struct gpu_block {
@@ -2518,6 +2577,10 @@ static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];
 static uint32_t gpu_exact = 0;
 static uint32_t gpu_smmu_cached = 1;
+static uint32_t gpu_smmu_2m = 1;
+static uint32_t gpu_tlb_batch = 1;
+static bool smmu_tlb_dirty;
+static uint64_t smmu_blocks_mapped;
 uint32_t gpu_log;
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern vm_offset_t pe_arm_get_soc_base_phys(void);
@@ -2589,8 +2652,8 @@ hakios_gpu_stop(void)
 			wr(gbif.base + GBIF_SCACHE_CNTL1, 0);
 			llcc_active = false;
 		}
-		printf("adreno: the run is about to end: the GPU is given back (%s after %u us)\n",
-		    core_stuck ? "STILL AT WORK" : "it had finished what it was given", 100 * waited);
+		printf("adreno: the run is about to end: the GPU is given back (%s after %u us; smmu_2m_blocks=%llu)\n",
+		    core_stuck ? "STILL AT WORK" : "it had finished what it was given", 100 * waited, smmu_blocks_mapped);
 		gpu_block_stop();
 	}
 }
@@ -2658,6 +2721,33 @@ uint64_t
 hakios_gpu_address(uint64_t size)
 {
 	size = (size + 0xffff) & ~0xffffull;
+	if (gpu_smmu_2m && size >= SMMU_BLOCK_SIZE) {
+		for (unsigned i = 0; i < gpu_free_count; i++) {
+			uint64_t start = gpu_free[i].start;
+			uint64_t end = start + gpu_free[i].size;
+			uint64_t aligned = (start + SMMU_BLOCK_MASK) & ~SMMU_BLOCK_MASK;
+			if (aligned + size <= end) {
+				uint64_t lead = aligned - start;
+				uint64_t tail = end - (aligned + size);
+				if (lead == 0 && tail == 0) {
+					memmove(&gpu_free[i], &gpu_free[i + 1], (--gpu_free_count - i) * sizeof(gpu_free[0]));
+				} else if (lead == 0) {
+					gpu_free[i].start = aligned + size;
+					gpu_free[i].size = tail;
+				} else if (tail == 0) {
+					gpu_free[i].size = lead;
+				} else if (gpu_free_count < sizeof(gpu_free) / sizeof(gpu_free[0])) {
+					memmove(&gpu_free[i + 2], &gpu_free[i + 1], (gpu_free_count++ - i - 1) * sizeof(gpu_free[0]));
+					gpu_free[i].size = lead;
+					gpu_free[i + 1].start = aligned + size;
+					gpu_free[i + 1].size = tail;
+				} else {
+					continue;
+				}
+				return aligned;
+			}
+		}
+	}
 	for (unsigned i = 0; i < gpu_free_count; i++) {
 		if (gpu_free[i].size >= size) {
 			uint64_t address = gpu_free[i].start;
@@ -2702,6 +2792,18 @@ hakios_gpu_address_free(uint64_t address, uint64_t size)
 	}
 }
 
+static void
+smmu_flush_tlb(void)
+{
+	uint32_t context = smmu_context(&core_space);
+
+	wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
+	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
+	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
+	}
+	smmu_tlb_dirty = false;
+}
+
 bool
 hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 {
@@ -2709,24 +2811,59 @@ hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 	    PTE_CORE | (gpu_smmu_cached ? PTE_CACHED : 0) | (read_only ? PTE_READ_ONLY : 0));
 }
 
+bool
+hakios_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only)
+{
+	uint64_t attrs = PTE_CORE | (gpu_smmu_cached ? PTE_CACHED : 0) | (read_only ? PTE_READ_ONLY : 0);
+	uint64_t offset = 0;
+
+	while (offset < size) {
+		if (gpu_smmu_2m && (size - offset) >= SMMU_BLOCK_SIZE &&
+		    (((address + offset) | (phys + offset)) & SMMU_BLOCK_MASK) == 0) {
+			if (space_map_block(&core_space, address + offset, phys + offset, attrs)) {
+				smmu_blocks_mapped++;
+				offset += SMMU_BLOCK_SIZE;
+				continue;
+			}
+		}
+		if (!space_map(&core_space, address + offset, phys + offset, attrs)) {
+			return false;
+		}
+		offset += 4096;
+	}
+	return true;
+}
+
 void
 hakios_gpu_mapped(void)
 {
 	space_commit(&core_space);
+	if (smmu_tlb_dirty) {
+		smmu_flush_tlb();
+	}
 }
 
 void
 hakios_gpu_unmap(uint64_t address, uint64_t size)
 {
-	uint32_t context = smmu_context(&core_space);
+	uint64_t offset = 0;
 
-	for (uint64_t offset = 0; offset < size; offset += 4096) {
+	while (offset < size) {
+		if (gpu_smmu_2m && (size - offset) >= SMMU_BLOCK_SIZE &&
+		    ((address + offset) & SMMU_BLOCK_MASK) == 0 &&
+		    space_is_block(&core_space, address + offset)) {
+			space_map_block(&core_space, address + offset, 0, 0);
+			offset += SMMU_BLOCK_SIZE;
+			continue;
+		}
 		space_map(&core_space, address + offset, 0, 0);
+		offset += 4096;
 	}
 	space_commit(&core_space);
-	wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
-	wr(smmu.base + context + SMMU_CB_TLBSYNC, 1);
-	for (int i = 0; i < 1000 && (rd(smmu.base + context + SMMU_CB_TLBSTATUS) & 1); i++) {
+	if (gpu_tlb_batch) {
+		smmu_tlb_dirty = true;
+	} else {
+		smmu_flush_tlb();
 	}
 }
 
@@ -2799,6 +2936,10 @@ uint32_t
 hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
 	uint32_t wanted = 48 + 4 * count, room = 0;
+
+	if (smmu_tlb_dirty) {
+		smmu_flush_tlb();
+	}
 
 	for (int i = 0; i < 20000; i++) {
 		room = (rd(gpu.base + A8XX_CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
@@ -2895,6 +3036,59 @@ hakios_gpu_report(const char *why)
 	if (space_faulted(&core_space)) {
 		wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);
 	}
+}
+
+bool
+hakios_gpu_recover(void)
+{
+	uint32_t recover = 1;
+	PE_parse_boot_argn("gpu_recover", &recover, sizeof(recover));
+	if (!recover || !gpu_kept || !cx_ready() || !gmu_talks) {
+		return false;
+	}
+	printf("adreno: gpu_recover: resetting Adreno 825 GX core (fence %u)...\n", gpu_fence);
+	bool was_quiet = quiet;
+	quiet = true;
+	core_bus_halt(true);
+	put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, 1u << 31);
+	for (int i = 0; i < 500 && (rd(gx_clkctl.base + GX_CLKCTL_GDSCR) & GDSC_POWER_ON); i++) {
+		sleep_us(100);
+	}
+	uint32_t context = smmu_context(&core_space);
+	wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);
+	smmu_flush_tlb();
+	uint32_t granted = 0;
+	put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, GMU_CORE_REQUEST);
+	for (int i = 0; i < 5000 && !(granted & GMU_CORE_GRANTED); i++) {
+		sleep_us(100);
+		granted = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
+	}
+	put(&gmu, "gmu2host_intr_clr", GMU_GMU2HOST_INTR_CLR, GMU_CORE_GRANTED);
+	if (!(granted & GMU_CORE_GRANTED)) {
+		quiet = was_quiet;
+		printf("adreno: gpu_recover: GMU did not re-grant GX power (%#x)\n", granted);
+		return false;
+	}
+	bzero((void *)core_ring.memory, CORE_RING_SIZE);
+	to_memory(core_ring.memory, CORE_RING_SIZE);
+	ring_at = 0;
+	bool ok = step_core_start();
+	quiet = was_quiet;
+	if (!ok) {
+		printf("adreno: gpu_recover: step_core_start() failed\n");
+		return false;
+	}
+	if (gpu_irq_attached) {
+		wr(gpu.base + A8XX_RBBM_INT_CLEAR_CMD, 0xffffffffu);
+		wr(gpu.base + A8XX_RBBM_INT_0_MASK, (1u << 20) | (1u << 14));
+	}
+	*(volatile uint32_t *)(core_scratch.memory + GPU_BV_FENCE_AT) = gpu_fence;
+	*(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT) = gpu_fence;
+	to_memory(core_scratch.memory, 4096);
+	gpu_timed = gpu_fence;
+	thread_wakeup((event_t)&gpu_irq_event);
+	printf("adreno: gpu_recover: Adreno 825 GX reset complete, advanced fence to %u\n", gpu_fence);
+	return true;
 }
 
 static bool
@@ -3042,6 +3236,8 @@ hakios_adreno_init(void)
 			gpu_reset_state();
 			PE_parse_boot_argn("gpu_exact", &gpu_exact, sizeof(gpu_exact));
 			PE_parse_boot_argn("gpu_smmu_cached", &gpu_smmu_cached, sizeof(gpu_smmu_cached));
+			PE_parse_boot_argn("gpu_smmu_2m", &gpu_smmu_2m, sizeof(gpu_smmu_2m));
+			PE_parse_boot_argn("gpu_tlb_batch", &gpu_tlb_batch, sizeof(gpu_tlb_batch));
 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
 			gpu_kept = true;
 			quiet = true;
