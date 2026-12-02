@@ -89,6 +89,7 @@
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <dirent.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -2132,6 +2133,122 @@ static const void *hm_m2v_variant(const char *name, const char *label, const cha
 
 static char hm_m2v_last_stderr[400];   /* the last line of Turnip's or the runtime's that said error, refused or warning */
 
+#define HM_M2V_CACHE_SEED "/redwood/share/m2v-cache-a825"
+
+static void
+hm_m2v_seed_dir(const char *src, const char *dst, unsigned *files, uint64_t *bytes)
+{
+	DIR *d = opendir(src);
+	if (d == NULL) return;
+	mkdir(dst, 0700);
+	struct dirent *e;
+	char sp[512], dp[512];
+	uint8_t buf[16384];
+	while ((e = readdir(d)) != NULL) {
+		if (e->d_name[0] == '.' && (e->d_name[1] == '\0' || (e->d_name[1] == '.' && e->d_name[2] == '\0'))) {
+			continue;
+		}
+		snprintf(sp, sizeof(sp), "%s/%s", src, e->d_name);
+		snprintf(dp, sizeof(dp), "%s/%s", dst, e->d_name);
+		struct stat st;
+		if (stat(sp, &st) != 0) continue;
+		if (S_ISDIR(st.st_mode)) {
+			hm_m2v_seed_dir(sp, dp, files, bytes);
+		} else if (S_ISREG(st.st_mode)) {
+			struct stat dst_st;
+			if (stat(dp, &dst_st) == 0 && dst_st.st_size == st.st_size) continue;
+			int in = open(sp, O_RDONLY);
+			if (in < 0) continue;
+			int out = open(dp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+			if (out >= 0) {
+				ssize_t r;
+				while ((r = read(in, buf, sizeof(buf))) > 0) {
+					(void)!write(out, buf, (size_t)r);
+					*bytes += (uint64_t)r;
+				}
+				close(out);
+				(*files)++;
+			}
+			close(in);
+		}
+	}
+	closedir(d);
+}
+
+static void
+hm_m2v_pack_dir(const char *root, const char *rel, uint8_t **out_buf, size_t *out_len, size_t *out_cap, unsigned *files)
+{
+	char cur[512];
+	if (rel[0] != '\0') snprintf(cur, sizeof(cur), "%s/%s", root, rel);
+	else strlcpy(cur, root, sizeof(cur));
+	DIR *d = opendir(cur);
+	if (d == NULL) return;
+	struct dirent *e;
+	while ((e = readdir(d)) != NULL) {
+		if (e->d_name[0] == '.' && (e->d_name[1] == '\0' || (e->d_name[1] == '.' && e->d_name[2] == '\0'))) continue;
+		char nrel[512], full[512];
+		if (rel[0] != '\0') snprintf(nrel, sizeof(nrel), "%s/%s", rel, e->d_name);
+		else strlcpy(nrel, e->d_name, sizeof(nrel));
+		snprintf(full, sizeof(full), "%s/%s", root, nrel);
+		struct stat st;
+		if (stat(full, &st) != 0) continue;
+		if (S_ISDIR(st.st_mode)) {
+			hm_m2v_pack_dir(root, nrel, out_buf, out_len, out_cap, files);
+		} else if (S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < (4 << 20)) {
+			uint32_t plen = (uint32_t)strlen(nrel);
+			uint32_t dlen = (uint32_t)st.st_size;
+			size_t need = *out_len + 8 + plen + dlen;
+			if (need > (15 << 20)) continue;
+			if (need > *out_cap) {
+				size_t ncap = *out_cap ? *out_cap * 2 : (256 << 10);
+				while (ncap < need) ncap *= 2;
+				uint8_t *nb = realloc(*out_buf, ncap);
+				if (nb == NULL) continue;
+				*out_buf = nb;
+				*out_cap = ncap;
+			}
+			int fd = open(full, O_RDONLY);
+			if (fd < 0) continue;
+			uint8_t *p = *out_buf + *out_len;
+			memcpy(p, &plen, 4);
+			memcpy(p + 4, nrel, plen);
+			memcpy(p + 4 + plen, &dlen, 4);
+			ssize_t got = read(fd, p + 8 + plen, dlen);
+			close(fd);
+			if (got == (ssize_t)dlen) {
+				*out_len = need;
+				(*files)++;
+			}
+		}
+	}
+	closedir(d);
+}
+
+static void
+hm_m2v_dump_cache(const char *cache_dir)
+{
+	uint8_t *buf = malloc(256 << 10);
+	if (buf == NULL) return;
+	size_t len = 8, cap = 256 << 10;
+	memcpy(buf, "M2VC0001", 8);
+	unsigned files = 0;
+	hm_m2v_pack_dir(cache_dir, "", &buf, &len, &cap, &files);
+	if (files > 0) {
+		uint8_t chunk[4 + 49152];
+		int rc = 0;
+		for (size_t off = 0; off < len && rc == 0; off += 49152) {
+			size_t n = len - off;
+			if (n > 49152) n = 49152;
+			uint32_t uoff = (uint32_t)off;
+			memcpy(chunk, &uoff, 4);
+			memcpy(chunk + 4, buf + off, n);
+			rc = sysctlbyname("kern.hakios.sound_blob", NULL, NULL, chunk, 4 + n);
+		}
+		hm_print("metal2vulkan: cache_dump %u files (%zu KB) rc=%d\n", files, len >> 10, rc);
+	}
+	free(buf);
+}
+
 static void
 hm_m2v_missing(const char *class, const char *selector)
 {
@@ -2189,8 +2306,10 @@ hm_boot_arg_set(const char *what)
 				if ((at = strstr(args, "tu_autotune_algo=")) != NULL) {
 					strlcpy(value, at + 17, sizeof(value));
 					value[strcspn(value, " ")] = 0;
-					setenv("TU_AUTOTUNE_ALGO", value, 1);
-					hm_print("metal2vulkan: TU_AUTOTUNE_ALGO=%s\n", value);
+					if (value[0] != '\0' && strcmp(value, "default") != 0) {
+						setenv("TU_AUTOTUNE_ALGO", value, 1);
+						hm_print("metal2vulkan: TU_AUTOTUNE_ALGO=%s\n", value);
+					}
 				}
 				if ((at = strstr(args, "tu_autotune_flags=")) != NULL) {
 					strlcpy(value, at + 18, sizeof(value));
@@ -2207,6 +2326,9 @@ hm_boot_arg_set(const char *what)
 			} else {
 				setenv("TU_AUTOTUNE_FLAGS", "big_gmem", 0);
 			}
+			hm_print("metal2vulkan: autotune algo=%s flags=%s\n",
+			    getenv("TU_AUTOTUNE_ALGO") ? getenv("TU_AUTOTUNE_ALGO") : "bandwidth",
+			    getenv("TU_AUTOTUNE_FLAGS") ? getenv("TU_AUTOTUNE_FLAGS") : "none");
 		}
 		/* Turnip's and the runtime's own messages (stderr) into this log only when m2v_log=1 */
 		if (m2v_log) {
@@ -2253,9 +2375,36 @@ hm_boot_arg_set(const char *what)
 		if (&native_bridge_metal_variant_hook != NULL) {
 			native_bridge_metal_variant_hook = hm_m2v_variant;
 		}
-		char m2v_cache[64];
+		char m2v_cache[64], mesa_cache[96];
 		snprintf(m2v_cache, sizeof(m2v_cache), "/private/var/tmp/m2v-u%u", (unsigned)geteuid());
 		mkdir(m2v_cache, 0700);
+		snprintf(mesa_cache, sizeof(mesa_cache), "%s/mesa", m2v_cache);
+		mkdir(mesa_cache, 0700);
+		setenv("MESA_SHADER_CACHE_DIR", mesa_cache, 1);
+		{
+			struct stat sst;
+			if (stat(HM_M2V_CACHE_SEED, &sst) == 0 && S_ISDIR(sst.st_mode)) {
+				uint64_t t0 = mach_absolute_time(), sbytes = 0;
+				unsigned sfiles = 0;
+				hm_m2v_seed_dir(HM_M2V_CACHE_SEED, m2v_cache, &sfiles, &sbytes);
+				mach_timebase_info_data_t tb = {1, 1};
+				mach_timebase_info(&tb);
+				double ms = (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e6;
+				hm_print("metal2vulkan: seeded %u files (%llu KB) from %s in %.1f ms\n",
+				    sfiles, (unsigned long long)(sbytes >> 10), HM_M2V_CACHE_SEED, ms);
+			}
+		}
+		if (hm_boot_arg_set("m2v_cache_dump=1")) {
+			NSString *dirCopy = [NSString stringWithUTF8String:m2v_cache];
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(55 * NSEC_PER_SEC)),
+			    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+				hm_m2v_dump_cache(dirCopy.UTF8String);
+			});
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(105 * NSEC_PER_SEC)),
+			    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+				hm_m2v_dump_cache(dirCopy.UTF8String);
+			});
+		}
 		id device = native_bridge_metal_open("/redwood/lib/libvulkan_freedreno.dylib",
 		    m2v_cache, 0, hm_m2v_missing);
 		if (device != nil) {

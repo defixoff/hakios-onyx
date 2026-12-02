@@ -189,6 +189,8 @@ struct hakios_show {
 #define GPU_CLIENT_FAST_BYTES   (64u << 10)     /* small dynamic client BOs (uniforms/rings) always flushed */
 /* Boot-arg gpu_surf_reflush_ms=N: periodic re-flush for unchanged-seed IOSurfaces (0 = seed-driven only). */
 static TUNABLE(uint32_t, gSurfaceReflushMs, "gpu_surf_reflush_ms", 0);
+/* Boot-arg gpu_surf_clean=1: use clean-only (dc cvac) for CPU->GPU IOSurface flushes when !b->seen (0 = dc civac). */
+static TUNABLE(uint32_t, gSurfaceCleanOnly, "gpu_surf_clean", 1);
 
 static inline void
 gpuCleanInvalidateRange(const void * start, uint64_t size)
@@ -227,7 +229,8 @@ static struct {
 	uint64_t since, flushing, waiting, taking;      /* times of the processor's clock */
 	uint64_t flushed;                       /* bytes sent out of the cache */
 	uint32_t submissions, commands, buffers, surfaces, waits, over;
-	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
+	uint32_t made, given_again, surf_hit;   /* buffers made, fKept hits, fSurfCache SMMU hits */
+	uint32_t made_bins[6];                  /* size histogram of new GEM BOs: <=16K, <=64K, <=256K, <=1M, <=4M, >4M */
 	uint64_t making;                        /* ... and the time it took to make the others */
 } gGPUStat;
 
@@ -482,11 +485,21 @@ struct gpu_kept {
 	uint64_t                        address, size, since;
 	uint32_t                        flags;
 };
-#define GPU_KEPT                256
-#define GPU_KEPT_BYTES          (384ull << 20)
-#define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
-#define GPU_KEEP_FROM           (16u << 10)     /* bytes: recycle command/staging/texture buffers >= 16 KB */
+#define GPU_KEPT                512
+#define GPU_KEPT_BYTES          (512ull << 20)
+#define GPU_KEPT_SECONDS        120             /* a buffer not asked for again in so long is let go */
+#define GPU_KEEP_FROM           PAGE_SIZE       /* bytes: recycle all page-sized+ command/staging/texture buffers */
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+struct gpu_surf_kept {
+	MiniIOSurface *                 surface;        /* NULL: free */
+	IOMemoryDescriptor *            memory;
+	uint8_t *                       kernel;
+	uint64_t                        address, size, since;
+};
+#define GPU_SURF_CACHE          64
+#define GPU_SURF_CACHE_BYTES    (96ull << 20)
+#define GPU_SURF_CACHE_SECONDS  8
+static TUNABLE(uint32_t, gGPUSurfCache, "gpu_surf_cache", 0);
 
 class HakiosGPUUserClient : public IOUserClient
 {
@@ -504,6 +517,8 @@ class HakiosGPUUserClient : public IOUserClient
 	uint32_t                fLeftCount;
 	struct gpu_kept *       fKept;
 	uint64_t                fKeptBytes;
+	struct gpu_surf_kept *  fSurfCache;
+	uint64_t                fSurfCacheBytes;
 	IOLock *                fSubmitLock;
 	struct msm_gem_submit_bo *  fSubmitBos;
 	uint32_t                fSubmitBosCap;
@@ -521,6 +536,8 @@ class HakiosGPUUserClient : public IOUserClient
 	void freeBuffer(struct gpu_buffer * b);
 	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
 	void dropKept(struct gpu_kept * k);
+	bool keepSurface(MiniIOSurface * surface, IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size);
+	void dropSurfKept(struct gpu_surf_kept * k);
 	void reap(void);
 	IOReturn gemNew(struct msm_gem_new * request);
 	IOReturn surfaceBuffer(struct hakios_surface * request);
@@ -560,10 +577,11 @@ HakiosGPUUserClient::start(IOService * provider)
 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
 	fLeft = IONewZero(struct gpu_left, GPU_LEFT);
 	fKept = IONewZero(struct gpu_kept, GPU_KEPT);
+	fSurfCache = IONewZero(struct gpu_surf_kept, GPU_SURF_CACHE);
 	fSubmitLock = IOLockAlloc();
 	fSubmitCmds = IONew(struct msm_gem_submit_cmd, GPU_SUBMIT_CMDS);
 	fFlushBos = IONew(uint32_t, GPU_BUFFERS);
-	if (fBuffers == NULL || fLeft == NULL || fKept == NULL || fSubmitLock == NULL || fSubmitCmds == NULL || fFlushBos == NULL) {
+	if (fBuffers == NULL || fLeft == NULL || fKept == NULL || fSurfCache == NULL || fSubmitLock == NULL || fSubmitCmds == NULL || fFlushBos == NULL) {
 		return false;
 	}
 	return true;
@@ -665,6 +683,10 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 		} else if (b->surface == NULL && !b->client && hakios_gpu_ready() &&
 		    keep(b->memory, b->kernel, b->address, b->size, b->flags)) {
 			b->memory = NULL;               /* (now the kept one's) */
+		} else if (b->surface != NULL && !b->client && hakios_gpu_ready() &&
+		    keepSurface(b->surface, b->memory, b->kernel, b->address, b->size)) {
+			b->memory = NULL;
+			b->surface = NULL;
 		} else if (hakios_gpu_ready()) {
 			hakios_gpu_unmap(b->address, b->size);
 			hakios_gpu_address_free(b->address, b->size);
@@ -698,6 +720,10 @@ HakiosGPUUserClient::reap(void)
 		if (left->surface == NULL && !left->client && hakios_gpu_ready() &&
 		    keep(left->memory, NULL, left->address, left->size, left->flags)) {
 			left->memory = NULL;
+		} else if (left->surface != NULL && !left->client && hakios_gpu_ready() &&
+		    keepSurface(left->surface, left->memory, left->surface->kbase + PAGE_SIZE, left->address, left->size)) {
+			left->memory = NULL;
+			left->surface = NULL;
 		} else if (hakios_gpu_ready()) {
 			hakios_gpu_unmap(left->address, left->size);
 			hakios_gpu_address_free(left->address, left->size);
@@ -738,6 +764,11 @@ HakiosGPUUserClient::clientClose(void)
 				dropKept(&fKept[i]);
 			}
 		}
+		if (fSurfCache != NULL) {
+			for (uint32_t i = 0; i < GPU_SURF_CACHE; i++) {
+				dropSurfKept(&fSurfCache[i]);
+			}
+		}
 		if (fLeftCount != 0) {
 			IOLog("HakiosGPU: the GPU is not done with %u buffers of a program that is gone: they stay its own\n", fLeftCount);
 		}
@@ -774,6 +805,11 @@ HakiosGPUUserClient::free(void)
 		IODelete(fKept, struct gpu_kept, GPU_KEPT);
 		fKept = NULL;
 		fKeptBytes = 0;
+	}
+	if (fSurfCache != NULL) {
+		IODelete(fSurfCache, struct gpu_surf_kept, GPU_SURF_CACHE);
+		fSurfCache = NULL;
+		fSurfCacheBytes = 0;
 	}
 	if (fLeft != NULL) {
 		IODelete(fLeft, struct gpu_left, GPU_LEFT);
@@ -913,6 +949,60 @@ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_
 	return true;
 }
 
+void
+HakiosGPUUserClient::dropSurfKept(struct gpu_surf_kept * k)
+{
+	if (k->surface == NULL) {
+		return;
+	}
+	if (hakios_gpu_ready()) {
+		hakios_gpu_unmap(k->address, k->size);
+		hakios_gpu_address_free(k->address, k->size);
+	}
+	if (k->memory != NULL) {
+		k->memory->release();
+		k->memory = NULL;
+	}
+	MiniIOSurfaceDrop(k->surface);
+	k->surface = NULL;
+	fSurfCacheBytes -= k->size;
+}
+
+bool
+HakiosGPUUserClient::keepSurface(MiniIOSurface * surface, IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size)
+{
+	if (gGPUSurfCache == 0 || fSurfCache == NULL || surface == NULL || memory == NULL || size == 0 || size > GPU_SURF_CACHE_BYTES / 2) {
+		return false;
+	}
+	struct gpu_surf_kept * place = NULL;
+	for (;;) {
+		struct gpu_surf_kept * oldest = NULL;
+		place = NULL;
+		for (uint32_t i = 0; i < GPU_SURF_CACHE; i++) {
+			if (fSurfCache[i].surface == NULL) {
+				place = place != NULL ? place : &fSurfCache[i];
+			} else if (oldest == NULL || fSurfCache[i].since < oldest->since) {
+				oldest = &fSurfCache[i];
+			}
+		}
+		if (place != NULL && fSurfCacheBytes + size <= GPU_SURF_CACHE_BYTES) {
+			break;
+		}
+		if (oldest == NULL) {
+			return false;
+		}
+		dropSurfKept(oldest);
+	}
+	place->surface = surface;
+	place->memory = memory;
+	place->kernel = kernel;
+	place->address = address;
+	place->size = size;
+	place->since = mach_absolute_time();
+	fSurfCacheBytes += size;
+	return true;
+}
+
 IOReturn
 HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 {
@@ -923,10 +1013,18 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	if (size == 0 || size > GPU_BUFFER_MAX) {
 		return kIOReturnBadArgument;
 	}
-	/* one kept of this size and kind, if there is one (the one kept last: likeliest still in the caches' way) */
+	/*
+	 * Reclaim any GPU-completed buffers from fLeft before searching fKept, then prefer an
+	 * exact-size MRU match and fall back to a tight best-fit (within +25%, or +64 KB for small
+	 * buffers) so Turnip/m2v transient buffers avoid repeated kernel alloc + SMMU mapping.
+	 */
 	IOLockLock(gGPULock);
-	struct gpu_kept * found = NULL;
-	uint64_t old;
+	if (fLeftCount != 0) {
+		reap();
+	}
+	struct gpu_kept * exact = NULL;
+	struct gpu_kept * bestFit = NULL;
+	uint64_t old, maxFit = size + MAX(size >> 2, (uint64_t)(64u << 10));
 
 	nanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &old);
 	for (uint32_t i = 0; i < GPU_KEPT; i++) {
@@ -935,29 +1033,40 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		if (k->memory != NULL && began - k->since > old) {
 			dropKept(k);
 		}
-
-		if (k->memory != NULL && k->size == size && k->flags == request->flags && (found == NULL || k->since > found->since)) {
-			found = k;
+		if (k->memory == NULL || k->flags != request->flags) {
+			continue;
+		}
+		if (k->size == size) {
+			if (exact == NULL || k->since > exact->since) {
+				exact = k;
+			}
+		} else if (k->size > size && k->size <= maxFit) {
+			if (bestFit == NULL || k->size < bestFit->size ||
+			    (k->size == bestFit->size && k->since > bestFit->since)) {
+				bestFit = k;
+			}
 		}
 	}
+	struct gpu_kept * found = exact != NULL ? exact : bestFit;
 	for (uint32_t n = 0; found != NULL && n < GPU_BUFFERS; n++) {
 		uint32_t h = (fNextBuffer + n) % GPU_BUFFERS;
 
 		if (fBuffers[h].memory == NULL) {
+			uint64_t keptSize = found->size;
 			b = &fBuffers[h];
 			bzero(b, sizeof(*b));
 			b->memory = found->memory;
 			b->kernel = found->kernel;
 			b->address = found->address;
-			b->size = found->size;
+			b->size = keptSize;
 			b->flags = found->flags;
 			b->createdFence = fLastFence;
 			fNextBuffer = h + 1;
 			fBufferCount++;
-			fBufferBytes += size;
+			fBufferBytes += keptSize;
 			request->handle = h + 1;
 			found->memory = NULL;
-			fKeptBytes -= size;
+			fKeptBytes -= keptSize;
 			gGPUStat.given_again++;
 			IOLockUnlock(gGPULock);
 			if (gGPUKeep == 2) {
@@ -985,6 +1094,12 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		b->memory = memory;
 		b->kernel = (uint8_t *) memory->getBytesNoCopy();
 		gGPUStat.made++;
+		if (size <= (16u << 10)) gGPUStat.made_bins[0]++;
+		else if (size <= (64u << 10)) gGPUStat.made_bins[1]++;
+		else if (size <= (256u << 10)) gGPUStat.made_bins[2]++;
+		else if (size <= (1u << 20)) gGPUStat.made_bins[3]++;
+		else if (size <= (4u << 20)) gGPUStat.made_bins[4]++;
+		else gGPUStat.made_bins[5]++;
 		gGPUStat.making += mach_absolute_time() - began;
 	}
 	IOLockUnlock(gGPULock);
@@ -1045,6 +1160,44 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 			b = &fBuffers[i];
 			request->handle = i + 1;
 			break;
+		}
+	}
+	if (b == NULL && fSurfCache != NULL) {
+		uint64_t oldSurf;
+		nanoseconds_to_absolutetime(GPU_SURF_CACHE_SECONDS * NSEC_PER_SEC, &oldSurf);
+		for (uint32_t i = 0; i < GPU_SURF_CACHE; i++) {
+			struct gpu_surf_kept * k = &fSurfCache[i];
+			if (k->surface == NULL) {
+				continue;
+			}
+			if (k->surface == s && k->size == size) {
+				for (uint32_t n = 0; n < GPU_BUFFERS; n++) {
+					uint32_t h = (fNextBuffer + n) % GPU_BUFFERS;
+					if (fBuffers[h].memory == NULL) {
+						b = &fBuffers[h];
+						bzero(b, sizeof(*b));
+						b->memory = k->memory;
+						b->kernel = k->kernel;
+						b->address = k->address;
+						b->size = k->size;
+						b->surface = k->surface;
+						b->createdFence = fLastFence;
+						fNextBuffer = h + 1;
+						fBufferCount++;
+						fBufferBytes += k->size;
+						request->handle = h + 1;
+						fSurfCacheBytes -= k->size;
+						k->surface = NULL;
+						k->memory = NULL;
+						trackFlushBo(b);
+						gGPUStat.surf_hit++;
+						break;
+					}
+				}
+				break;
+			} else if (began - k->since > oldSurf) {
+				dropSurfKept(k);
+			}
 		}
 	}
 	if (b != NULL) {
@@ -1220,6 +1373,11 @@ HakiosGPUUserClient::flushOneBo(struct gpu_buffer * b, uint64_t began, uint64_t 
 		}
 		b->seed = seed;
 		b->pushed = began;
+		if (!b->seen && gSurfaceCleanOnly != 0) {
+			gpuCleanRange(b->kernel, b->size);
+			gGPUStat.flushed += b->size;
+			return;
+		}
 	} else if (b->client) {
 		if ((b->flags & MSM_BO_GPU_READONLY) && b->pushed != 0) {
 			return;
@@ -1441,8 +1599,11 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		uint64_t making;
 
 		absolutetime_to_nanoseconds(gGPUStat.making, &making);
-		IOLog("HakiosGPU: buffers: %u made in %llu us each, %u kept ones given again (%llu MB kept)\n", gGPUStat.made,
-		    gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0, gGPUStat.given_again, fKeptBytes >> 20);
+		IOLog("HakiosGPU: buffers: %u made in %llu us each [<=16K:%u 64K:%u 256K:%u 1M:%u 4M:%u >4M:%u], %u kept ones given again (%llu MB kept), %u surf_hit (%llu MB scache)\n",
+		    gGPUStat.made, gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0,
+		    gGPUStat.made_bins[0], gGPUStat.made_bins[1], gGPUStat.made_bins[2],
+		    gGPUStat.made_bins[3], gGPUStat.made_bins[4], gGPUStat.made_bins[5],
+		    gGPUStat.given_again, fKeptBytes >> 20, gGPUStat.surf_hit, fSurfCacheBytes >> 20);
 		IOLog("HakiosGPU: %u submissions in %llu ms: %u command buffers and %u buffers named, %llu KB out of the cache "
 		    "in %llu us a submission; the GPU worked %llu us on each of %u (%u under 0.1 ms, %u under 0.25, %u under 0.5, "
 		    "%u under 1, %u under 2, %u under 4, %u longer; %llu ms in all); %u waits of %llu us, %u over before they "

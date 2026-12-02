@@ -263,6 +263,8 @@ static TUNABLE(uint32_t, gMeasure, "fb_measure", 0);
 static TUNABLE(uint32_t, gBeam, "fb_beam", 1);
 /* Boot-arg fb_flip=1: hardware DPU SSPP double-buffer page-flip inside cont_splash_region (zero-tear, zero beamWait). */
 static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
+/* Boot-arg fb_hwscale=1: program DPU v10 VIG0 QSEED3LITE/QSEED4 hardware scaler (fWidth x fHeight -> panel) to avoid CPU scaling. */
+static TUNABLE(uint32_t, gHwScale, "fb_hwscale", 1);
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern "C" uint64_t kvtophys(vm_offset_t va);
@@ -271,8 +273,38 @@ extern "C" uint64_t kvtophys(vm_offset_t va);
 #define DPU_CONT_SPLASH_BASE    0xfc800000ULL
 #define DPU_CONT_SPLASH_SIZE    0x02b00000ULL
 #define DPU_FLIP_STRIDE_BYTES   0x00e00000ULL   /* 14 MB: fits 1280x2772x4 = 13.54 MB with alignment */
+#define SSPP_SRC_SIZE           0x000u
+#define SSPP_SRC_XY             0x008u
+#define SSPP_OUT_SIZE           0x00cu
+#define SSPP_OUT_XY             0x010u
 #define SSPP_SRC0_ADDR          0x014u
 #define SSPP_SRC_YSTRIDE0       0x024u
+#define SSPP_SRC_FORMAT         0x030u
+#define SSPP_SRC_OP_MODE        0x038u
+#define SSPP_SW_PIX_EXT_C0_LR   0x100u
+#define SSPP_SW_PIX_EXT_C0_TB   0x104u
+#define SSPP_SW_PIX_EXT_C0_REQ  0x108u
+#define SSPP_SW_PIX_EXT_C1C2_LR 0x110u
+#define SSPP_SW_PIX_EXT_C1C2_TB 0x114u
+#define SSPP_SW_PIX_EXT_C1C2_REQ 0x118u
+#define SSPP_SW_PIX_EXT_C3_LR   0x120u
+#define SSPP_SW_PIX_EXT_C3_TB   0x124u
+#define SSPP_SW_PIX_EXT_C3_REQ  0x128u
+#define QSEED3_OFFSET           0xa00u          /* _VIG_SBLK scaler_blk.base on DPU 10.0 */
+#define QSEED3_HW_VERSION       0x000u
+#define QSEED3_OP_MODE          0x004u
+#define QSEED3_PHASE_STEP_Y_H   0x010u
+#define QSEED3_PHASE_STEP_Y_V   0x014u
+#define QSEED3_PHASE_STEP_UV_H  0x018u
+#define QSEED3_PHASE_STEP_UV_V  0x01cu
+#define QSEED3_PRELOAD          0x020u
+#define QSEED3_SRC_SIZE_Y_RGB_A 0x040u
+#define QSEED3_SRC_SIZE_UV      0x044u
+#define QSEED3_DST_SIZE         0x048u
+#define QSEED3_PHASE_INIT_Y_H   0x090u
+#define QSEED3_PHASE_INIT_Y_V   0x094u
+#define QSEED3_PHASE_INIT_UV_H  0x098u
+#define QSEED3_PHASE_INIT_UV_V  0x09cu
 #define CTL_FLUSH               0x018u
 #define CTL_INTF_ACTIVE         0x0f4u
 static inline uint32_t refreshHz(void);
@@ -344,6 +376,53 @@ struct rec_frame {
 };
 
 extern "C" uint64_t loader_recording[3];        /* { physical address, bytes, kernel address }: osfmk/arm64/loader_return.c */
+extern "C" uint64_t loader_sound[3];            /* { physical address, bytes, kernel address }: osfmk/arm64/loader_return.c */
+
+static TUNABLE(uint32_t, gCacheDump, "m2v_cache_dump", 0);
+static IOBufferMemoryDescriptor * gSoundBlobDesc;
+static uint8_t * gSoundBlobBase;
+static uint64_t gSoundBlobPhys;
+#define SOUND_BLOB_MAX (16ULL << 20)
+
+static int
+sysctl_sound_blob(__unused struct sysctl_oid * oidp, __unused void * arg1, __unused int arg2, struct sysctl_req * req)
+{
+	if (req->newptr == USER_ADDR_NULL || req->newlen == 0) {
+		uint64_t cur = loader_sound[1];
+		return SYSCTL_OUT(req, &cur, sizeof(cur));
+	}
+	if (gSoundBlobBase == NULL) {
+		return ENOMEM;
+	}
+	if (req->newlen < 4 || req->newlen > 65536) {
+		return EINVAL;
+	}
+	uint32_t off = 0;
+	int err = copyin(req->newptr, &off, 4);
+	if (err != 0) {
+		return err;
+	}
+	size_t dlen = req->newlen - 4;
+	if ((uint64_t) off + dlen > SOUND_BLOB_MAX) {
+		return E2BIG;
+	}
+	if (dlen > 0) {
+		err = copyin(req->newptr + 4, gSoundBlobBase + off, dlen);
+		if (err != 0) {
+			return err;
+		}
+	}
+	loader_sound[0] = gSoundBlobPhys;
+	if (off == 0) {
+		loader_sound[1] = dlen;
+	} else if ((uint64_t) off + dlen > loader_sound[1]) {
+		loader_sound[1] = (uint64_t) off + dlen;
+	}
+	loader_sound[2] = (uint64_t) (uintptr_t) gSoundBlobBase;
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, sound_blob, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    0, 0, sysctl_sound_blob, "S", "stage a binary blob for fastboot oem sound");
 
 static uint32_t
 swapWord(const uint8_t * swap, unsigned offset)
@@ -406,6 +485,7 @@ public:
 	uint64_t        fBeamScan;              /* ... when the scan that shows the frame being written begins */
 	uint64_t        fBeamShare;             /* ... how long a thread's share of the rows takes to write */
 	bool            fFlipEnabled;           /* fb_flip: DPU hardware SSPP triple-buffer page-flip active */
+	bool            fHwScaleEnabled;        /* fb_hwscale: DPU VIG0 QSEED3LITE/QSEED4 scaling fWidth x fHeight -> panel */
 	vm_offset_t     fFlipMdp;               /* mapped MDP register base */
 	uint32_t        fFlipSsppOff[2];        /* active SSPP offset(s) (1 or 2 for dual-pipe) */
 	uint32_t        fFlipSsppDelta[2];      /* address offset from fbPhys per SSPP */
@@ -675,6 +755,15 @@ IOMobileFramebuffer::start(IOService * provider)
 	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
 	    fPanelWidth, fPanelHeight, fRowBytes);
 
+	if (gCacheDump != 0 && gSoundBlobBase == NULL) {
+		gSoundBlobDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, (mach_vm_size_t) SOUND_BLOB_MAX, ~0ULL);
+		if (gSoundBlobDesc != NULL) {
+			gSoundBlobBase = (uint8_t *) gSoundBlobDesc->getBytesNoCopy();
+			gSoundBlobPhys = gSoundBlobDesc->getPhysicalSegment(0, NULL);
+			IOLog("MiniIOMobileFramebuffer: sound_blob buffer 16 MB at %#llx\n", gSoundBlobPhys);
+		}
+	}
 	if (gRecSeconds != 0) {
 		/* one piece of physical memory: the loader will send it over USB as it lies */
 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
@@ -875,6 +964,49 @@ fbInvalidateRange(const void * start, size_t size)
 #endif
 }
 
+static inline void
+fbCopyRowWC(void * dst, const void * src, size_t bytes)
+{
+#if defined(__aarch64__)
+	uint8_t * d = (uint8_t *) dst;
+	const uint8_t * s = (const uint8_t *) src;
+
+	if (((uintptr_t) d & 15) == 0 && bytes >= 64) {
+		size_t n = bytes;
+		while (n >= 64) {
+			uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+
+			__asm__ volatile (
+			    "ldp %0, %1, [%8]\n\t"
+			    "ldp %2, %3, [%8, #16]\n\t"
+			    "ldp %4, %5, [%8, #32]\n\t"
+			    "ldp %6, %7, [%8, #48]"
+			    : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+			      "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7)
+			    : "r"(s)
+			    : "memory");
+			__asm__ volatile (
+			    "stnp %0, %1, [%8]\n\t"
+			    "stnp %2, %3, [%8, #16]\n\t"
+			    "stnp %4, %5, [%8, #32]\n\t"
+			    "stnp %6, %7, [%8, #48]"
+			    :
+			    : "r"(r0), "r"(r1), "r"(r2), "r"(r3),
+			      "r"(r4), "r"(r5), "r"(r6), "r"(r7), "r"(d)
+			    : "memory");
+			s += 64;
+			d += 64;
+			n -= 64;
+		}
+		if (n > 0) {
+			memcpy(d, s, n);
+		}
+		return;
+	}
+#endif
+	memcpy(dst, src, bytes);
+}
+
 void
 IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow)
 {
@@ -883,10 +1015,11 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
 	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
+	uint32_t targetH = fHwScaleEnabled ? fHeight : fPanelHeight;
 
 	if (job->invalidate && y0 < y1) {
 		int32_t cy0 = y0 < 0 ? 0 : y0;
-		int32_t cy1 = y1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : y1;
+		int32_t cy1 = y1 > (int32_t) targetH ? (int32_t) targetH : y1;
 		if (cy0 < cy1) {
 			int32_t src0 = job->unscaled ? (sy + cy0 - py0) : (sy + (int32_t)((int64_t)(cy0 - py0) * sh / (py1 - py0)));
 			int32_t src1 = job->unscaled ? (sy + cy1 - py0) : (sy + (int32_t)((int64_t)(cy1 - 1 - py0) * sh / (py1 - py0)) + (filter ? 2 : 1));
@@ -902,13 +1035,18 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		const uint32_t * from;
 		uint32_t * to;
 
-		if (y < 0 || (uint32_t) y >= fPanelHeight) {
+		if (y < 0 || (uint32_t) y >= targetH) {
 			continue;
 		}
 		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
 		if (job->unscaled) {
-			/* not scaled at all */
-			memcpy(to + px0, pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4, (size_t) sw * 4);
+			/* not scaled at all (or hardware-scaled by DPU VIG0 QSEED3LITE) */
+			const uint8_t * srcRow = pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4;
+			if (y + 1 < y1 && (uint32_t) (y + 1) < targetH) {
+				__builtin_prefetch(srcRow + stride, 0, 0);
+				__builtin_prefetch(srcRow + stride + 128, 0, 0);
+			}
+			fbCopyRowWC(to + px0, srcRow, (size_t) sw * 4);
 			continue;
 		}
 		if (filter) {
@@ -1290,15 +1428,82 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 	fFlipBack = (activeIdx + 1) % bufCount;
 	fBase = fFlipBuf[fFlipBack];
 	fFlipEnabled = true;
+
+	uint32_t qseedVer = 0;
+	if (gHwScale != 0 && matchCount == 1 && matchOff[0] == 0x05000u &&
+	    (fWidth != fPanelWidth || fHeight != fPanelHeight) &&
+	    fWidth > 0 && fHeight > 0 && fWidth <= fPanelWidth && fHeight <= fPanelHeight &&
+	    (uint64_t) fWidth * 4 <= fRowBytes) {
+		vm_offset_t vig = mdp + matchOff[0];
+		vm_offset_t qseed = vig + QSEED3_OFFSET;
+		qseedVer = *(volatile uint32_t *)(qseed + QSEED3_HW_VERSION);
+		uint32_t qseedMaj = (qseedVer >> 16) ? (qseedVer >> 16) : (qseedVer & 0xffffu);
+		if (qseedVer != 0 && qseedVer != 0xffffffffu && qseedMaj >= 0x2000u) {
+			uint32_t srcPacked = (fHeight << 16) | fWidth;
+			uint32_t dstPacked = (fPanelHeight << 16) | fPanelWidth;
+			uint32_t phaseX = (uint32_t) (((uint64_t) fWidth << 21) / fPanelWidth) & 0xffffffu;
+			uint32_t phaseY = (uint32_t) (((uint64_t) fHeight << 21) / fPanelHeight) & 0xffffffu;
+			uint32_t preloadH = 4u;
+			uint32_t preloadV = (qseedMaj >= 0x3000u) ? 2u : 3u;
+			uint32_t preload = preloadH | (preloadV << 8) | (preloadH << 16) | (preloadV << 24);
+			uint32_t srcFmt = *(volatile uint32_t *)(vig + SSPP_SRC_FORMAT);
+			uint32_t opMode = (1u << 0) | (3u << 16) | (1u << 31) | (1u << 14);
+			if (srcFmt & (1u << 8)) {
+				opMode |= (1u << 10) | (1u << 29);
+			}
+
+			*(volatile uint32_t *)(vig + SSPP_SRC_SIZE) = srcPacked;
+			*(volatile uint32_t *)(vig + SSPP_SRC_XY) = 0;
+			*(volatile uint32_t *)(vig + SSPP_OUT_SIZE) = dstPacked;
+			*(volatile uint32_t *)(vig + SSPP_OUT_XY) = 0;
+			*(volatile uint32_t *)(vig + SSPP_SRC_OP_MODE) |= (1u << 31);
+			*(volatile uint32_t *)(vig + SSPP_SW_PIX_EXT_C0_LR) = 0;
+			*(volatile uint32_t *)(vig + SSPP_SW_PIX_EXT_C0_TB) = 0;
+			*(volatile uint32_t *)(vig + SSPP_SW_PIX_EXT_C0_REQ) = srcPacked;
+			*(volatile uint32_t *)(vig + SSPP_SW_PIX_EXT_C1C2_LR) = 0;
+			*(volatile uint32_t *)(vig + SSPP_SW_PIX_EXT_C1C2_TB) = 0;
+			*(volatile uint32_t *)(vig + SSPP_SW_PIX_EXT_C1C2_REQ) = srcPacked;
+			*(volatile uint32_t *)(vig + SSPP_SW_PIX_EXT_C3_LR) = 0;
+			*(volatile uint32_t *)(vig + SSPP_SW_PIX_EXT_C3_TB) = 0;
+			*(volatile uint32_t *)(vig + SSPP_SW_PIX_EXT_C3_REQ) = srcPacked;
+
+			*(volatile uint32_t *)(qseed + QSEED3_PHASE_INIT_Y_H) = 0;
+			*(volatile uint32_t *)(qseed + QSEED3_PHASE_INIT_Y_V) = 0;
+			*(volatile uint32_t *)(qseed + QSEED3_PHASE_INIT_UV_H) = 0;
+			*(volatile uint32_t *)(qseed + QSEED3_PHASE_INIT_UV_V) = 0;
+			*(volatile uint32_t *)(qseed + QSEED3_PHASE_STEP_Y_H) = phaseX;
+			*(volatile uint32_t *)(qseed + QSEED3_PHASE_STEP_Y_V) = phaseY;
+			*(volatile uint32_t *)(qseed + QSEED3_PHASE_STEP_UV_H) = phaseX;
+			*(volatile uint32_t *)(qseed + QSEED3_PHASE_STEP_UV_V) = phaseY;
+			*(volatile uint32_t *)(qseed + QSEED3_PRELOAD) = preload;
+			*(volatile uint32_t *)(qseed + QSEED3_SRC_SIZE_Y_RGB_A) = srcPacked;
+			*(volatile uint32_t *)(qseed + QSEED3_SRC_SIZE_UV) = srcPacked;
+			*(volatile uint32_t *)(qseed + QSEED3_DST_SIZE) = dstPacked;
+			*(volatile uint32_t *)(qseed + QSEED3_OP_MODE) = opMode;
+			__asm__ volatile ("dsb sy" ::: "memory");
+			*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
+			fHwScaleEnabled = true;
+		}
+	}
 	IOLockUnlock(fLock);
+	char scaleInfo[96] = "";
+	if (fHwScaleEnabled) {
+		snprintf(scaleInfo, sizeof(scaleInfo), " hwscale=%ux%u->%ux%u(qseed=%#x)",
+		    fWidth, fHeight, fPanelWidth, fPanelHeight, qseedVer);
+	} else if (gHwScale != 0 && matchCount == 1 && matchOff[0] == 0x05000u) {
+		uint32_t v2000 = *(volatile uint32_t *)(mdp + matchOff[0] + 0x2000u);
+		uint32_t v0200 = *(volatile uint32_t *)(mdp + matchOff[0] + 0x0200u);
+		snprintf(scaleInfo, sizeof(scaleInfo), " hwscale=off(qseed@a00=%#x @2000=%#x @200=%#x)",
+		    qseedVer, v2000, v0200);
+	}
 	if (bufCount == 3) {
-		snprintf(fFlipDiag, sizeof(fFlipDiag), "ACTIVE %u pipe(s) (%s+%#x%s%s) CTL%d+%#x(intf=%#x) flush=%#x 3x bufs=%#x/%#x/%#x (front=%u)",
+		snprintf(fFlipDiag, sizeof(fFlipDiag), "ACTIVE %u pipe(s) (%s+%#x%s%s) CTL%d+%#x(intf=%#x) flush=%#x 3x bufs=%#x/%#x/%#x (front=%u)%s",
 		    matchCount, matchName[0], matchOff[0], matchCount > 1 ? "+" : "", matchCount > 1 ? matchName[1] : "",
-		    foundCtl, fFlipCtlOff, ctlActive, fFlipFlushBit, fFlipPhys[0], fFlipPhys[1], fFlipPhys[2], fFlipFront);
+		    foundCtl, fFlipCtlOff, ctlActive, fFlipFlushBit, fFlipPhys[0], fFlipPhys[1], fFlipPhys[2], fFlipFront, scaleInfo);
 	} else {
-		snprintf(fFlipDiag, sizeof(fFlipDiag), "ACTIVE %u pipe(s) (%s+%#x%s%s) CTL%d+%#x(intf=%#x) flush=%#x 2x bufs=%#x/%#x (front=%u)",
+		snprintf(fFlipDiag, sizeof(fFlipDiag), "ACTIVE %u pipe(s) (%s+%#x%s%s) CTL%d+%#x(intf=%#x) flush=%#x 2x bufs=%#x/%#x (front=%u)%s",
 		    matchCount, matchName[0], matchOff[0], matchCount > 1 ? "+" : "", matchCount > 1 ? matchName[1] : "",
-		    foundCtl, fFlipCtlOff, ctlActive, fFlipFlushBit, fFlipPhys[0], fFlipPhys[1], fFlipFront);
+		    foundCtl, fFlipCtlOff, ctlActive, fFlipFlushBit, fFlipPhys[0], fFlipPhys[1], fFlipFront, scaleInfo);
 	}
 	IOLog("MiniIOMobileFramebuffer: fb_flip: %s\n", fFlipDiag);
 }
@@ -1471,10 +1676,12 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	 * the rectangle on the panel, worked out in 64 bits: the request's numbers are the caller's, and a
 	 * rectangle of billions of rows is not drawn (nor looked at row by row)
 	 */
-	int64_t qx0 = (int64_t) dx * fPanelWidth / fWidth;
-	int64_t qy0 = (int64_t) dy * fPanelHeight / fHeight;
-	int64_t qx1 = ((int64_t) dx + dw) * fPanelWidth / fWidth;
-	int64_t qy1 = ((int64_t) dy + dh) * fPanelHeight / fHeight;
+	uint32_t targetW = fHwScaleEnabled ? fWidth : fPanelWidth;
+	uint32_t targetH = fHwScaleEnabled ? fHeight : fPanelHeight;
+	int64_t qx0 = fHwScaleEnabled ? (int64_t) dx : (int64_t) dx * targetW / fWidth;
+	int64_t qy0 = fHwScaleEnabled ? (int64_t) dy : (int64_t) dy * targetH / fHeight;
+	int64_t qx1 = fHwScaleEnabled ? (int64_t) dx + dw : ((int64_t) dx + dw) * targetW / fWidth;
+	int64_t qy1 = fHwScaleEnabled ? (int64_t) dy + dh : ((int64_t) dy + dh) * targetH / fHeight;
 
 	if (qx0 < -DST_LIMIT || qy0 < -DST_LIMIT || qx1 > DST_LIMIT || qy1 > DST_LIMIT) {
 		return;
@@ -1487,7 +1694,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		return;
 	}
 	/* nothing of it on the panel: nothing to draw (and the columns below are only worked out for ones that are) */
-	if (px1 <= 0 || px0 >= (int32_t) fPanelWidth || py1 <= 0 || py0 >= (int32_t) fPanelHeight) {
+	if (px1 <= 0 || px0 >= (int32_t) targetW || py1 <= 0 || py0 >= (int32_t) targetH) {
 		return;
 	}
 	/* (blending, a row of the picture mixed from two: room for it, for every one who draws rows) */
@@ -1526,7 +1733,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	filter = filter && fBlendRow != NULL;
 	/* which pixel of a source row each pixel of a panel row takes: cached across frames with identical geometry */
 	cx0 = px0 < 0 ? 0 : px0;
-	cx1 = (uint32_t) px1 > fPanelWidth ? (int32_t) fPanelWidth : px1;
+	cx1 = (uint32_t) px1 > targetW ? (int32_t) targetW : px1;
 	if (!fColValid || fColSx != sx || fColSw != sw || fColPx0 != px0 || fColPx1 != px1 ||
 	    fColCx0 != cx0 || fColCx1 != cx1 || fColFilter != filter) {
 		for (int32_t x = cx0; x < cx1; x++) {
@@ -1561,9 +1768,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.cx0 = cx0;
 	job.cx1 = cx1;
 	job.ry0 = py0 < 0 ? 0 : py0;
-	job.ry1 = py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py1;
+	job.ry1 = py1 > (int32_t) targetH ? (int32_t) targetH : py1;
 	job.filter = filter;
-	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
+	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= targetW;
 	job.invalidate = (s->drawn != 0 && !fSettling);
 	job.scan = (fSettling || fFlipEnabled) ? 0 : fBeamScan;
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
@@ -1760,7 +1967,7 @@ IOMobileFramebuffer::presenter(void)
 			show(swap, surfaces);
 			lastFrame = mach_absolute_time();
 		}
-		unsettled = gFilter == 2 && !fFilterFrame;
+		unsettled = gFilter == 2 && !fFilterFrame && !fHwScaleEnabled;
 		/*
 		 * The surfaces are let go of as soon as their pixels are in the panel's memory, not when the next frame comes:
 		 * held, they were in use to CoreAnimation, which had no surface to draw the next frame into while that one

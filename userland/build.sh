@@ -191,6 +191,11 @@ if [ -d hakios-metal-cache ] && [ -n "$(ls hakios-metal-cache 2>/dev/null)" ]; t
 	cp -r hakios-metal-cache root/share/
 	echo "build.sh: $(ls hakios-metal-cache | wc -l | tr -d ' ') compiled Metal stages seeded into /redwood/share/hakios-metal-cache"
 fi
+rm -rf root/share/m2v-cache-a825
+if [ -d m2v-cache-a825 ] && [ -n "$(ls m2v-cache-a825 2>/dev/null)" ]; then
+	cp -r m2v-cache-a825 root/share/
+	echo "build.sh: $(find m2v-cache-a825 -type f | wc -l | tr -d ' ') m2v/Turnip cache files seeded into /redwood/share/m2v-cache-a825"
+fi
 if [ -d $DARWIN/rootfs/usr/lib ]; then
 	if [ -z "$PREBUILT" ]; then
 		# ordinary dynamically linked programs of our own, built against the Darwin SDK

@@ -434,3 +434,34 @@ index 6933eb7..b7ea38d 100644
    files_vulkan_wsi += files('wsi_common_drm.c')
  endif
  
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 5babdee..b0d8801 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -505,8 +505,25 @@ format_list_ubwc_possible(struct tu_device *dev,
+     * UBWC-incompatible format may be used.
+     * TODO: limit based on compatiblity class
+     */
+-   if (!fmt_list || !fmt_list->viewFormatCount)
++   if (!fmt_list || !fmt_list->viewFormatCount) {
++#if defined(__APPLE__) && defined(TU_HAS_MSM)
++      /* On a7xx_gen3+ / a8xx (ubwc_all_formats_compatible), mutable color
++       * images created without an explicit format list (e.g. metal2vulkan
++       * offscreen render targets) can safely use UBWC when the base format
++       * supports it (can still be disabled via TU_DEBUG=noubwc).
++       */
++      if (dev->physical_device->info->props.ubwc_all_formats_compatible &&
++          !vk_format_is_compressed(create_info->format) &&
++          !vk_format_is_depth_or_stencil(create_info->format) &&
++          ubwc_possible(dev, create_info->format, create_info->imageType,
++                        create_info->flags, create_info->usage,
++                        create_info->usage, dev->physical_device->info,
++                        create_info->samples, create_info->mipLevels,
++                        dev->use_z24uint_s8uint))
++         return true;
++#endif
+       return false;
++   }
+ 
+    for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+       if (!ubwc_possible(dev, fmt_list->pViewFormats[i],
