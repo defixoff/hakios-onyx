@@ -3046,7 +3046,7 @@ hakios_gpu_recover(void)
 	if (!recover || !gpu_kept || !cx_ready() || !gmu_talks) {
 		return false;
 	}
-	printf("adreno: gpu_recover: resetting Adreno 825 GX core (fence %u)...\n", gpu_fence);
+	printf("adreno: gpu_recover: full GMU + GX reset for Adreno 825 (fence %u)...\n", gpu_fence);
 	bool was_quiet = quiet;
 	quiet = true;
 	core_bus_halt(true);
@@ -3054,28 +3054,29 @@ hakios_gpu_recover(void)
 	for (int i = 0; i < 500 && (rd(gx_clkctl.base + GX_CLKCTL_GDSCR) & GDSC_POWER_ON); i++) {
 		sleep_us(100);
 	}
+	/* Full CM3 reset + force GX GDSC SW_COLLAPSE so GMU PwrIdleStateMgrStart sees GX off. */
+	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
+	sleep_us(100);
+	wr(gx_clkctl.base + GX_CLKCTL_GDSCR, rd(gx_clkctl.base + GX_CLKCTL_GDSCR) | 1u);
+	for (int i = 0; i < 500 && (rd(gx_clkctl.base + GX_CLKCTL_GDSCR) & GDSC_POWER_ON); i++) {
+		sleep_us(100);
+	}
+	gmu_runs = false;
+	gmu_talks = false;
+	hfi_number = 0;
 	uint32_t context = smmu_context(&core_space);
 	wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);
 	smmu_flush_tlb();
-	uint32_t granted = 0;
-	put(&gmu, "host2gmu_intr_set", GMU_HOST2GMU_INTR_SET, GMU_CORE_REQUEST);
-	for (int i = 0; i < 5000 && !(granted & GMU_CORE_GRANTED); i++) {
-		sleep_us(100);
-		granted = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
-	}
-	put(&gmu, "gmu2host_intr_clr", GMU_GMU2HOST_INTR_CLR, GMU_CORE_GRANTED);
-	if (!(granted & GMU_CORE_GRANTED)) {
-		quiet = was_quiet;
-		printf("adreno: gpu_recover: GMU did not re-grant GX power (%#x)\n", granted);
-		return false;
-	}
+	bzero((void *)gmu_hfi.memory, 4096);
+	to_memory(gmu_hfi.memory, 4096);
 	bzero((void *)core_ring.memory, CORE_RING_SIZE);
 	to_memory(core_ring.memory, CORE_RING_SIZE);
 	ring_at = 0;
-	bool ok = step_core_start();
+	bool ok = step_gmu_start() && step_gmu_queues() && step_core_power() && step_core_start();
 	quiet = was_quiet;
 	if (!ok) {
-		printf("adreno: gpu_recover: step_core_start() failed\n");
+		printf("adreno: gpu_recover: full GMU+GX restart failed (gmu_runs=%d gmu_talks=%d)\n",
+		    gmu_runs, gmu_talks);
 		return false;
 	}
 	if (gpu_irq_attached) {

@@ -291,7 +291,7 @@ find_channel(struct peripheral *p, uint32_t channels)
 #define GPIO_REG_PULL           0x42            /* [2:0]: 0 to 3 up (30, 1.5, 31.5 uA, 1.5 with a boost), 4 down, 5 none */
 #define GPIO_REG_ENABLE         0x46            /* [7] */
 
-#define POLL_MS                 16
+#define POLL_MS                 8
 #define MINUTE_TICKS            (60 * 1000 / POLL_MS)
 
 static struct button {

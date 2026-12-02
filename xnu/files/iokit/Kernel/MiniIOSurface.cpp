@@ -302,11 +302,15 @@ MiniIOSurface::free(void)
 		vm_deallocate(kernel_map, (vm_address_t)clientKRemap, info.allocSize);
 		clientKRemap = 0;
 	}
-	if (scanoutSlotPhys != 0) {
+	if (scanoutPhys != 0) {
 		OSSafeReleaseNULL(kmap);
 		OSSafeReleaseNULL(memory);
-		MiniFBFreeScanoutSlot(scanoutSlotPhys);
-		scanoutSlotPhys = 0;
+		if (scanoutSlotPhys != 0) {
+			MiniFBFreeScanoutSlot(scanoutSlotPhys);
+			scanoutSlotPhys = 0;
+		} else {
+			MiniFBFreeDirectDram();
+		}
 		scanoutPhys = 0;
 	} else if (memory != NULL) {
 		surfaceMemoryBack((IOBufferMemoryDescriptor *) memory);
@@ -650,6 +654,43 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 
 	uint64_t slotPhys = 0;
 	if (wrapped == NULL && planeCount == 0 && bpe == 4 && format == 0x42475241u &&
+	    MiniFBCanDirectDram(width, height, bpe, format)) {
+		IOBufferMemoryDescriptor * dbuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
+		    (mach_vm_size_t) ((uint64_t) PAGE_SIZE + alloc), 0x00000000FFFFC000ULL);
+		IOByteCount segLen = 0;
+		addr64_t phys = dbuf != NULL ? dbuf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone) : 0;
+		if (dbuf != NULL && phys != 0 && segLen >= (IOByteCount) (PAGE_SIZE + alloc) &&
+		    phys + PAGE_SIZE + alloc <= 0x100000000ULL) {
+			uint8_t * wb = (uint8_t *) dbuf->getBytesNoCopy();
+			bzero(wb, (size_t) PAGE_SIZE + alloc);
+			/* Flush & invalidate WB lines before exposing WC mapping to GPU/DPU. */
+			uintptr_t a = (uintptr_t) wb & ~(uintptr_t) 63;
+			uintptr_t end = (uintptr_t) wb + (size_t) PAGE_SIZE + alloc;
+			for (; a < end; a += 64) {
+				__asm__ volatile ("dc civac, %0" :: "r"(a) : "memory");
+			}
+			__asm__ volatile ("dsb sy" ::: "memory");
+			IOMemoryMap * kmap = dbuf->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+			if (kmap != NULL) {
+				s->memory = dbuf;
+				s->kmap = kmap;
+				s->kpixels = (uint8_t *) kmap->getVirtualAddress();
+				s->kbase = s->kpixels + alloc;
+				s->scanoutSlotPhys = 0;
+				s->scanoutPhys = (uint32_t) phys;
+				IOLog("MiniIOSurface: direct-scanout DRAM surface (%ux%u 'BGRA', stride %u) at %#x (LLCC)\n",
+				    width, height, bpr, s->scanoutPhys);
+			} else {
+				dbuf->release();
+				MiniFBFreeDirectDram();
+			}
+		} else {
+			OSSafeReleaseNULL(dbuf);
+			MiniFBFreeDirectDram();
+		}
+	}
+	if (s->memory == NULL && wrapped == NULL && planeCount == 0 && bpe == 4 && format == 0x42475241u &&
 	    MiniFBAllocScanoutSlot(width, height, bpe, format, (uint64_t) PAGE_SIZE + alloc, &slotPhys)) {
 		IOMemoryDescriptor * desc = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) slotPhys,
 		    (IOByteCount) (PAGE_SIZE + alloc), kIODirectionInOut);
@@ -842,6 +883,21 @@ MiniIOSurfaceDrop(MiniIOSurface * s)
 	}
 	IOLockLock(gSurfaceLock);
 	surfaceUnhold(s);
+	IOLockUnlock(gSurfaceLock);
+}
+
+void
+MiniIOSurfaceUseCount(MiniIOSurface * s, int delta)
+{
+	if (s == NULL || gSurfaceLock == NULL) {
+		return;
+	}
+	IOLockLock(gSurfaceLock);
+	if (delta > 0 || s->useCount[0] != 0) {
+		s->useCount[0] += (uint32_t) delta;
+		s->shared()->useCount = (uint64_t) s->useCount[1] << 32 | s->useCount[0];
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
 	IOLockUnlock(gSurfaceLock);
 }
 
@@ -1092,7 +1148,7 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 		fRefCapacity = capacity;
 	}
 	map = surface->memory->createMappingInTask(fTask, 0,
-	    kIOMapAnywhere | (surface->scanoutSlotPhys != 0 ? kIOMapWriteCombineCache : 0));
+	    kIOMapAnywhere | (surface->scanoutPhys != 0 ? kIOMapWriteCombineCache : 0));
 	if (map == NULL) {
 		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
 		return NULL;
@@ -1145,7 +1201,7 @@ IOSurfaceRootUserClient::returnSurface(struct minisurf_client_ref * ref, bool kn
 	}
 	*r = s->info;
 	memcpy(r + 1, s->planes, size - sizeof(*r));
-	if (s->scanoutSlotPhys != 0) {
+	if (s->scanoutPhys != 0) {
 		r->shared = address + s->info.allocSize;
 		r->aux = r->shared + MINISURF_AUX_OFFSET;
 		r->base = known ? ~0ULL : address;

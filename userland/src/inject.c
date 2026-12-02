@@ -793,8 +793,8 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
 		if (service == NULL) {
 			break;
 		}
-		for (int tenths = 0; tenths < 4 && !made->opened; tenths++) {
-			usleep(100000);
+		for (int step = 0; step < 40 && !made->opened; step++) {
+			usleep(10000);
 		}
 		if (made->opened) {
 			break;
@@ -927,7 +927,7 @@ input_thread(__unused void *arg)
 		say("hakios: input: %s: %s\n", HAKIOS_TOUCH_DEVICE, strerror(errno));
 		return NULL;
 	}
-	usleep(1500000);                /* catch HID system ready on both cpus=2 (~2.3s) and cpus=4 (~1.6s) */
+	usleep(200000);                 /* fast HID attach; retry loop handles early boot */
 	for (unsigned i = 0; screen == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
 		/* this waits until the server (this very program) answers */
 		client = IOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);

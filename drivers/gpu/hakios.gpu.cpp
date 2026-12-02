@@ -187,12 +187,12 @@ struct hakios_show {
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_ASK_AGAIN_US        50              /* initial poll interval while waiting for the core */
 #define GPU_ASK_AGAIN_SLOW_US   150             /* poll interval after 2 ms of waiting */
-#define GPU_PUSH_AGAIN_MS       250             /* large writable client BO periodic re-flush interval */
+#define GPU_PUSH_AGAIN_MS       100             /* large writable client BO periodic re-flush interval */
 #define GPU_CLIENT_FAST_BYTES   (64u << 10)     /* small dynamic client BOs (uniforms/rings) always flushed */
 /* Boot-arg gpu_surf_reflush_ms=N: periodic re-flush for unchanged-seed IOSurfaces (0 = seed-driven only). */
 static TUNABLE(uint32_t, gSurfaceReflushMs, "gpu_surf_reflush_ms", 0);
 /* Boot-arg gpu_surf_clean=1: use clean-only (dc cvac) for CPU->GPU IOSurface flushes when !b->seen (0 = dc civac). */
-static TUNABLE(uint32_t, gSurfaceCleanOnly, "gpu_surf_clean", 1);
+static TUNABLE(uint32_t, gSurfaceCleanOnly, "gpu_surf_clean", 0);
 
 static inline void
 gpuCleanInvalidateRange(const void * start, uint64_t size)
@@ -949,19 +949,25 @@ HakiosGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_
 	}
 	for (;;) {
 		struct gpu_kept * oldest = NULL;
+		struct gpu_kept * oldestBig = NULL;
 
 		place = NULL;
 		for (uint32_t i = 0; i < GPU_KEPT; i++) {
 			if (fKept[i].memory == NULL) {
 				place = place != NULL ? place : &fKept[i];
-			} else if (oldest == NULL || fKept[i].since < oldest->since) {
-				oldest = &fKept[i];
+			} else {
+				if (fKept[i].size > (256u << 10) && (oldestBig == NULL || fKept[i].since < oldestBig->since)) {
+					oldestBig = &fKept[i];
+				}
+				if (oldest == NULL || fKept[i].since < oldest->since) {
+					oldest = &fKept[i];
+				}
 			}
 		}
 		if (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {
 			break;
 		}
-		dropKept(oldest);
+		dropKept(oldestBig != NULL ? oldestBig : oldest);
 	}
 	place->memory = memory;
 	place->kernel = kernel != NULL ? kernel : (uint8_t *) OSDynamicCast(IOBufferMemoryDescriptor, memory)->getBytesNoCopy();
@@ -1059,7 +1065,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	for (uint32_t i = 0; i < GPU_KEPT; i++) {
 		struct gpu_kept * k = &fKept[i];
 
-		if (k->memory != NULL && began - k->since > old) {
+		if (k->memory != NULL && k->size > (256u << 10) && began - k->since > old) {
 			dropKept(k);
 		}
 		if (k->memory == NULL || k->flags != request->flags) {
@@ -1164,7 +1170,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		return kIOReturnUnsupported;
 	}
 	size = round_page_64(s->info.allocSize);
-	uint64_t pixelOff = s->scanoutSlotPhys != 0 ? 0 : PAGE_SIZE;
+	uint64_t pixelOff = s->scanoutPhys != 0 ? 0 : PAGE_SIZE;
 	memory = IOSubMemoryDescriptor::withSubRange(s->memory, pixelOff, size, kIODirectionInOut);
 	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
 		OSSafeReleaseNULL(memory);

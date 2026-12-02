@@ -1548,13 +1548,18 @@ main(int argc, char **argv, char **envp)
 	show_system();
 	mount_writable();
 	restore_var();
-	test_files();
-	test_writable();
-	test_memory();
-	test_processes();
-	test_dynamic();
-	test_devices();
-	test_time();
+	{
+		const char *st = boot_arg("init_selftest");
+		if (st != NULL && strcmp(st, "1") == 0) {
+			test_files();
+			test_writable();
+			test_memory();
+			test_processes();
+			test_devices();
+			test_time();
+		}
+	}
+	test_dynamic(); /* warms the dyld shared cache before exec /sbin/launchd.darwin */
 
 	printf("\n=== %d checks, %d failed ===\n", checks, failures);
 	/* daemons that do not run as root get the console as their standard error too */

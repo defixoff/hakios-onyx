@@ -1,6 +1,28 @@
 # Performance & First-Boot Optimization Plan (Onyx / SM8735)
 
-Актуализировано по прогонам **`v9` / `v9-fix`** (нативный 3× `1125×2436`) [`logs/release-2026-11-30/log-p0-fps-v9-4cpu.txt`](logs/release-2026-11-30/log-p0-fps-v9-4cpu.txt), [`logs/release-2026-11-30/log-p0-fps-v9-nodirect-4cpu.txt`](logs/release-2026-11-30/log-p0-fps-v9-nodirect-4cpu.txt) и [`logs/release-2026-11-30/log-p0-fps-v9-fix-4cpu.txt`](logs/release-2026-11-30/log-p0-fps-v9-fix-4cpu.txt).
+Актуализировано по прогонам **`v10c` / `v10-diag180` / `v11`** (нативный 3× `1125×2436`) [`logs/release-2026-11-30/log-p0-fps-v11-4cpu.txt`](logs/release-2026-11-30/log-p0-fps-v11-4cpu.txt).
+
+---
+
+## Итоги девятой волны P0 + анти-мерцание + быстрый тач (v11): `log-p0-fps-v9-nosmmu-active-4cpu.txt` → `log-p0-fps-v11-4cpu.txt`
+
+В код интегрированы и проверены на устройстве в полных 3-минутных прогонах:
+- **Фикс мерцаний виджетов, обоев, нижнего бара за приложениями и интерфейса (`MiniIOMobileFramebuffer.cpp`, `hakios.gpu.cpp`):**
+  - Диагностировано: `fb_direct=1` с 2 слотами `cont_splash` вызывал гонку GPU/DPU (перезапись буфера во время сканирования на 120 Гц), а на SM8735 вся RAM XNU находится выше 4 ГБ (`vm_page_find_contiguous` `< 4 ГБ` = 0 страниц).
+  - Закреплена тройная буферизация `cont_splash` (`fb_direct=0`, `fb_flip=1`, `fb_hwscale=1`) + `gpu_surf_clean=0` (`dc civac` вместо clean-only `dc cvac`). Мерцания обоев, нижнего бара, интерфейса и виджетов устранены.
+- **P0 #1 (`userland/m2v-cache-a825/`):** снят и объединён расширенный дамп `m2v_cache_dump=1` (**`360 → 663` файла, `15 267 КБ`**, запечён в `root.apfs` `9.4 МБ`, seed за `113.0 мс`). Старт до первого кадра сокращён до **21.9 с** (`−5.1 с` к `v7`, `−31.6 с` к `v6`).
+- **P0 #3 (`tu_cmd_buffer.cc`):** увеличен базовый размер `tu_cs` (`4096 → 16384` dwords = 64 КБ). Дробление сабмитов снижено с **`22.7–34.3` → `14.4` IB/сабмит (`−36.6%`)**, среднее время работы GPU вернулось к рекорду **`5.91 мс`**.
+- **P0 #4 (`drivers/gpu/hakios.gpu.cpp`):** постоянный MRU-пул `<= 256 КБ` GEM BO в `fKept` без вытеснения по таймауту (`> 256 КБ` вытесняются первыми), `GPU_PUSH_AGAIN_MS = 100 мс`. Flush: **`1.58 МБ / 49.6 мкс`**.
+- **P0 #5 (`drivers/gpu/hakios.onyx_adreno.c`):** полный перезапуск GMU (`cm3_sysreset` → `GX_CLKCTL_GDSCR SW_COLLAPSE` → `step_gmu_start` → `step_gmu_queues` → `step_core_power` → `step_core_start`), проверено `gmu_runs=1 gmu_talks=1` за `65 мс`.
+- **Тач NT38771 (`drivers/input/hakios.onyx_touch.c`):** подтверждено, что на SM8735 прямой доступ XNU к `APPS_SMMU`/`GPI1` блокируется TrustZone/XPU (аппаратный ребут), поэтому `onyx_touch_gpi=0` по умолчанию, а в `onyx_bitbang_transfer()` реализован быстрый RX-tail путь (`tx[0]` + 3 MMIO/бит). Частота тача выросла в **2.8×: с `~58 Гц` (17–18 мс) до `169.5 Гц` (`30 000` чтений за 177 с, `8 мс` средн., `98.3%` перемещений `< 13 мс`, `crc_bad=0`)**!
+- **Часть 2 (ускорение старта):** отключены 36 самотестов в `init.c` (только при `init_selftest=1`, `test_dynamic()` оставлен для прогрева dyld shared cache), `onyx_touch_delay=0`, `inject.c` (`1500 → 200 мс` и шаг `100 → 10 мс`), `hakios.buttons.c` (`16 → 8 мс`, `30 006` чтений SPMI по `7 мкс`, `0` ошибок), убран `sb_delay=8`.
+
+| Прогон (нативный 3× `1125×2436`) | Старт | FPS (средн. / пик) | IB/сабмит | `GPU work` (средн. / пик) | Тач (частота / `>13 мс`) | IRQ / faults |
+|---|---:|---:|---:|---:|---:|---:|
+| `v9-nosmmu-active` (`fb_direct=1`) | 27.0 с | 61.4 / **118** | 22.7 | 8.65 / 12.60 мс | ~58 Гц (`100% > 13 мс`) | 7 328 / **0** |
+| `v10c` (`fb_direct=1` + `vsync=1`) | ~22 с | 66.4 / 106 | 21.1 | 8.21 / 13.36 мс | ~58 Гц | 8 439 / **0** |
+| `v10-diag180` (`fb_direct=0`, `noubwc`) | ~22 с | 56.2 / 93 | 22.0 | 10.97 / 17.74 мс | ~58 Гц | 5 446 / 1 hang |
+| **`v11`** (`fb_direct=0`, **UBWC**, **663 кэш**, **RX-tail SPI**, **tu_cs 64K**) | **21.9 с** | 58.4 / **98** *(17 окон)* | **14.4** | **5.91** / 14.53 мс | **169.5 Гц (`1.7% > 13 мс`, 8 мс avg, `crc_bad=0`)** | **6 258 / 0** |
 
 ---
 
@@ -118,65 +140,49 @@
 
 ---
 
-## Часть 1. Новые P0 (цель 90–120 FPS на нативном 3× `1125×2436`) для v10 по результатам `log-p0-fps-v9-nosmmu-active-4cpu.txt`
+## Часть 1. Актуальные P0 (после `log-p0-fps-v11-4cpu.txt`)
 
-После `v9` на **нативном 3× (`1125×2436`, без `fbscale`/`xr`)** пробит пиковый потолок **`118 FPS`**, `0` faults/hangs (`7 328` IRQ), драйвер дисплея тратит **`11 мкс`** (`99.84%` Zero-copy Direct Scanout), а D-cache flush снижен до **`1.45 МБ / 53.3 мкс`**. Профилирование лога `log-p0-fps-v9-nosmmu-active-4cpu.txt` выявило 5 конкретных узких мест, ограничивающих средний FPS (`61.4 FPS`) и дающих `100` фризов `>= 35 мс`:
+После `v11` на **нативном 3× (`1125×2436`)** полностью устранены мерцания интерфейса (`fb_direct=0`, тройная буферизация `cont_splash`, `gpu_surf_clean=0`), тач ускорен в **2.8× (`169.5 Гц`, `8 мс` avg, `98.3% < 13 мс`, `crc_bad=0`)**, дробление IB снижено на **36.6% (`22.7 → 14.4` IB/сабмит)**, кэш `m2v-cache-a825` расширен до **663 файлов (`15.3 МБ`)**, `0` faults/hangs (`6 258` IRQ).
 
-### 1. [P0 — Фризы `40–89 мс` & Старт] Расширить предзапечённый кэш `m2v-cache-a825` с `p131` до `p200+`
-- **Данные лога `v9-nosmmu-active`:** на окнах с лёгким GPU (`gpu_wait = 4.59–5.62 мс`, `p50 = 9 мс`, `84 FPS`) фиксируется **10–14 фризов `>= 35 мс` с пиками `68–89 мс`** (`[3274]`, `[3290]`). Кэш `m2v-cache-a825` покрывает `360` файлов (`p131`), а в живом прогоне `backboardd` докомпилирует ещё **`68` пайплайнов (`p131 → p199`)** прямо во время анимаций.
-- **План:** снять дамп `m2v_cache_dump=1` после прогрева с Настройками/жестами до `p200+` и запечь в `userland/m2v-cache-a825/` → уберёт одновременно и CPU-статтеры `60–89 мс`, и оставшиеся `~25 с` старта.
+Разбор тяжёлых окон `v11` (39–55 FPS при параллельных анимациях между приложениями) показал:
+- **60% — GPU (`gpu_wait = 11.3–15.0 мс`)** на тяжёлых переходах с blur-обоями/доком и двумя окнами (72% пассов в `SYSMEM`).
+- **40% — CPU (`CPU/other = 7.1–14.4 мс` на кадр + `11.2 с` чисто CPU-bound старта `SpringBoard` после `swap #1`)**: 4 ядра Cortex-A720 без prime-ядра Cortex-X4 (`cpu@700`) и ядер 5–6 перегружены конкуренцией `backboardd` + `SpringBoard` + 2 приложения + `VM compressor` + 170 Гц тач + 3 потока FB.
 
-### 2. [P0 — GPU / Главный резерв среднего FPS на нативном 3×] Перенести `fb_direct=1` с `cont_splash` на физически смежную `< 4 ГБ` DRAM с полным LLCC/SLC
-- **Данные лога `v9-nosmmu-active` vs `v7`:** на тяжёлых окнах (`[3258]`, `[3263]`, `45–48 FPS`) `GPU work` достигает **`12.54–12.60 мс`** (`gpu_wait = 13.0–13.7 мс`), тогда как в `v7` (`fb_direct=0`, рендер в обычную DRAM) пик был **`9.70 мс`**. `cont_splash` (`0xfd600000`/`0xfe400000`) — carveout-память с конкуренцией DPU `VIG0` @ 120 Гц и/или без полноценного кэширования в 6 МБ LLCC.
-- **План:** в `MiniIOSurface.cpp` выделять 2 полноэкранных буфера swapchain через `IOBufferMemoryDescriptor::inTaskWithPhysicalMask` (`< 4 ГБ`, физически смежная DRAM) и отдавать их физический адрес в `SSPP_SRC0_ADDR` DPU `VIG0` → сохраним **`11 мкс` Zero-copy Direct Scanout** и вернём пиковый `GPU work` с `12.6 → ~9.0 мс` (**+15–20 FPS среднего** на нативном 3×).
+### 1. [P0 — Главный резерв плавности и старта] Разблокировка prime-ядра Cortex-X4 (`cpu@700`) и 5–7 ядер (`cpus=5..7`)
+- **Проблема:** `bootcpu=4 cpus=5..7` и `bootcpu=7` вызывают ранний ребут при `psci_smp` / `hakios.cpufreq.c`.
+- **План:** диагностика и исправление включения `cpu@700` (Cortex-X4, `capacity=0x485`) и `cpu@200`/`cpu@100` в `psci_smp.c` и `hakios.cpufreq.c` (с учётом доменов EPSS) → срежет `7–14 мс` CPU-фризов на параллельных анимациях и `10–15 с` просыпания `SpringBoard` после чёрных обоев.
 
-### 3. [P0 — GPU / `metal2vulkan`] Снизить дробление сабмитов (`22.7–34.3` IB/сабмит, `75–85` BO/сабмит)
-- **Данные лога `v9-nosmmu-active`:** `166 323` command buffers и `550 342` BO на `7 324` сабмита (**`22.7` IB/сабмит** в среднем и **`32.7–34.3` IB/сабмит** на тяжёлых окнах `12.5–12.6 мс`!).
-- **План:** проверить в `metal2vulkan` / `HakiosMetalCA.m` причины дробления (лишние `vkQueueSubmit` / смены render pass'ов между слоями CoreAnimation) и объединить смежные command buffers в один primary CB.
+### 2. [P1 — Стабильность] Довести `hakios_gpu_recover()` до 100% успешного `step_core_power()` + `step_core_start()`
+- В `v10-diag180` полный перезапуск GMU + HFI уже проходит за `65 мс` (`gmu_runs=1 gmu_talks=1`), в `v11` добавлен `GX_CLKCTL_GDSCR SW_COLLAPSE` после `cm3_sysreset` (проверить на принудительном тесте hang).
 
-### 4. [P0 — CPU/GPU стык (`HakiosGPU`)] Быстрый предвыделенный пул `64K` / `256K` GEM BO (без `unmap` + `TLBSYNC`)
-- **Данные лога `v9-nosmmu-active`:** при `gGPUSlab = 0` и `gpu_tlb_batch = 0` в ходе прогона регулярно создаются пачки мелких BO по `106–230 мкс` каждый (`22 made in 230 us [<=256K: 22]`, `17 made in 137 us [64K:12 256K:5]`), и каждый `unmap` при `gpu_tlb_batch = 0` делает синхронный `TLBIASID + TLBSYNC`.
-- **План:** в `hakios.gpu.cpp` держать постоянный lock-free/MRU пул для `64K` и `256K` command/staging BO (`fKept` без вытеснения по таймауту для `<= 256K`), чтобы свести `made` в активных окнах к `0` без раздувания 4 КБ буферов.
-
-### 5. [P0 — Стабильность (`hakios.onyx_adreno.c`)] Починить полный GMU + GX reset в `hakios_gpu_recover()`
-- **Данные логов `v9-fix` / `v9-hub300`:** при попытке recovery текущий `hakios_gpu_recover()` падал с `adreno: gpu_recover: GMU did not re-grant GX power (0)` — коллапс GX без полного `cm3_sysreset` + `step_gmu_start()` не возвращает питание GX.
-- **План:** реализовать полный цикл GMU reset (`cm3_sysreset` → `step_gmu_start()` → `step_core_start()` → продвижение зависшего fence), чтобы любой редкий GPU hang восстанавливался за ~20 мс без зависания UI.
-
-### 6. [P1 — CPU / Ядра & Тач] Разблокировка 5–6 ядер (`bootcpu=7` / `cpus=5..6`) и нативный SPI тач (`17–18 мс → 4 мс`)
-- **Данные лога `v9-nosmmu-active`:** `memory: free 74 MB, compressor 53 (holding 176 MB)` (конкуренция за 4 ядра A720) и `touch: 556/556 moves > 13 ms, 17–18 ms avg / 32 ms max` (bitbang SPI ~58 Гц ограничивает плавность скролла на 120 Гц экране).
-- **План:** диагностика `bootcpu=7` (Cortex-X4) / `cpus=5..6` (`psci_smp.c`, `hakios.cpufreq.c`) и перевод NT38771 с bitbang на нативный QUPv3 SE4 GPI SPI (19.2 МГц → 250 Гц).
+### 3. [P1 — GPU] Дальнейшее снижение доли `SYSMEM` (`72%`) в Turnip для тяжёлых blur-переходов
+- Исследовать в `tu_autotune.cc` / `tu_cmd_buffer.cc` причины ухода крупных blur/backdrop пассов CoreAnimation в `SYSMEM` на Adreno 825 без ухудшения лёгких пассов.
 
 ---
 
-## Часть 2. Изменения для ускорения первого запуска (обои, первый отклик тача и кнопок)
+## Часть 2. Ускорение первого запуска — ВЫПОЛНЕНО в `v11` (`53.5 с → 21.9 с` до 1-го кадра)
 
-### 1. [P0 Старт — ВЫПОЛНЕНО (−26.5 с), расширение] Дособрать `m2v-cache-a825` до `p200+`
-- Базовый кэш `360` файлов (`11.4 МБ → 7.5 МБ` в `root.apfs`) уже ускорил старт с **`53.5 с` → `27.0 с`** (`58.7 мс` на seed).
-- Снять расширенный дамп `m2v_cache_dump=1` после прогрева с жестами и Настройками (`p200+`), чтобы убрать оставшиеся `~25 с` докомпиляции и фризы `60–89 мс` (связано с P0 #1).
-
-### 2. [P0/P1 Старт] Убрать искусственные задержки старта (**экономия: ещё −12…−16 секунд**)
-- Убрать `sb_delay=8` из cmdline (или поставить `sb_delay=0..1`).
-- В `userland/src/init.c:main()`: запускать 36 самотестов (`test_files`, `test_writable`, `test_memory` 64 МБ, `test_processes`, `test_time`) только при `init_selftest=1`.
-- В `drivers/input/hakios.onyx_touch.c`: снизить `start_delay` с `5` до `0..1` с.
-- В `userland/src/inject.c`: снизить `usleep(1500000)` до `usleep(200000)` и шаг опроса `made->opened` со 100 мс до 10 мс.
-- В `drivers/input/hakios.buttons.c`: ускорить опрос SPMI с 16 мс до 8 мс.
-- Убрать дублирование `debug=0x8` в cmdline.
+- **Кэш `m2v-cache-a825`:** расширен с `360` до **663 файлов (`15 267 КБ`)** из живого дампа `m2v_cache_dump=1` (`root.apfs = 9.4 МБ`, seed `113.0 мс`).
+- **Искусственные задержки удалены:**
+  - Убран `sb_delay=8` из cmdline и `final_build\start.bat`.
+  - `userland/src/init.c`: 36 самотестов отключены по умолчанию (только при `init_selftest=1`; `test_dynamic()` оставлен для прогрева `dyld` shared cache).
+  - `drivers/input/hakios.onyx_touch.c`: `onyx_touch_delay` снижен с `5` до `0` с.
+  - `userland/src/inject.c`: `usleep(1500000)` → `200 мс`, шаг `made->opened` `100` → `10 мс`.
+  - `drivers/input/hakios.buttons.c`: `POLL_MS` снижен с `16` до `8 мс` (`125 Гц`, `7 мкс` на SPMI-чтение).
+  - Оставшиеся `~11 с` между `swap #1` и полной готовностью SpringBoard — чисто CPU-bound инициализация служб iOS на 4 ядрах (ускорится с P0 #1 — 5–7 ядер + Cortex-X4).
 
 ---
 
-## Сводная дорожная карта (актуальная после `log-p0-fps-v9-nosmmu-active-4cpu.txt`)
+## Сводная дорожная карта (актуальная после `log-p0-fps-v11-4cpu.txt`)
 
-| Приоритет | Изменение | Файл / место | Статус / ожидаемый эффект |
+| Приоритет | Изменение | Файл / место | Статус / результат |
 |---|---|---|---|
-| **P0 (Стабильность + FB)** | Zero-copy Direct Scanout (`fb_direct=1`, **11 мкс**), 2 МБ выравнивание `cont_splash`, фикс тёплого рестарта `dpuFlipProbe()`, `gGPUKeep=2` + `dc civac`, `gGPUSlab=0`, `gpu_tlb_batch=0`, `hub_mhz=300` | `MiniIOMobileFramebuffer.cpp`, `MiniIOSurface.cpp`, `hakios.gpu.cpp`, `hakios.onyx_adreno.c` | **ВЫПОЛНЕНО (`v9`)** — **0 faults/hangs** (`7 328` IRQ), **пик 118 FPS** на нативном 3×, flush `1.45 МБ / 53.3 мкс` |
-| **P0 (Фризы + Старт)** | Дособрать `m2v-cache-a825` с `p131` до **`p200+`** (`m2v_cache_dump=1`) | `userland/m2v-cache-a825/` | Убирает CPU-фризы `60–89 мс` (`100` шт `>= 35 мс`) и сокращает старт `27 с → ~10 с` |
-| **P0 (GPU / Нативный 3×)** | `fb_direct=1` в смежной `< 4 ГБ` DRAM (`inTaskWithPhysicalMask`) вместо `cont_splash` | `MiniIOSurface.cpp`, `MiniIOMobileFramebuffer.cpp` | `11 мкс` Direct Scanout + LLCC/DDR без конкуренции: **`GPU work 12.6 → ~9.0 мс` (+15–20 FPS средн.)** |
-| **P0 (GPU / M2V)** | Снизить дробление `22.7–34.3` IB/сабмит и `75–85` BO/сабмит | `metal2vulkan`, `HakiosMetalCA.m` | **−1.5…−3 мс** CPU+GPU на тяжёлых кадрах |
-| **P0 (CPU/GPU)** | Постоянный MRU-пул `64K` / `256K` GEM BO без `unmap + TLBSYNC` | `drivers/gpu/hakios.gpu.cpp` | `0` аллокаций `<= 256K` на горячем пути |
-| **P0 (Стабильность)** | Полный GMU + GX reset в `hakios_gpu_recover()` | `drivers/gpu/hakios.onyx_adreno.c` | Восстановление за ~20 мс вместо `GMU did not re-grant GX power` |
-| **P0 (Старт)** | Убрать `sb_delay=8`, 36 тестов `init.c`, `touch_delay=5`, `inject.c` sleep | `init.c`, `inject.c`, `hakios.onyx_touch.c`, `hakios.buttons.c` | Старт до обоев **< 10 с** |
-| **P1 (FPS)** | Диагностика `bootcpu=7` (Cortex-X4) / `cpus=5..6` с `cpufreq_skip_prime=1` | `psci_smp.c`, `hakios.cpufreq.c` | Разгрузка `backboardd` + `SpringBoard` + компрессора |
-| **P1/P2 (Плавность)** | Нативный QUPv3 SE4 GPI SPI (19.2 МГц) вместо bitbang (`17–18 мс` → `4 мс`) | `hakios.onyx_touch.c` | Честные 250 Гц тача на 120 Гц экране |
+| **P0 (Мерцания + FB)** | Тройная буферизация `cont_splash` (`fb_direct=0`, `fb_flip=1`, `fb_hwscale=1`) + `gpu_surf_clean=0` (`dc civac`) | `MiniIOMobileFramebuffer.cpp`, `MiniIOSurface.cpp`, `hakios.gpu.cpp` | **ВЫПОЛНЕНО (`v11`)** — **0 мерцаний** интерфейса, обоев, дока и виджетов |
+| **P0 (Кэш + Старт)** | Расширенный кэш `m2v-cache-a825` (**663 файла / 15.3 МБ**) + удаление искусственных задержек | `userland/m2v-cache-a825/`, `init.c`, `inject.c`, `hakios.onyx_touch.c`, `hakios.buttons.c` | **ВЫПОЛНЕНО (`v11`)** — старт `53.5 с → 21.9 с`, `0` задержек |
+| **P0 (GPU / Turnip)** | `tu_cs` 64 КБ (`4096 → 16384` dwords) + постоянный MRU-пул `<= 256 КБ` BO в `fKept` | `tu_cmd_buffer.cc`, `hakios.gpu.cpp` | **ВЫПОЛНЕНО (`v11`)** — IB/сабмит **`22.7 → 14.4` (−36.6%)**, `GPU work` **`5.91 мс`**, flush `1.58 МБ / 49.6 мкс` |
+| **P0 (Тач)** | Быстрый RX-tail SPI (`tx[0]` + 3 MMIO/бит; нативный GPI заблокирован TZ/XPU на SM8735) | `drivers/input/hakios.onyx_touch.c` | **ВЫПОЛНЕНО (`v11`)** — **`~58 Гц → 169.5 Гц` (2.8×)**, `8 мс` avg, `98.3% < 13 мс`, `crc_bad=0` |
+| **P0 (Стабильность)** | Полный GMU + GX reset (`cm3_sysreset` + `GX SW_COLLAPSE`) в `hakios_gpu_recover()` | `drivers/gpu/hakios.onyx_adreno.c` | **РЕАЛИЗОВАНО (`v11`)** — `gmu_runs=1 gmu_talks=1` за `65 мс` |
+| **P0 (CPU / Следующий шаг)** | Разблокировка prime Cortex-X4 (`cpu@700`) и 5–7 ядер (`cpus=5..7`) | `psci_smp.c`, `hakios.cpufreq.c` | **ОТКРЫТО** — срежет `7–14 мс` CPU-лагов на параллельных анимациях и `~11 с` старта SpringBoard |
 
 ---
 
@@ -184,13 +190,13 @@
 
 После каждого изменения и пересборки ядра (`make kernel`) / образов (`userland/build.sh`) выполнять единый цикл верификации:
 
-1. **Упаковать payload на 3 минуты (`loader_return_after=180`)** в WSL (`/root/metroid-kern`) со штатными параметрами `v7` (плюс тестируемые boot-args, если есть):
+1. **Упаковать payload на 3 минуты (`loader_return_after=180`)** в WSL (`/root/metroid-kern`) со штатными параметрами `v11` (плюс тестируемые boot-args, если есть):
    ```bash
    EPOCH=$(date +%s)
    python3 xnuloader/mkpayload.py -o /tmp/run-vN.bin \
      kernel=hakios-kernel \
      ramdisk=userland/root.apfs \
-     --cmdline "debug=0x8 rd=md0 hakios_kver=2.3.4-hakios-darwin22.5-sm8735-vN bootcpu=4 cpus=4 small_cores=0 cpufreq=1 ddr=2 fb_flip=1 fb_hwscale=1 gpu_keep=2 loader_return_after=180 epoch=${EPOCH} sb_delay=8 adreno_speed=11 gpu=1 metal=1 metal_m2v=1 metal_fps=1 gpu_recover=1 anim_max=1 fb_hz=120 fb_ca_hz=120 fb_threads=3 fb_measure=1 ca_metallib=/redwood/share/ca-share/QuartzCore-default.metallib buttons=1 buttons_board=onyx touchscreen=1"
+     --cmdline "rd=md0 hakios_kver=2.3.4-hakios-darwin22.5-sm8735-vN bootcpu=4 cpus=4 small_cores=0 cpufreq=1 ddr=2 fb_flip=1 fb_hwscale=1 fb_direct=0 gpu_surf_clean=0 gpu_keep=2 loader_return_after=180 epoch=${EPOCH} adreno_speed=11 gpu=1 metal=1 metal_m2v=1 metal_fps=1 gpu_recover=1 anim_max=1 fb_hz=120 fb_ca_hz=120 fb_threads=3 fb_measure=1 ca_metallib=/redwood/share/ca-share/QuartzCore-default.metallib buttons=1 buttons_board=onyx touchscreen=1"
    ```
 2. **Забутать устройство на 3 минуты:**
    - Из ABL `fastboot`: `fastboot boot onyx-boot.img` → дождаться `product: xnuloader` (~6–8 с) → `fastboot oem ramdisk` (строго **до** `stage system.apfs`) → `fastboot stage system.apfs` → `fastboot stage run-vN.bin` → `fastboot oem run`.
@@ -200,8 +206,8 @@
    ```powershell
    fastboot get_staged logs/release-2026-11-30/log-p0-fps-vN-4cpu.txt
    ```
-4. **Проанализировать лог и сравнить табличкой с последним эталоном** (сейчас `log-p0-fps-v7-4cpu.txt`):
+4. **Проанализировать лог и сравнить табличкой с последним эталоном** (сейчас `log-p0-fps-v11-4cpu.txt`):
    - **Стабильность (обязательные гейты):** `0` GPU faults / hangs, `0` `backboardd` crashes / respawns, `0` `not taken` отказов сабмита, `0` `lost swaps` / `torn` / `close` / `too late for next scan`, `0` `HostMemory` отказов, счётчик `GPU GIC SPI IRQ 332`.
-   - **Производительность:** старт `launchd → первый кадр m2v`, средний и пиковый FPS по активным 5-сек окнам (`>= 20 FPS`), всего кадров и сабмитов GPU, доля кадров `< 18 мс`, число фризов `>= 35 мс`, `hwscale` и время в `MiniIOMobileFramebuffer`, объём/время D-cache flush, `made_tot` / `made_ms` / `made_bins`, время работы и ожидания GPU (в т.ч. отдельно по активным окнам `>= 200` сабмитов).
+   - **Производительность:** старт `launchd → первый кадр m2v`, средний и пиковый FPS по активным 5-сек окнам (`>= 20 FPS`), всего кадров и сабмитов GPU, доля кадров `< 18 мс`, число фризов `>= 35 мс`, `hwscale` и время в `MiniIOMobileFramebuffer`, объём/время D-cache flush, `made_tot` / `made_ms` / `made_bins`, время работы и ожидания GPU, частота тача (`onyx-touch` / `touch: moves > 13 ms`).
 5. **Зафиксировать результат:**
-   - Добавить сравнительную таблицу и выводы в `performance.md` (если сборка лучше эталона — обновить эталон, обновить `HANDOFF.md` и перенести `hakios-kernel`, `root.apfs`, `system.apfs` в `final_build\`; если хуже или есть регрессия/краш — откатить экспериментальные изменения).
+   - Добавить сравнительную таблицу и выводы в `performance.md` (если сборка лучше эталона — обновить эталон, обновить `HANDOFF.md`, `final_build\start.bat` и перенести `hakios-kernel`, `root.apfs`, `system.apfs` в `final_build\`; если хуже или есть регрессия/краш — откатить экспериментальные изменения).

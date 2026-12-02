@@ -266,13 +266,49 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 /* Boot-arg fb_hwscale=1: program DPU v10 VIG0 QSEED3LITE/QSEED4 hardware scaler (fWidth x fHeight -> panel) to avoid CPU scaling. */
 static TUNABLE(uint32_t, gHwScale, "fb_hwscale", 1);
 /* Boot-arg fb_direct=1: zero-copy direct scanout of fullscreen BGRA IOSurfaces from cont_splash_region via DPU VIG0. */
-static TUNABLE(uint32_t, gDirectScanout, "fb_direct", 1);
+static TUNABLE(uint32_t, gDirectScanout, "fb_direct", 0);
+/* Boot-arg fb_direct_dram=1: allocate direct-scanout swapchain in <4GB contiguous DRAM (LLCC-cached, up to 4 buffers). */
+static TUNABLE(uint32_t, gDirectDram, "fb_direct_dram", 0);
+/* Boot-arg fb_direct_vsync=1: synchronize direct-scanout flips with DPU CTL_FLUSH/VSYNC + IOSurface useCount to eliminate flicker. */
+static TUNABLE(uint32_t, gDirectVsync, "fb_direct_vsync", 1);
 static IOLock * gDirectLock;
 static bool gDirectReady;
 static uint32_t gDirectWidth, gDirectHeight;
 static uint64_t gDirectSlotSize;
 static uint64_t gDirectSlotPhys[2];
 static bool gDirectSlotUsed[2];
+static uint32_t gDirectDramUsed;
+#define DIRECT_DRAM_MAX 4
+
+bool
+MiniFBCanDirectDram(uint32_t width, uint32_t height, uint32_t bpe, uint32_t format)
+{
+	if (!gDirectReady || !gDirectDram || gDirectLock == NULL || bpe != 4 || format != 0x42475241u ||
+	    width != gDirectWidth || height != gDirectHeight) {
+		return false;
+	}
+	bool ok = false;
+	IOLockLock(gDirectLock);
+	if (gDirectDramUsed < DIRECT_DRAM_MAX) {
+		gDirectDramUsed++;
+		ok = true;
+	}
+	IOLockUnlock(gDirectLock);
+	return ok;
+}
+
+void
+MiniFBFreeDirectDram(void)
+{
+	if (gDirectLock == NULL) {
+		return;
+	}
+	IOLockLock(gDirectLock);
+	if (gDirectDramUsed > 0) {
+		gDirectDramUsed--;
+	}
+	IOLockUnlock(gDirectLock);
+}
 
 bool
 MiniFBAllocScanoutSlot(uint32_t width, uint32_t height, uint32_t bpe, uint32_t format, uint64_t bytes, uint64_t * physOut)
@@ -1385,9 +1421,15 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 			}
 		}
 		uint32_t s0 = stride & 0xffffu;
+		bool dramWarm = (slot < 0 && i == 0 && addr >= 0x80000000u && addr < 0xffff0000u &&
+		    s0 >= 1024u && s0 <= 16384u && (s0 & 63u) == 0);
+		if (dramWarm) {
+			slot = 0;
+			slotBase = addr;
+		}
 		if (matchCount < 2 && slot >= 0 && (s0 == fRowBytes || (s0 >= 1024u && s0 <= 16384u && (s0 & 63u) == 0))) {
 			matchOff[matchCount] = sspps[i].off;
-			matchDelta[matchCount] = (s0 == fRowBytes) ? (addr - slotBase) : 0;
+			matchDelta[matchCount] = (!dramWarm && s0 == fRowBytes) ? (addr - slotBase) : 0;
 			matchName[matchCount] = sspps[i].name;
 			matchFlush |= sspps[i].flush;
 			if (matchCount == 0) {
@@ -2206,18 +2248,39 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fGraphics = true;
 			PE_initialize_console(NULL, kPEGraphicsMode);
 		}
-		if (fDirectCur != directSurf) {
+		bool switching = (fDirectCur != directSurf);
+		MiniIOSurface * prevScan = fDirectCur;
+		if (switching) {
 			directSurf->retain();
-			if (fDirectPrev != NULL) {
-				fDirectPrev->release();
+			if (gDirectVsync) {
+				MiniIOSurfaceUseCount(directSurf, +1);
 			}
-			fDirectPrev = fDirectCur;
-			fDirectCur = directSurf;
 		}
 		__asm__ volatile ("dsb sy" ::: "memory");
 		*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC_YSTRIDE0) = directSurf->info.bytesPerRow;
 		*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR) = directSurf->scanoutPhys;
 		*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
+		if (switching) {
+			if (gDirectVsync && prevScan != NULL) {
+				/* Wait until DPU latches directSurf at VSYNC so prevScan is no longer being scanned out. */
+				uint64_t vwaitStart = mach_absolute_time();
+				for (unsigned w = 0; w < 100 && (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0; w++) {
+					delay_for_interval(150, NSEC_PER_USEC);
+				}
+				uint64_t vwait = mach_absolute_time() - vwaitStart;
+				fStatBeatWait += vwait;
+				began += vwait;
+				MiniIOSurfaceUseCount(prevScan, -1);
+				prevScan->release();
+				fDirectCur = directSurf;
+			} else {
+				if (fDirectPrev != NULL) {
+					fDirectPrev->release();
+				}
+				fDirectPrev = fDirectCur;
+				fDirectCur = directSurf;
+			}
+		}
 		recorded = directSurf;
 		gShownSurface = sid0;
 		fStatDirect++;
@@ -2272,6 +2335,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	if (!directFlip) {
 		flipCommit();
+		if (gDirectVsync && fDirectCur != NULL) {
+			for (unsigned w = 0; w < 100 && (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0; w++) {
+				delay_for_interval(150, NSEC_PER_USEC);
+			}
+			MiniIOSurfaceUseCount(fDirectCur, -1);
+			fDirectCur->release();
+			fDirectCur = NULL;
+		}
 	}
 	drawn = mach_absolute_time();
 	if (recorded != NULL) {

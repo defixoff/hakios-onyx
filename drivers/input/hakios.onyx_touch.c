@@ -810,8 +810,9 @@ onyx_gpi_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 		struct onyx_gpi_tre rxdma = { { 0 } };
 		rxdma.dword[0] = (uint32_t)(ONYX_GPI_IOVA + ONYX_GPI_RX_DATA_OFF);
 		rxdma.dword[2] = length;
-		rxdma.dword[3] = 1u << 20;
+		rxdma.dword[3] = 1u << 20 | 1u << 9;
 		onyx_gpi_put_tre(rx_ring, &state->rx_wp, &rxdma);
+		required = 2;
 	}
 	onyx_gpi_put_tre(tx_ring, &state->tx_wp, &config);
 	onyx_gpi_put_tre(tx_ring, &state->tx_wp, &go);
@@ -981,15 +982,28 @@ onyx_bitbang_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 	if (onyx_bb_delay_us) {
 		delay_for_interval(onyx_bb_delay_us, NSEC_PER_USEC);
 	}
-	if (!tx && rx && onyx_bb_delay_us == 0) {
-		onyx_gpio_set(ONYX_PIN_MOSI, false);
-		(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_MOSI));
-		for (uint32_t i = 0; i < length; i++) {
-			uint8_t in = 0;
-
+	if (rx && onyx_bb_delay_us == 0 && (!tx || length >= 64)) {
+		/* Fast path: send tx[0] (command byte) if present, then stream zero-MOSI RX bytes at ~2.5x speed. */
+		uint32_t start = 0;
+		if (tx) {
+			uint8_t out = tx[0], in = 0;
 			for (int bit = 7; bit >= 0; bit--) {
+				onyx_gpio_set(ONYX_PIN_MOSI, out >> bit & 1);
+				(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CLK));
 				onyx_gpio_set(ONYX_PIN_CLK, true);
 				(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CLK));
+				in = (uint8_t)(in << 1 | onyx_gpio_get(ONYX_PIN_MISO));
+				onyx_gpio_set(ONYX_PIN_CLK, false);
+			}
+			rx[0] = in;
+			start = 1;
+		}
+		onyx_gpio_set(ONYX_PIN_MOSI, false);
+		(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_MOSI));
+		for (uint32_t i = start; i < length; i++) {
+			uint8_t in = 0;
+			for (int bit = 7; bit >= 0; bit--) {
+				onyx_gpio_set(ONYX_PIN_CLK, true);
 				in = (uint8_t)(in << 1 | onyx_gpio_get(ONYX_PIN_MISO));
 				onyx_gpio_set(ONYX_PIN_CLK, false);
 			}
@@ -2023,28 +2037,28 @@ onyx_touch_bitbang_run(void)
 }
 
 /* Staged GPI/SMMU transport for QUP1 SE4. */
-static void
+static bool
 onyx_touch_gpi_run(void)
 {
-	int live = 0, stage = 0, skip_pins = 0, reset = 0;
+	int live = 1, stage = 5, skip_pins = 0, reset = 1;
 
 	PE_parse_boot_argn("onyx_touch_gpi_stage", &stage, sizeof(stage));
 	PE_parse_boot_argn("onyx_touch_gpi_skip_pins", &skip_pins, sizeof(skip_pins));
-	if (PE_parse_boot_argn("onyx_touch_gpi_live", &live, sizeof(live)) && live == 1) {
-		stage = 5;
+	if (PE_parse_boot_argn("onyx_touch_gpi_live", &live, sizeof(live))) {
+		stage = live == 1 ? 5 : stage;
 	}
 	/* SE4 clocks are off at handoff (GCC_SE4_CBCR bit 31 = 1); vote clocks before reading SE4. */
 	onyx_tlmm = ml_io_map(ONYX_TLMM_PHYS, ONYX_TLMM_SIZE);
 	onyx_gcc = ml_io_map(ONYX_GCC_PHYS, ONYX_GCC_SIZE);
 	if (!onyx_tlmm || !onyx_gcc || !onyx_clocks_on()) {
 		printf("onyx-touch: cannot prepare TLMM/GCC for GPI\n");
-		return;
+		return false;
 	}
 	printf("onyx-touch: GPI checkpoint 1: clocks are live\n");
 	onyx_se = ml_io_map(ONYX_SE4_PHYS, ONYX_SE_SIZE);
 	if (!onyx_se || !(onyx_touch_rd(GENI_IF_DISABLE_RO(onyx_se)) & 1)) {
 		printf("onyx-touch: SE4 is not in the expected GPI-only mode\n");
-		return;
+		return false;
 	}
 	printf("onyx-touch: GPI checkpoint 2: SE4 fw %#x iface %#x hw %#x (read-only)\n",
 	    onyx_touch_rd(GENI_FW_REVISION_RO(onyx_se)),
@@ -2052,13 +2066,13 @@ onyx_touch_gpi_run(void)
 	    onyx_touch_rd(SE_HW_PARAM_0(onyx_se)));
 	if (stage < 2) {
 		printf("onyx-touch: stopping after clock vote and SE4 inventory (stage %d)\n", stage);
-		return;
+		return true;
 	}
 	onyx_geni_select_gpi_mode();
 	printf("onyx-touch: GPI checkpoint 3: SE4 selected GPI mode\n");
 	if (stage < 3) {
 		printf("onyx-touch: stopping before pin mux (stage %d)\n", stage);
-		return;
+		return true;
 	}
 	if (skip_pins == 1) {
 		printf("onyx-touch: GPI checkpoint 4: preserving firmware SPI pin state\n");
@@ -2072,35 +2086,41 @@ onyx_touch_gpi_run(void)
 	}
 	if (stage < 4) {
 		printf("onyx-touch: stopping before GPI/SMMU ownership (stage %d)\n", stage);
-		return;
+		return true;
 	}
 	if (stage < 5) {
 		printf("onyx-touch: GPI ownership withheld after safe firmware handoff (stage %d)\n", stage);
-		return;
+		return true;
 	}
 	printf("onyx-touch: starting native 19.2 MHz GPI transport for NT38771\n");
 	if (!onyx_gpi_prepare()) {
-		return;
+		return false;
 	}
 	onyx_spi_transfer = onyx_gpi_transfer;
 	PE_parse_boot_argn("onyx_touch_reset", &reset, sizeof(reset));
 	onyx_nvt_probe(reset == 1);
+	if (onyx_gpi_state.transfer_failed) {
+		printf("onyx-touch: native GPI SPI failed during probe; falling back to bitbang SPI\n");
+		return false;
+	}
 	onyx_touch_poll_loop(4000);
+	return true;
 }
 
 static void
 onyx_touch_probe_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	int geni = 0, gpi_probe = 0, gpi = 0, bitbang = 0;
-	unsigned start_delay = 5;
+	unsigned start_delay = 0;
 	uint64_t bridge_pa = 0;
 
-	/* Avoid early platform bring-up: this runs after bsd_init has released its thread. */
 	PE_parse_boot_argn("onyx_touch_delay", &start_delay, sizeof(start_delay));
 	if (start_delay > 120) {
 		start_delay = 120;
 	}
-	delay_for_interval(start_delay, NSEC_PER_SEC);
+	if (start_delay > 0) {
+		delay_for_interval(start_delay, NSEC_PER_SEC);
+	}
 	PE_parse_boot_argn("touch_dump", &onyx_touch_dump, sizeof(onyx_touch_dump));
 	printf("onyx-touch: NT38771 bring-up (SE4 %#x, delay %u s)\n", ONYX_SE4_PHYS, start_delay);
 	if (PE_parse_boot_argn("onyx_touch_shared_pa", &bridge_pa, sizeof(bridge_pa)) && bridge_pa != 0) {
@@ -2115,16 +2135,16 @@ onyx_touch_probe_thread(__unused void *parameter, __unused wait_result_t result)
 		onyx_gpi_probe();
 		return;
 	}
-	if (gpi == 1) {
-		onyx_touch_gpi_run();
-		return;
-	}
 	if (geni == 1) {
 		onyx_touch_run();
 		return;
 	}
-	/* Default safe transport for touchscreen=1 or onyx_touch_bitbang=1. */
-	(void)bitbang;
+	if (bitbang != 1 && gpi == 1) {
+		if (onyx_touch_gpi_run()) {
+			return;
+		}
+		printf("onyx-touch: falling back to bitbang SPI\n");
+	}
 	onyx_touch_bitbang_run();
 }
 
