@@ -496,7 +496,7 @@ struct gpu_kept {
 #define GPU_KEPT_SECONDS        120             /* a buffer not asked for again in so long is let go */
 #define GPU_KEEP_FROM           PAGE_SIZE       /* bytes: recycle all page-sized+ command/staging/texture buffers */
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 2);      /* boot-arg gpu_keep=0: none kept; 1: unclean; 2 (default): cleared on reuse */
-static TUNABLE(uint32_t, gGPUSlab, "gpu_slab", 1);      /* boot-arg gpu_slab=1: quantize <=256KB GEM BOs to 16K/64K/256K slab buckets */
+static TUNABLE(uint32_t, gGPUSlab, "gpu_slab", 0);      /* boot-arg gpu_slab=1: quantize <=256KB GEM BOs to 16K/64K/256K slab buckets (default 0) */
 struct gpu_surf_kept {
 	MiniIOSurface *                 surface;        /* NULL: free */
 	IOMemoryDescriptor *            memory;
@@ -735,7 +735,7 @@ HakiosGPUUserClient::reap(void)
 		    keep(left->memory, NULL, left->address, left->size, left->flags)) {
 			left->memory = NULL;
 		} else if (left->surface != NULL && !left->client && hakios_gpu_ready() &&
-		    keepSurface(left->surface, left->memory, left->surface->kbase + PAGE_SIZE, left->address, left->size)) {
+		    keepSurface(left->surface, left->memory, left->surface->kpixels, left->address, left->size)) {
 			left->memory = NULL;
 			left->surface = NULL;
 		} else if (hakios_gpu_ready()) {
@@ -1100,6 +1100,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 			IOLockUnlock(gGPULock);
 			if (gGPUKeep == 2) {
 				bzero(b->kernel, (size_t) b->size);
+				hakios_gpu_to_memory(b->kernel, b->size);
 			}
 			return kIOReturnSuccess;
 		}
@@ -1163,7 +1164,8 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		return kIOReturnUnsupported;
 	}
 	size = round_page_64(s->info.allocSize);
-	memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
+	uint64_t pixelOff = s->scanoutSlotPhys != 0 ? 0 : PAGE_SIZE;
+	memory = IOSubMemoryDescriptor::withSubRange(s->memory, pixelOff, size, kIODirectionInOut);
 	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
 		OSSafeReleaseNULL(memory);
 		MiniIOSurfaceDrop(s);
@@ -1232,9 +1234,9 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	if (b != NULL) {
 		memory->release();
 		MiniIOSurfaceDrop(s);
-	} else if ((b = newBuffer(s->memory, PAGE_SIZE, size, 0, &request->handle)) != NULL) {
+	} else if ((b = newBuffer(s->memory, pixelOff, size, 0, &request->handle)) != NULL) {
 		b->memory = memory;
-		b->kernel = s->kbase + PAGE_SIZE;
+		b->kernel = s->kpixels;
 		b->surface = s;
 		trackFlushBo(b);
 		gGPUStat.surfaces++;

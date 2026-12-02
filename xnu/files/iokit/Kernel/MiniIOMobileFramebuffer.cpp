@@ -1384,9 +1384,10 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 				break;
 			}
 		}
-		if (matchCount < 2 && slot >= 0 && (stride & 0xffffu) == fRowBytes) {
+		uint32_t s0 = stride & 0xffffu;
+		if (matchCount < 2 && slot >= 0 && (s0 == fRowBytes || (s0 >= 1024u && s0 <= 16384u && (s0 & 63u) == 0))) {
 			matchOff[matchCount] = sspps[i].off;
-			matchDelta[matchCount] = addr - slotBase;
+			matchDelta[matchCount] = (s0 == fRowBytes) ? (addr - slotBase) : 0;
 			matchName[matchCount] = sspps[i].name;
 			matchFlush |= sspps[i].flush;
 			if (matchCount == 0) {
@@ -1629,9 +1630,7 @@ IOMobileFramebuffer::flipCommit(void)
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	for (unsigned i = 0; i < fFlipSsppCount; i++) {
-		if (gDirectReady) {
-			*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[i] + SSPP_SRC_YSTRIDE0) = fRowBytes;
-		}
+		*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[i] + SSPP_SRC_YSTRIDE0) = fRowBytes;
 		*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[i] + SSPP_SRC0_ADDR) = fFlipPhys[fFlipBack] + fFlipSsppDelta[i];
 	}
 	*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;

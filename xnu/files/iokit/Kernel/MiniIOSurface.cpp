@@ -657,17 +657,19 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		if (desc != NULL && kmap != NULL) {
 			s->memory = desc;
 			s->kmap = kmap;
-			s->kbase = (uint8_t *) kmap->getVirtualAddress();
+			/* Place pixels at slot base (2 MB aligned for SMMU PTE_BLOCK) and minisurf_shared right after pixels. */
+			s->kpixels = (uint8_t *) kmap->getVirtualAddress();
+			s->kbase = s->kpixels + alloc;
 			s->scanoutSlotPhys = slotPhys;
-			s->scanoutPhys = (uint32_t) (slotPhys + PAGE_SIZE);
+			s->scanoutPhys = (uint32_t) slotPhys;
 			/* Avoid bzero (dc zva faults on Normal-NC/WC memory). */
-			volatile uint64_t * zp = (volatile uint64_t *) s->kbase;
+			volatile uint64_t * zp = (volatile uint64_t *) s->kpixels;
 			size_t zwords = ((size_t) PAGE_SIZE + alloc) / sizeof(uint64_t);
 			for (size_t zi = 0; zi < zwords; zi++) {
 				zp[zi] = 0;
 			}
 			__asm__ volatile ("dsb sy" ::: "memory");
-			IOLog("MiniIOSurface: direct-scanout surface (%ux%u 'BGRA', stride %u) at cont_splash %#llx (pixels %#x)\n",
+			IOLog("MiniIOSurface: direct-scanout surface (%ux%u 'BGRA', stride %u) at cont_splash %#llx (pixels %#x, 2M-aligned)\n",
 			    width, height, bpr, slotPhys, s->scanoutPhys);
 		} else {
 			OSSafeReleaseNULL(kmap);
@@ -686,9 +688,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		}
 		s->memory = buf;
 		s->kbase = (uint8_t *) buf->getBytesNoCopy();
+		s->kpixels = s->kbase + PAGE_SIZE;
 	}
 	s->values = OSDictionary::withCapacity(4);
-	s->kpixels = s->kbase + PAGE_SIZE;
 	if (wrapped != NULL) {
 		s->clientTask = current_task();
 		s->clientAddress = wrapped->unsigned64BitValue();
@@ -1143,10 +1145,16 @@ IOSurfaceRootUserClient::returnSurface(struct minisurf_client_ref * ref, bool kn
 	}
 	*r = s->info;
 	memcpy(r + 1, s->planes, size - sizeof(*r));
-	r->shared = address;
-	r->aux = address + MINISURF_AUX_OFFSET;
-	r->base = known ? ~0ULL : s->client == NULL ? address + PAGE_SIZE :
-	    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress;
+	if (s->scanoutSlotPhys != 0) {
+		r->shared = address + s->info.allocSize;
+		r->aux = r->shared + MINISURF_AUX_OFFSET;
+		r->base = known ? ~0ULL : address;
+	} else {
+		r->shared = address;
+		r->aux = address + MINISURF_AUX_OFFSET;
+		r->base = known ? ~0ULL : s->client == NULL ? address + PAGE_SIZE :
+		    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress;
+	}
 	args->structureOutputSize = size;
 	return kIOReturnSuccess;
 }

@@ -513,7 +513,7 @@ step_clocks(void)
 		return false;
 	}
 
-	uint32_t hub_mhz = 400;
+	uint32_t hub_mhz = 300;
 	PE_parse_boot_argn("gpu_hub_mhz", &hub_mhz, sizeof(hub_mhz));
 	uint32_t hub_rcg = (hub_mhz >= 600) ? RCG_GPLL0(2) : ((hub_mhz >= 400) ? RCG_GPLL0(3) : RCG_GPLL0(2));
 	uint32_t hub_div = (hub_mhz >= 400) ? 0u : 1u;
@@ -2577,8 +2577,8 @@ static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];
 static uint32_t gpu_exact = 0;
 static uint32_t gpu_smmu_cached = 1;
-static uint32_t gpu_smmu_2m = 1;
-static uint32_t gpu_tlb_batch = 1;
+static uint32_t gpu_smmu_2m = 0;
+static uint32_t gpu_tlb_batch = 0;
 static bool smmu_tlb_dirty;
 static uint64_t smmu_blocks_mapped;
 uint32_t gpu_log;
