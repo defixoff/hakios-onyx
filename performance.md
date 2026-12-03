@@ -1,6 +1,32 @@
 # Performance & First-Boot Optimization Plan (Onyx / SM8735)
 
-Актуализировано по прогонам **`v11` / `v12-7cpu`** (нативный 3× `1125×2436`, 7 ядер + prime Cortex-X4) [`logs/release-2026-11-30/log-p0-fps-v12-7cpu.txt`](logs/release-2026-11-30/log-p0-fps-v12-7cpu.txt).
+Актуализировано по прогону **`v13b-nodirect`** (нативный 3× `1125×2436`, 7 ядер + prime Cortex-X4, штатный режим без мерцаний **`fb_direct=0`**) [`logs/release-2026-11-30/log-p0-fps-v13b-nodirect.txt`](logs/release-2026-11-30/log-p0-fps-v13b-nodirect.txt).
+
+---
+
+## Итоги одиннадцатой волны (v13 без `fb_direct`): O(1) BO-пул, 756-файловый кэш, `hub_clk=400`, M2V coalescing & Turnip CS 32K
+
+Реализованы и подтверждены на устройстве в полном 3-минутном прогоне [`log-p0-fps-v13b-nodirect.txt`](logs/release-2026-11-30/log-p0-fps-v13b-nodirect.txt):
+- **O(1) GEM BO bucket-пул (`drivers/gpu/hakios.gpu.cpp`):**
+  - Линейный скан `fKept` заменён на **6 O(1) MRU/LRU size-classed двусвязных корзин** (`GPU_KEPT = 2048`, `gGPUSlab = 1` с 5 тирами квантования мелких BO `16K / 32K / 64K / 128K / 256K`), плюс добавлен флаг `MSM_BO_SCANOUT_UNCACHED` и синхронизация `MiniFBWaitDirectFlipDone()` в `submit()` (активируется при `fb_direct=1`).
+  - Число новых аллокаций BO снизилось на **−12.3% (`3 725 → 3 268`)**, flush D-cache ускорился с `74.5 → 70.4 мкс` (`1 970 КБ`).
+- **`metal2vulkan` + Turnip (`driver_facts.rs`, `tu_cmd_buffer.cc`):**
+  - В `driver_facts.rs` для `DriverId::MESA_TURNIP` включены `SubmissionsWithoutSignalsMerge` и `DontCareStoreIsOneOfMetals`.
+  - В `tu_cmd_buffer.cc` увеличены чанки `tu_cs` (`cs` / `draw_cs`: `16 384 → 32 768`, `tile_store_cs` / `draw_epilogue_cs` / `sub_cs`: `4 096 → 16 384` dwords) → собраны обновлённые `libvulkan_freedreno.dylib`, `libadreno_metal_bridge.a` и `system.apfs`.
+  - Доля `GMEM` выросла с **30.9% → 32.4%** (`31 121 / 96 000` render passes, `bw = 0.98%`).
+- **Adreno 825 HW (`drivers/gpu/hakios.onyx_adreno.c`):**
+  - Закреплены дефолты **`hub_mhz = 400`** (`target=400 MHz, rcg=0x502, hub_div=0`), максимальный **`CN0` vote `0x60003fff`** в `step_core_power()`, **`gpu_smmu_2m = 1`** (`gpu_tlb_batch = 0`) и параметр `uncached` в `hakios_gpu_map_range()`.
+- **Обновлённый кэш шейдеров `m2v-cache-a825` (`userland/root.apfs`):**
+  - Снят свежий дамп **756 файлов (`15 254 КБ`)** под `v13` Turnip/M2V и запечён в `root.apfs` (`9.4 МБ`, seed в RAM за **`116.9 мс`**).
+  - Время старта и компиляции до рабочего UI сокращено на **−10.9 с (`42.3 → 31.4 с`, −25.8%)**.
+- **Статус `fb_direct` (Direct Scanout отложен на следующий этап):**
+  - В `MiniIOMobileFramebuffer.cpp` / `MiniIOSurface.{h,cpp}` добавлены асинхронный VSYNC-retire (`INTF_FRAME_COUNT`), единый stride `4608` байт для `1125` px и изоляция 2 слотов `cont_splash` (`0xfd600000`/`0xfe400000`) только для `backboardd` (`v13g`), что заметно снизило мерцание при `fb_direct=1`, но полностью его не убрало (`v13h` и остаток гонки отложены).
+  - В финальном ядре `v13` и `start.bat` по умолчанию закреплён **`fb_direct=0`** (`gDirectScanout = 0`, 0 мерцаний, 0 артефактов); `fb_direct=1` по-прежнему доступен через boot-arg для дальнейшей доработки.
+
+| Прогон (нативный 3× `1125×2436`) | Старт | FPS (средн. / пик) | Кадры за 3 мин | `< 10 мс` / `< 18 мс` | Фризы `>= 35 мс` | FB drv (ср. / пик) | `GPU work` (мин / ср. / пик) | Render passes / Draws | Новые BO / Flush | GMEM (`rp_mode`) | Тач (`< 13 мс`) | IRQ / сбои |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v12-7cpu` (`fb_direct=0`) | 42.3 с | 54.5 / **92** *(22 окна)* | 6 282 | 33.3% / 64.9% | 326 | 926.9 / 1225 мкс | 2.01 / **8.08** / **12.91 мс** | 76.5k / 735.2k | 3 725 / 1993 КБ (74.5 мкс) | 30.9% (`bw=0.66%`) | 96.5% (`8 мс`, `crc_bad=0`) | 8 826 / **0** |
+| **`v13b-nodirect`** (`fb_direct=0`) | **31.4 с** | **61.5** / 83 *(23 окна)* | **7 296 (+16.1%)** | **37.4% / 76.0%** | **170 (−47.9%)** | 961.5 / **1184 мкс** | **1.82** / 8.30 / 13.25 мс | **90.6k / 857.3k (+18%)** | **3 268** / **1970 КБ (70.4 мкс)** | **32.4%** (`bw=0.98%`) | **98.0% (`8 мс`, `crc_bad=0`)** | 8 754 / **0** |
 
 ---
 
@@ -229,22 +255,18 @@
 
 ---
 
-## Сводная дорожная карта (актуальная после `log-p0-fps-v12-7cpu.txt`)
+## Сводная дорожная карта (актуальная после `log-p0-fps-v13b-nodirect.txt`)
 
 | Приоритет | Изменение | Файл / место | Статус / результат |
 |---|---|---|---|
-| **P0 (Мерцания + FB)** | Тройная буферизация `cont_splash` (`fb_direct=0`, `fb_flip=1`, `fb_hwscale=1`) + `gpu_surf_clean=0` (`dc civac`) | `MiniIOMobileFramebuffer.cpp`, `MiniIOSurface.cpp`, `hakios.gpu.cpp` | **ВЫПОЛНЕНО (`v11`)** — **0 мерцаний** интерфейса, обоев, дока и виджетов |
-| **P0 (Кэш + Старт)** | Расширенный кэш `m2v-cache-a825` (**663 файла / 15.3 МБ**) + удаление искусственных задержек | `userland/m2v-cache-a825/`, `init.c`, `inject.c`, `hakios.onyx_touch.c`, `hakios.buttons.c` | **ВЫПОЛНЕНО (`v11`)** — старт `53.5 с → 21.9 с`, `0` задержек |
-| **P0 (GPU / Turnip)** | `tu_cs` 64 КБ (`4096 → 16384` dwords) + постоянный MRU-пул `<= 256 КБ` BO в `fKept` | `tu_cmd_buffer.cc`, `hakios.gpu.cpp` | **ВЫПОЛНЕНО (`v11`)** — IB/сабмит **`22.7 → 14.4` (−36.6%)**, `GPU work` **`5.91 мс`**, flush `1.58 МБ / 49.6 мкс` |
-| **P0 (Тач)** | Быстрый RX-tail SPI (`tx[0]` + 3 MMIO/бит; нативный GPI заблокирован TZ/XPU на SM8735) | `drivers/input/hakios.onyx_touch.c` | **ВЫПОЛНЕНО (`v11`)** — **`~58 Гц → 169.5 Гц` (2.8×)**, `8 мс` avg, `98.3% < 13 мс`, `crc_bad=0` |
+| **P0 (Мерцания + FB)** | Тройная буферизация `cont_splash` (`fb_direct=0`, `fb_flip=1`, `fb_hwscale=1`) + `gpu_surf_clean=0` (`dc civac`) | `MiniIOMobileFramebuffer.cpp`, `MiniIOSurface.cpp`, `hakios.gpu.cpp` | **ВЫПОЛНЕНО (`v11`, закреплено в `v13`)** — **0 мерцаний** интерфейса, обоев, дока и виджетов |
+| **P0 (Кэш + Старт)** | Расширенный кэш `m2v-cache-a825` (**756 файлов / 15 254 КБ**) + удаление искусственных задержек | `userland/m2v-cache-a825/`, `init.c`, `inject.c`, `hakios.onyx_touch.c`, `hakios.buttons.c` | **ВЫПОЛНЕНО (`v13`)** — seed **116.9 мс**, старт **`42.3 → 31.4 с`** (`−25.8%`) |
+| **P0 (GPU / Turnip)** | `tu_cs` 64 КБ → 128 КБ (`32768` dwords) + `driver_facts.rs` coalescing/DONT_CARE + `O(1)` bucket BO-пул | `tu_cmd_buffer.cc`, `driver_facts.rs`, `hakios.gpu.cpp` | **ВЫПОЛНЕНО (`v13`)** — GMEM **32.4%**, `made` **`−12.3%` (`3725 → 3268`)**, `<18 мс` **`76.0%`**, `>=35 мс` **`−47.9%`**, средн. FPS **`54.5 → 61.5`** |
+| **P0 (Тач)** | Быстрый RX-tail SPI (`tx[0]` + 3 MMIO/бит; нативный GPI заблокирован TZ/XPU на SM8735) | `drivers/input/hakios.onyx_touch.c` | **ВЫПОЛНЕНО (`v11`)** — **`~58 Гц → 169.5 Гц`**, `8 мс` avg, **`98.0% < 13 мс` (`v13`)**, `crc_bad=0` |
 | **P0 (Стабильность)** | Полный GMU + GX + `RSCC_ASLEEP` reset в `hakios_gpu_recover()` + тест `gpu_test_recover=1` | `drivers/gpu/hakios.onyx_adreno.c` | **ВЫПОЛНЕНО (`v12`)** — **86.2 мс**, post-recovery submit `PASS` |
 | **P0 (CPU / 7 ядер + X4)** | Разблокировка prime Cortex-X4 (`cpu@700`) и 7 ядер (`bootcpu=1 cpus=7`) + фикс EPSS `raise_domain()` | `psci_smp.c`, `hakios.cpufreq.c` | **ВЫПОЛНЕНО (`v12`)** — **7/7 ядер** (2.02–3.21 ГГц), `0` ошибок за 3 мин |
-| **P1 (GPU / Turnip)** | `TU_BIG_GMEM_DRAWS=6` + cold-start `bandwidth` + `rp_mode(small/bw)` | `tu_autotune.cc`, `tu_cmd_buffer.cc`, `HakiosMetalCA.m` | **ВЫПОЛНЕНО (`v12`)** — GMEM `27.4% → 30.9%` (`bw=0.66%`), пик GPU `14.53 → 12.91 мс` |
-| **P0 (`v13` — FB 90×)** | 3-слотный Zero-copy Direct Scanout (`cont_splash` × 3 + VSYNC/fence sync) | `MiniIOMobileFramebuffer.cpp`, `MiniIOSurface.cpp` | **ОТКРЫТО (`v13`)** — цель `927 мкс → ~10 мкс`, `0` копий, `0` мерцаний |
-| **P0 (`v13` — BO/Flush 10–20×)** | O(1) bucket-пул BO + Write-Combine (`WC`) для command/staging BO | `drivers/gpu/hakios.gpu.cpp` | **ОТКРЫТО (`v13`)** — цель `made_ms < 50 мс`, flush `< 10 мкс` |
-| **P0 (`v13` — Pipeline 2×)** | Слияние `vkQueueSubmit`, async frame pipelining, `DONT_CARE`/transient blur-буферы | `HakiosMetalCA.m`, `metal2vulkan`, `tu_cmd_buffer.cc` | **ОТКРЫТО (`v13`)** — цель `GPU work < 3.5 мс`, **100–120 FPS** |
-| **P1 (`v13` — Adreno HW)** | Полная GMU BW-таблица, LLCC/SLC SCID, `hub_clk`, 2 МБ SMMU, BV+BR overlap | `drivers/gpu/hakios.onyx_adreno.c` | **ОТКРЫТО (`v13`)** — +20–40% DDR/SLC bandwidth |
-| **P1 (`v13` — Кэш)** | Переснять дамп `m2v_cache_dump=1` под `v12` Mesa (`p212+`) | `userland/m2v-cache-a825/` | **ОТКРЫТО (`v13`)** — вернуть старт `< 18 с` на 7 ядрах |
+| **P1 (Adreno HW)** | `hub_clk = 400 MHz`, `CN0` max vote (`0x60003fff`), `gpu_smmu_2m = 1` + `uncached` scanout SMMU map | `drivers/gpu/hakios.onyx_adreno.c`, `hakios.gpu.cpp` | **ВЫПОЛНЕНО (`v13`)** — `hub_clk=400 MHz` активен в `v13b-nodirect`, `0` GPU faults / hangs |
+| **P0 (Отложено — FB 90×)** | Zero-copy Direct Scanout (`fb_direct=1`): async VSYNC retire + stride `4608` + изоляция 2 слотов `backboardd` | `MiniIOMobileFramebuffer.cpp`, `MiniIOSurface.{h,cpp}` | **ОТЛОЖЕНО (`v13g`)** — мерцание сильно снижено, но остаётся; в релизе `v13` дефолт `fb_direct=0` |
 
 ---
 
@@ -252,13 +274,13 @@
 
 После каждого изменения и пересборки ядра (`make kernel`) / образов (`userland/build.sh`) выполнять единый цикл верификации:
 
-1. **Упаковать payload на 3 минуты (`loader_return_after=180`)** в WSL (`/root/metroid-kern`) со штатными параметрами `v12-7cpu` (плюс тестируемые boot-args, если есть):
+1. **Упаковать payload на 3 минуты (`loader_return_after=180`)** в WSL (`/root/metroid-kern`) со штатными параметрами `v13` (плюс тестируемые boot-args, если есть):
    ```bash
    EPOCH=$(date +%s)
    python3 xnuloader/mkpayload.py -o /tmp/run-vN.bin \
      kernel=hakios-kernel \
      ramdisk=userland/root.apfs \
-     --cmdline "rd=md0 hakios_kver=2.3.4-hakios-darwin22.5-sm8735-vN bootcpu=1 cpus=7 small_cores=0 cpufreq=1 loader_return_after=180 epoch=${EPOCH} gpu=1 adreno_speed=11 metal=1 metal_m2v=1 metal_fps=1 anim_max=1 fb_hz=120 fb_measure=1 ca_metallib=/redwood/share/ca-share/QuartzCore-default.metallib touchscreen=1 buttons_board=onyx"
+     --cmdline "rd=md0 hakios_kver=2.3.4-hakios-darwin22.5-sm8735-vN bootcpu=1 cpus=7 small_cores=0 cpufreq=1 ddr=2 fb_flip=1 fb_hwscale=1 fb_direct=0 loader_return_after=180 epoch=${EPOCH} gpu=1 adreno_speed=11 metal=1 metal_m2v=1 metal_fps=1 gpu_recover=1 anim_max=1 fb_hz=120 fb_ca_hz=120 fb_threads=3 fb_measure=1 ca_metallib=/redwood/share/ca-share/QuartzCore-default.metallib buttons=1 buttons_board=onyx touchscreen=1"
    ```
 2. **Забутать устройство на 3 минуты:**
    - Из ABL `fastboot`: `fastboot boot onyx-boot.img` → дождаться `product: xnuloader` (~6–8 с) → `fastboot oem ramdisk` (строго **до** `stage system.apfs`) → `fastboot stage system.apfs` → `fastboot stage run-vN.bin` → `fastboot oem run`.
@@ -266,9 +288,9 @@
    - Во время 3-минутной сессии активно взаимодействовать с UI (свайпы рабочего стола, открытие приложений / Настроек, проверка кнопок).
 3. **Снять лог после возврата в `xnuloader`:**
    ```powershell
-   fastboot get_staged logs/release-2026-11-30/log-p0-fps-vN-4cpu.txt
+   fastboot get_staged logs/release-2026-11-30/log-p0-fps-vN.txt
    ```
-4. **Проанализировать лог и сравнить табличкой с последним эталоном** (сейчас `log-p0-fps-v11-4cpu.txt`):
+4. **Проанализировать лог и сравнить табличкой с последним эталоном** (сейчас `log-p0-fps-v13b-nodirect.txt`):
    - **Стабильность (обязательные гейты):** `0` GPU faults / hangs, `0` `backboardd` crashes / respawns, `0` `not taken` отказов сабмита, `0` `lost swaps` / `torn` / `close` / `too late for next scan`, `0` `HostMemory` отказов, счётчик `GPU GIC SPI IRQ 332`.
    - **Производительность:** старт `launchd → первый кадр m2v`, средний и пиковый FPS по активным 5-сек окнам (`>= 20 FPS`), всего кадров и сабмитов GPU, доля кадров `< 18 мс`, число фризов `>= 35 мс`, `hwscale` и время в `MiniIOMobileFramebuffer`, объём/время D-cache flush, `made_tot` / `made_ms` / `made_bins`, время работы и ожидания GPU, частота тача (`onyx-touch` / `touch: moves > 13 ms`).
 5. **Зафиксировать результат:**

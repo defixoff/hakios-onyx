@@ -690,7 +690,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			MiniFBFreeDirectDram();
 		}
 	}
+	char procname[32] = "";
+	proc_selfname(procname, sizeof(procname));
 	if (s->memory == NULL && wrapped == NULL && planeCount == 0 && bpe == 4 && format == 0x42475241u &&
+	    strcmp(procname, "backboardd") == 0 &&
 	    MiniFBAllocScanoutSlot(width, height, bpe, format, (uint64_t) PAGE_SIZE + alloc, &slotPhys)) {
 		IOMemoryDescriptor * desc = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) slotPhys,
 		    (IOByteCount) (PAGE_SIZE + alloc), kIODirectionInOut);
@@ -913,9 +916,11 @@ MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat)
 		return NULL;
 	}
 	OSNumber * n;
+	uint32_t alignedBpr = alignUp((uint64_t) width * 4, 512);
 	n = OSNumber::withNumber(width, 32); props->setObject("IOSurfaceWidth", n); n->release();
 	n = OSNumber::withNumber(height, 32); props->setObject("IOSurfaceHeight", n); n->release();
 	n = OSNumber::withNumber(pixelFormat, 32); props->setObject("IOSurfacePixelFormat", n); n->release();
+	n = OSNumber::withNumber(alignedBpr, 32); props->setObject("IOSurfaceBytesPerRow", n); n->release();
 	s = surfaceCreate(props, &error);
 	props->release();
 	return s;

@@ -513,7 +513,7 @@ step_clocks(void)
 		return false;
 	}
 
-	uint32_t hub_mhz = 300;
+	uint32_t hub_mhz = 400;
 	PE_parse_boot_argn("gpu_hub_mhz", &hub_mhz, sizeof(hub_mhz));
 	uint32_t hub_rcg = (hub_mhz >= 600) ? RCG_GPLL0(2) : ((hub_mhz >= 400) ? RCG_GPLL0(3) : RCG_GPLL0(2));
 	uint32_t hub_div = (hub_mhz >= 400) ? 0u : 1u;
@@ -1970,7 +1970,7 @@ step_core_power(void)
 	bw.cnoc_wait = 1;
 	bw.cnoc_address[0] = rpmh_resource("CN0", NULL, NULL);
 	bw.cnoc_data[0][0] = 0x40000000;
-	bw.cnoc_data[1][0] = 0x60000001;
+	bw.cnoc_data[1][0] = 0x60003fff; /* CN0: commit|valid|max vote_x */
 	if (!bw.ddr_address[0] || !bw.ddr_address[1] || !bw.ddr_address[2] || !bw.cnoc_address[0]) {
 		return false;
 	}
@@ -2577,7 +2577,7 @@ static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];
 static uint32_t gpu_exact = 0;
 static uint32_t gpu_smmu_cached = 1;
-static uint32_t gpu_smmu_2m = 0;
+static uint32_t gpu_smmu_2m = 1;
 static uint32_t gpu_tlb_batch = 0;
 static bool smmu_tlb_dirty;
 static uint64_t smmu_blocks_mapped;
@@ -2812,9 +2812,9 @@ hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 }
 
 bool
-hakios_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only)
+hakios_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only, bool uncached)
 {
-	uint64_t attrs = PTE_CORE | (gpu_smmu_cached ? PTE_CACHED : 0) | (read_only ? PTE_READ_ONLY : 0);
+	uint64_t attrs = PTE_CORE | ((gpu_smmu_cached && !uncached) ? PTE_CACHED : 0) | (read_only ? PTE_READ_ONLY : 0);
 	uint64_t offset = 0;
 
 	while (offset < size) {

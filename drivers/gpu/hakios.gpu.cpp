@@ -58,7 +58,7 @@ bool hakios_gpu_parameter(uint32_t which, uint64_t * value);
 uint64_t hakios_gpu_address(uint64_t size);
 void hakios_gpu_address_free(uint64_t address, uint64_t size);
 bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only);
-bool hakios_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only);
+bool hakios_gpu_map_range(uint64_t address, uint64_t phys, uint64_t size, bool read_only, bool uncached);
 bool hakios_gpu_recover(void);
 void hakios_gpu_mapped(void);
 void hakios_gpu_unmap(uint64_t address, uint64_t size);
@@ -176,6 +176,7 @@ struct hakios_show {
 #define MSM_INFO_SET_NAME       2
 #define MSM_INFO_GET_FLAGS      5
 #define MSM_BO_GPU_READONLY     0x00000002
+#define MSM_BO_SCANOUT_UNCACHED 0x80000000u
 #define MSM_PREP_NOSYNC         0x04
 #define MSM_SUBMIT_CMD_BUF      1
 #define MSM_SUBMIT_FENCE_FD_OUT 0x20000000
@@ -553,6 +554,7 @@ class HakiosGPUUserClient : public IOUserClient
 	uint32_t *              fFlushBos;              /* compact list of dirty/surface/client BO indices in fBuffers */
 	uint32_t                fFlushCount;
 	uint32_t                fLastFence;             /* last fence submitted via fastList (O(1) for non-tracked WC BOs) */
+	bool                    fHasScanoutSurface;
 
 	struct gpu_buffer * buffer(uint32_t handle);
 	void trackFlushBo(struct gpu_buffer * b);
@@ -922,7 +924,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 			break;
 		}
 		uint64_t run = MIN((uint64_t) length, size - offset) & ~4095ULL;
-		mapped = hakios_gpu_map_range(b->address + offset, phys, run, flags & MSM_BO_GPU_READONLY);
+		mapped = hakios_gpu_map_range(b->address + offset, phys, run, (flags & MSM_BO_GPU_READONLY) != 0, (flags & MSM_BO_SCANOUT_UNCACHED) != 0);
 		offset += run;
 	}
 	hakios_gpu_mapped();
@@ -1303,7 +1305,10 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	if (b != NULL) {
 		memory->release();
 		MiniIOSurfaceDrop(s);
-	} else if ((b = newBuffer(s->memory, pixelOff, size, 0, &request->handle)) != NULL) {
+	} else if ((b = newBuffer(s->memory, pixelOff, size, s->scanoutPhys != 0 ? MSM_BO_SCANOUT_UNCACHED : 0, &request->handle)) != NULL) {
+		if (s->scanoutPhys != 0) {
+			fHasScanoutSurface = true;
+		}
 		b->memory = memory;
 		b->kernel = s->kpixels;
 		b->surface = s;
@@ -1542,6 +1547,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
 		IOLog("HakiosGPU: a submission of %u command buffers in %u buffers: not taken\n", request->nr_cmds, request->nr_bos);
 		return kIOReturnBadArgument;
+	}
+	/* Prevent GPU from overwriting the live direct-scanout surface while DPU is still scanning it. */
+	if (fHasScanoutSurface) {
+		MiniFBWaitDirectFlipDone();
 	}
 	IOLockLock(fSubmitLock);
 	cmds = fSubmitCmds;
