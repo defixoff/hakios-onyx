@@ -216,6 +216,7 @@ psci_smp_start_cpu(int cpu)
 	do {
 		stage = os_atomic_load(&psci_smp_cpu_stage[cpu], acquire);
 		if (stage >= PSCI_SMP_CPU_RUNNING) {
+			psci_smp_log("psci: cpu %d (MPIDR 0x%x) online\n", cpu, phys_id);
 			return KERN_SUCCESS;
 		}
 		/* memory, not this processor's copy of it */

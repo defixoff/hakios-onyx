@@ -3054,15 +3054,20 @@ hakios_gpu_recover(void)
 	for (int i = 0; i < 500 && (rd(gx_clkctl.base + GX_CLKCTL_GDSCR) & GDSC_POWER_ON); i++) {
 		sleep_us(100);
 	}
-	/* Full CM3 reset + force GX GDSC SW_COLLAPSE so GMU PwrIdleStateMgrStart sees GX off. */
+	/* Full CM3 reset + force GX GDSC off + put RSCC into ASLEEP (matching stale_stop / a6xx_gmu_force_off)
+	 * so GMU PwrIdleStateMgrStart sees clean GX-off / RSCC-asleep state. */
 	put(&gmu, "cm3_sysreset", GMU_CM3_SYSRESET, 1);
 	sleep_us(100);
-	wr(gx_clkctl.base + GX_CLKCTL_GDSCR, rd(gx_clkctl.base + GX_CLKCTL_GDSCR) | 1u);
-	for (int i = 0; i < 500 && (rd(gx_clkctl.base + GX_CLKCTL_GDSCR) & GDSC_POWER_ON); i++) {
-		sleep_us(100);
+	gx_off();
+	if (rscc.base != 0 && !(rd(rscc.base + RSCC_RSC_STATUS0_DRV0) & RSCC_ASLEEP)) {
+		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 1);
+		wait_for(&rscc, RSCC_RSC_STATUS0_DRV0, RSCC_ASLEEP, RSCC_ASLEEP, 100);
+		put(&gmu, "rscc_control_req", GMU_RSCC_CONTROL_REQ, 0);
 	}
 	gmu_runs = false;
 	gmu_talks = false;
+	core_is_on = false;
+	core_runs = false;
 	hfi_number = 0;
 	uint32_t context = smmu_context(&core_space);
 	wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);
@@ -3147,6 +3152,34 @@ step_gpu_submit(void)
 	}
 	printf("adreno: %u: submit fence=%u done=%d val=%#x worked=%llu us (%u subs)\n",
 	    step, fence, hakios_gpu_done(fence) ? 1 : 0, scratch[2], us, subs);
+	uint32_t test_recover = 0;
+	PE_parse_boot_argn("gpu_test_recover", &test_recover, sizeof(test_recover));
+	if (ok && test_recover) {
+		printf("adreno: gpu_test_recover=1: forcing hakios_gpu_recover() and re-testing submit...\n");
+		bool was_kept = gpu_kept;
+		gpu_kept = true;
+		bool rec_ok = hakios_gpu_recover();
+		gpu_kept = was_kept;
+		if (rec_ok) {
+			scratch[2] = 0;
+			to_memory(core_scratch.memory, 4096);
+			ib[3] = 0x87654321u;
+			hakios_gpu_to_memory(ib, 4096);
+			uint32_t fence2 = hakios_gpu_submit(&ib_iova, &words, 1);
+			for (int i = 0; i < 20000 && fence2 != 0 && !hakios_gpu_done(fence2); i++) {
+				sleep_us(100);
+			}
+			to_memory(core_scratch.memory, 4096);
+			bool post_ok = fence2 != 0 && hakios_gpu_done(fence2) && scratch[2] == 0x87654321u;
+			printf("adreno: gpu_test_recover: post-recovery submit fence=%u done=%d val=%#x (%s)\n",
+			    fence2, fence2 != 0 && hakios_gpu_done(fence2) ? 1 : 0, scratch[2],
+			    post_ok ? "PASS" : "FAIL");
+			ok = ok && post_ok;
+		} else {
+			printf("adreno: gpu_test_recover: hakios_gpu_recover() FAILED\n");
+			ok = false;
+		}
+	}
 	hakios_gpu_unmap(ib_iova, 4096);
 	hakios_gpu_address_free(ib_iova, 4096);
 	kmem_free(kernel_map, ib_va, PAGE_SIZE);
@@ -3195,7 +3228,9 @@ hakios_adreno_init(void)
 		if (!(PE_parse_boot_argn("gpu", &only, sizeof(only)) && only) || !start_by_itself()) {
 			return;
 		}
-		last_step = 21;
+		uint32_t test_rec = 0;
+		PE_parse_boot_argn("gpu_test_recover", &test_rec, sizeof(test_rec));
+		last_step = test_rec ? 22 : 21;
 		skip_steps = (1u << 10) | (1u << 11) | (1u << 12);
 		pause_ms = 0;
 		watch_seconds = 0;

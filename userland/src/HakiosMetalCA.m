@@ -2311,6 +2311,14 @@ hm_boot_arg_set(const char *what)
 						hm_print("metal2vulkan: TU_AUTOTUNE_ALGO=%s\n", value);
 					}
 				}
+				if ((at = strstr(args, "tu_big_gmem=")) != NULL) {
+					strlcpy(value, at + 12, sizeof(value));
+					value[strcspn(value, " ")] = 0;
+					if (value[0] != '\0') {
+						setenv("TU_BIG_GMEM_DRAWS", value, 1);
+						hm_print("metal2vulkan: TU_BIG_GMEM_DRAWS=%s\n", value);
+					}
+				}
 				if ((at = strstr(args, "tu_autotune_flags=")) != NULL) {
 					strlcpy(value, at + 18, sizeof(value));
 					value[strcspn(value, " ")] = 0;

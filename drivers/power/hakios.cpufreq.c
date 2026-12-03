@@ -139,14 +139,30 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 		return;
 	}
 	PE_parse_boot_argn("cpufreq_turbo", &allow_turbo, sizeof(allow_turbo));
+	uint32_t domain_max_cores = 0, prev_khz = 0;
+	for (uint32_t row = 0; row < EPSS_TABLE_ROWS; row++) {
+		uint32_t entry = *(volatile uint32_t *)(base + EPSS_FREQ_TABLE + 4 * row);
+		uint32_t khz = epss_row_khz(base, row);
+		if (row > 0 && khz <= prev_khz) {
+			break;
+		}
+		prev_khz = khz;
+		uint32_t cc = EPSS_CORE_COUNT(entry);
+		if (cc > domain_max_cores) {
+			domain_max_cores = cc;
+		}
+	}
+	prev_khz = 0;
 	for (uint32_t row = 0; row < EPSS_TABLE_ROWS; row++) {
 		uint32_t entry = *(volatile uint32_t *)(base + EPSS_FREQ_TABLE + 4 * row);
 		uint32_t khz = epss_row_khz(base, row);
 
-		if (row > 0 && khz <= top_khz) {
+		if (row > 0 && khz <= prev_khz) {
 			break;                  /* the table ends by repeating its last row */
 		}
-		if (!allow_turbo && EPSS_CORE_COUNT(entry) == 1 && row > 0) {
+		prev_khz = khz;
+		/* Only skip single-core turbo rows on multi-core domains; single-core prime (X4) has core_count==1 on every row. */
+		if (!allow_turbo && domain_max_cores > 1 && EPSS_CORE_COUNT(entry) == 1 && row > 0) {
 			continue;               /* skip single-core turbo row unless cpufreq_turbo=1 */
 		}
 		top = row;
@@ -161,12 +177,12 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 		    domain, cores, top, top_khz, was);
 		return;
 	}
-	if (dry_run || was == top) {
+	if (dry_run || was >= top) {
 		uint32_t dstate = *(volatile uint32_t *)(base + EPSS_DOMAIN_STATE);
 		uint32_t cur_mhz = ((dstate & 0xffu) * XO_KHZ) / 1000u;
-		tell("cpufreq: group %u (%u of our cores): row %u (%u MHz) target %u (%u MHz) [%s], dstate=%#x (%u MHz)\n",
-		    domain, cores, was, was_khz / 1000, top, top_khz / 1000,
-		    dry_run ? "dry-run" : "unchanged", dstate, cur_mhz);
+		tell("cpufreq: group %u (%u of our cores, max=%u): row %u (%u MHz) target %u (%u MHz) [%s], dstate=%#x (%u MHz)\n",
+		    domain, cores, domain_max_cores, was, was_khz / 1000, top, top_khz / 1000,
+		    dry_run ? "dry-run" : (was == top ? "unchanged" : "kept-higher"), dstate, cur_mhz);
 		return;
 	}
 	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top;
