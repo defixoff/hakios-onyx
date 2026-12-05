@@ -513,7 +513,7 @@ step_clocks(void)
 		return false;
 	}
 
-	uint32_t hub_mhz = 400;
+	uint32_t hub_mhz = 300;
 	PE_parse_boot_argn("gpu_hub_mhz", &hub_mhz, sizeof(hub_mhz));
 	uint32_t hub_rcg = (hub_mhz >= 600) ? RCG_GPLL0(2) : ((hub_mhz >= 400) ? RCG_GPLL0(3) : RCG_GPLL0(2));
 	uint32_t hub_div = (hub_mhz >= 400) ? 0u : 1u;
@@ -1970,7 +1970,7 @@ step_core_power(void)
 	bw.cnoc_wait = 1;
 	bw.cnoc_address[0] = rpmh_resource("CN0", NULL, NULL);
 	bw.cnoc_data[0][0] = 0x40000000;
-	bw.cnoc_data[1][0] = 0x60003fff; /* CN0: commit|valid|max vote_x */
+	bw.cnoc_data[1][0] = 0x60000001;
 	if (!bw.ddr_address[0] || !bw.ddr_address[1] || !bw.ddr_address[2] || !bw.cnoc_address[0]) {
 		return false;
 	}
@@ -2496,16 +2496,24 @@ hakios_adreno_quiesce(void)
 
 static uint32_t gpu_irq_event;
 static bool gpu_irq_attached;
+static volatile bool gpu_recovering;
 static uint32_t gpu_irq_storm;
 static uint32_t gpu_irq_last_fence;
 static uint64_t gpu_irq_hits;
+
+static inline bool
+gx_is_on(void)
+{
+	return gx_clkctl.base != 0 && (rd(gx_clkctl.base + GX_CLKCTL_GDSCR) & GDSC_POWER_ON) != 0;
+}
 
 static void
 gpu_irq_handler(void *context, uint32_t intid)
 {
 	(void)context;
 	(void)intid;
-	if (gpu.base == 0) {
+	if (gpu.base == 0 || gpu_recovering || !core_runs || !gx_is_on()) {
+		gic_v3_spi_mask(GPU_IRQ_INTID);
 		return;
 	}
 	uint32_t st = rd(gpu.base + A8XX_RBBM_INT_0_STATUS);
@@ -2577,7 +2585,7 @@ static uint32_t gpu_timed_count;
 static uint32_t gpu_timed_by[7];
 static uint32_t gpu_exact = 0;
 static uint32_t gpu_smmu_cached = 1;
-static uint32_t gpu_smmu_2m = 1;
+static uint32_t gpu_smmu_2m = 0;
 static uint32_t gpu_tlb_batch = 0;
 static bool smmu_tlb_dirty;
 static uint64_t smmu_blocks_mapped;
@@ -2937,6 +2945,9 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 {
 	uint32_t wanted = 48 + 4 * count, room = 0;
 
+	if (!core_runs || !gx_is_on()) {
+		return 0;
+	}
 	if (smmu_tlb_dirty) {
 		smmu_flush_tlb();
 	}
@@ -3010,6 +3021,15 @@ hakios_gpu_report(const char *why)
 	uint64_t ib1_base, ib2_base;
 	uint32_t ib1_rem, ib2_rem;
 
+	if (!gx_is_on()) {
+		printf("adreno: gpu: %s: GX GDSC is OFF (fence %u, done %u, bv %u)\n", why, gpu_fence,
+		    *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT),
+		    *(volatile uint32_t *)(core_scratch.memory + GPU_BV_FENCE_AT));
+		if (space_faulted(&core_space)) {
+			wr(smmu.base + context + SMMU_CB_FSR, SMMU_FSR_ALL);
+		}
+		return;
+	}
 	wr(gpu.base + A8XX_CP_APERTURE_CNTL_HOST, PIPE_BR << 12);
 	br_fault = rd(gpu.base + A8XX_CP_HW_FAULT_STATUS_PIPE);
 	br_int = rd(gpu.base + A8XX_CP_INTERRUPT_STATUS_PIPE);
@@ -3047,6 +3067,11 @@ hakios_gpu_recover(void)
 		return false;
 	}
 	printf("adreno: gpu_recover: full GMU + GX reset for Adreno 825 (fence %u)...\n", gpu_fence);
+	gpu_recovering = true;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (gpu_irq_attached) {
+		gic_v3_spi_mask(GPU_IRQ_INTID);
+	}
 	bool was_quiet = quiet;
 	quiet = true;
 	core_bus_halt(true);
@@ -3077,21 +3102,29 @@ hakios_gpu_recover(void)
 	bzero((void *)core_ring.memory, CORE_RING_SIZE);
 	to_memory(core_ring.memory, CORE_RING_SIZE);
 	ring_at = 0;
-	bool ok = step_gmu_start() && step_gmu_queues() && step_core_power() && step_core_start();
+	bool ok = step_gmu_start() && step_gmu_queues() && step_core_power() && step_core_start() && step_core_commands();
 	quiet = was_quiet;
 	if (!ok) {
+		gpu_recovering = false;
 		printf("adreno: gpu_recover: full GMU+GX restart failed (gmu_runs=%d gmu_talks=%d)\n",
 		    gmu_runs, gmu_talks);
 		return false;
-	}
-	if (gpu_irq_attached) {
-		wr(gpu.base + A8XX_RBBM_INT_CLEAR_CMD, 0xffffffffu);
-		wr(gpu.base + A8XX_RBBM_INT_0_MASK, (1u << 20) | (1u << 14));
 	}
 	*(volatile uint32_t *)(core_scratch.memory + GPU_BV_FENCE_AT) = gpu_fence;
 	*(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT) = gpu_fence;
 	to_memory(core_scratch.memory, 4096);
 	gpu_timed = gpu_fence;
+	gpu_irq_storm = 0;
+	gpu_irq_last_fence = gpu_fence;
+	if (gpu_irq_attached) {
+		wr(gpu.base + A8XX_RBBM_INT_CLEAR_CMD, 0xffffffffu);
+		wr(gpu.base + A8XX_RBBM_INT_0_MASK, (1u << 20) | (1u << 14));
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	gpu_recovering = false;
+	if (gpu_irq_attached) {
+		gic_v3_spi_unmask(GPU_IRQ_INTID);
+	}
 	thread_wakeup((event_t)&gpu_irq_event);
 	printf("adreno: gpu_recover: Adreno 825 GX reset complete, advanced fence to %u\n", gpu_fence);
 	return true;
