@@ -2310,6 +2310,8 @@ hm_boot_arg_set(const char *what)
 						setenv("TU_AUTOTUNE_ALGO", value, 1);
 						hm_print("metal2vulkan: TU_AUTOTUNE_ALGO=%s\n", value);
 					}
+				} else {
+					setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
 				}
 				if ((at = strstr(args, "tu_big_gmem=")) != NULL) {
 					strlcpy(value, at + 12, sizeof(value));
@@ -2318,6 +2320,8 @@ hm_boot_arg_set(const char *what)
 						setenv("TU_BIG_GMEM_DRAWS", value, 1);
 						hm_print("metal2vulkan: TU_BIG_GMEM_DRAWS=%s\n", value);
 					}
+				} else {
+					setenv("TU_BIG_GMEM_DRAWS", "2", 0);
 				}
 				if ((at = strstr(args, "tu_autotune_flags=")) != NULL) {
 					strlcpy(value, at + 18, sizeof(value));
@@ -2327,12 +2331,13 @@ hm_boot_arg_set(const char *what)
 						hm_print("metal2vulkan: TU_AUTOTUNE_FLAGS=%s\n", value);
 					}
 				} else {
-					/* Route multi-draw compositing passes (>= 10 draws) directly to on-chip 2.4 MB GMEM
-					 * on Adreno 825 while keeping single-draw fullscreen passes on sysmem. */
-					setenv("TU_AUTOTUNE_FLAGS", "big_gmem", 0);
+					/* v17 default: route CoreAnimation passes to on-chip GMEM SRAM on Adreno 825. */
+					setenv("TU_AUTOTUNE_FLAGS", "big_gmem,tune_small", 0);
 				}
 			} else {
-				setenv("TU_AUTOTUNE_FLAGS", "big_gmem", 0);
+				setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
+				setenv("TU_BIG_GMEM_DRAWS", "2", 0);
+				setenv("TU_AUTOTUNE_FLAGS", "big_gmem,tune_small", 0);
 			}
 			hm_print("metal2vulkan: autotune algo=%s flags=%s\n",
 			    getenv("TU_AUTOTUNE_ALGO") ? getenv("TU_AUTOTUNE_ALGO") : "bandwidth",

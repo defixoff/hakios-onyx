@@ -4,16 +4,16 @@ English · [Русский](README.ru.md)
 
 **iOS 16.5 (Apple's open-source Darwin / XNU 8796.121.2) running natively on Xiaomi Redmi Turbo 4 Pro / POCO F7 (`onyx`, Qualcomm SM8735, Adreno 825)** — 100% RAM-only via `fastboot boot`, nothing is flashed to the phone, and a reboot returns cleanly to Android.
 
-## Onyx Port Highlights (verified on live hardware, 2026-11-30)
+## Onyx Port Highlights (verified on live hardware, 2026-12-06 — `v17`)
 
 | Subsystem | Status | Verified Details |
 |---|---|---|
-| **Boot & Loader** | Working | U-Boot (`onyx-boot.img`) → `xnuloader` → XNU 8796 (`hakios-kernel`) → `launchd` → `backboardd` → **iOS 16.5 SpringBoard** |
-| **GPU (Adreno 825, `gen8_6_0`)** | Working | `drivers/gpu/hakios.onyx_adreno.c` (**1150 MHz**, `adreno_speed=11`, `gfx.lvl 432`) + `HakiosGPU` + `metal2vulkan` → Mesa Turnip; **0 GPU faults/hangs**, **0 compositor deadlocks** (`kernel_map` zero-copy remap in `hakios.gpu.cpp` & `MiniIOSurface`) |
-| **Display (120 Hz + Beam-Sync)** | Working | Auto-detected DPU `INTF_1` (`0x0ae36000`), tear-free `fb_beam=1` (`2849 lines / 8305 µs`), `fb_measure=1` (**121 refreshes/s**); **83–92 FPS** home-screen swipes (median `< 9 ms`, `0 pauses`), **47–68 FPS** heavy blurred views |
-| **CPU & Memory** | Working | 4× Cortex-A720 SMP (`bootcpu=4 cpus=4 small_cores=0`), SM8735 4-domain EPSS (`drivers/power/hakios.cpufreq.c`, **2803 / 3014 MHz**), LPDDR5X **55.3 GB/s** write bandwidth |
-| **Touchscreen (Novatek NT38771)** | Working | `drivers/input/hakios.onyx_touch.c` — CSOT firmware reload on warm boot, 1468-byte RX-only bitbang SPI (~**63 Hz / 15–16 ms**, `crc_bad=0`, TE/GPIO78 preserved), `EINTR`-safe `inject.c` |
-| **Hardware Buttons** | Working | `drivers/input/hakios.buttons.c` (`buttons_board=onyx`) — Power, Vol+, Vol- via SPMI arbiter v7 |
+| **Boot & Loader** | Working | U-Boot (`onyx-boot.img`) → `xnuloader` → XNU 8796 (`hakios-kernel`) → `launchd` → `backboardd` → **iOS 16.5 SpringBoard**; 756-file pre-baked shader cache (`m2v-cache-a825`, ~31s cold start) |
+| **GPU (Adreno 825, `gen8_6_0`)** | Working | `drivers/gpu/hakios.onyx_adreno.c` (**1150 MHz**, `adreno_speed=11`, **`hub_clk=600 MHz`**, **LLCC**, **UBWC**) + `HakiosGPU` (O(1) BO buckets, 15 µs IRQ micro-spin) + `metal2vulkan` → Mesa Turnip (**100% GMEM** via `prefer_gmem` + `big_gmem,tune_small`); **peak `GPU work` 10.28 ms**, **0 GPU faults/hangs** (`9 341` IRQ, 86 ms GMU+GX+RSCC recovery) |
+| **Display (120 Hz + QSEED4 + 0 Flicker)** | Working | DPU v10 `VIG0` + hardware **QSEED4 v3.4** (`1125×2436 → 1280×2772`), triple-buffered `cont_splash` (`fb_flip=1 fb_hwscale=1 fb_direct=0`, **`fb_threads=6`**, `832 µs` avg / `918 µs` peak, **0 flicker / 0 tearing**); **66.4 avg FPS** (`8 153` frames in 3 min, **82.7% `< 18 ms`**, only `46` frames `>= 35 ms`) |
+| **CPU & Memory** | Working | **7 cores**: 6× Cortex-A720 + prime **Cortex-X4** (`bootcpu=1 cpus=7 small_cores=0`), SM8735 4-domain EPSS (`drivers/power/hakios.cpufreq.c`, **2016 / 2803 / 2956–3206 / 3014 MHz**), LPDDR5X max RPMh vote (`ddr=2`, **55.3 GB/s**) |
+| **Touchscreen (Novatek NT38771)** | Working | `drivers/input/hakios.onyx_touch.c` — CSOT firmware reload on warm boot, **header-first 16B `seq` check + 8×-unrolled register-pinned SPI** + adaptive **250 Hz** polling (**7 ms** avg latency, `crc_bad=0`, TE/GPIO78 preserved), `EINTR`-safe `inject.c` |
+| **Hardware Buttons** | Working | `drivers/input/hakios.buttons.c` (`buttons_board=onyx`) — Power, Vol+, Vol- via SPMI arbiter v7 (`125 Hz`, `7 µs`/read) |
 
 Full device documentation, SoC address map, and RAM-only boot guide: **[devices/onyx/README.md](devices/onyx/README.md)** · **[devices/onyx/device.conf](devices/onyx/device.conf)**.
 
@@ -27,7 +27,7 @@ EPOCH=$(date +%s)
 python3 xnuloader/mkpayload.py -o run-onyx.bin \
   kernel=hakios-kernel \
   ramdisk=userland/root.apfs \
-  --cmdline "bootcpu=4 cpus=4 loader_return_after=300 epoch=${EPOCH} sb_delay=8 debug=0x8 small_cores=0 cpufreq=1 adreno_speed=11 gpu=1 metal=1 metal_m2v=1 metal_fps=1 metal_defer=1 gpu_recover=1 anim_max=1 fb_hz=120 fb_ca_hz=120 fb_threads=3 fb_measure=1 ca_metallib=/redwood/share/ca-share/QuartzCore-default.metallib buttons=1 buttons_board=onyx touchscreen=1"
+  --cmdline "rd=md0 bootcpu=1 cpus=7 small_cores=0 cpufreq=1 ddr=2 fb_flip=1 fb_hwscale=1 fb_direct=0 fb_threads=6 gpu_hub_mhz=600 tu_autotune_algo=prefer_gmem tu_autotune_flags=big_gmem,tune_small tu_big_gmem=2 loader_return_after=300 epoch=${EPOCH} gpu=1 adreno_speed=11 metal=1 metal_m2v=1 gpu_recover=1 anim_max=1 fb_hz=120 fb_ca_hz=120 ca_metallib=/redwood/share/ca-share/QuartzCore-default.metallib buttons=1 buttons_board=onyx touchscreen=1"
 
 fastboot boot onyx-boot.img          # wait ~6s for product: xnuloader
 fastboot oem ramdisk

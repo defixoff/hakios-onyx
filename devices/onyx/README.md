@@ -12,14 +12,14 @@ HakiOS device repository for **Xiaomi Redmi Turbo 4 Pro / POCO F7 (`onyx`)** run
 | Buttons | PMK8550 PON (Power, Vol-) + PMXR2230 GPIO6 (Vol+) via SPMI arbiter v7 |
 | Compatible | `qcom,tuna-mtp qcom,tuna qcom,tunap-mtp qcom,tunap qcom,mtp` |
 
-## What Works (verified on live hardware, 2026-11-30)
+## What Works (verified on live hardware, 2026-12-06 — `v17`)
 
-- [x] **Boot & Loader**: U-Boot (`onyx-boot.img`, RAM-only via `fastboot boot`) → `xnuloader` → XNU 8796 (`hakios-kernel`) → `launchd` → `backboardd` → iOS 16.5 SpringBoard.
-- [x] **CPU & Memory**: 4× Cortex-A720 SMP (`bootcpu=4 cpus=4 small_cores=0`), SM8735 4-domain EPSS (`drivers/power/hakios.cpufreq.c`, **2803 / 3014 MHz**), LPDDR5X **55.3 GB/s** aggregate write bandwidth.
-- [x] **GPU (Adreno 825, `gen8_6_0`)**: `drivers/gpu/hakios.onyx_adreno.c` (**1150 MHz**, `adreno_speed=11`, `gfx.lvl 432`) + `HakiosGPU` + `metal2vulkan` → Mesa Turnip (`gen8_6_0`). Zero GPU faults/hangs and zero compositor deadlocks (`kernel_map` zero-copy remap in `hakios.gpu.cpp` and `MiniIOSurface.{h,cpp}`). Clean GMU slumber on return to `xnuloader`.
-- [x] **Display (120 Hz + beam-sync)**: `MiniIOMobileFramebuffer.cpp` auto-detects `DPU_SM8735_INTF1 = 0x0ae36000`, enabling tear-free `fb_beam=1` and `fb_measure=1` (**121 refreshes/s**). **83–92 FPS** on home-screen swipes/scrolling (median `< 9 ms`, 95% `< 18 ms`, `0 pauses`), **47–68 FPS** in heavy blurred views (Settings).
-- [x] **Touchscreen (Novatek NT38771)**: `drivers/input/hakios.onyx_touch.c` (`touchscreen=1`) uploads `fw/novatek_nt38771_o10u_fw_csot.bin` cleanly across warm reboots, 1468-byte RX-only bitbang SPI (~**63 Hz** / **15–16 ms** move cadence, `crc_bad=0`, TE/GPIO78 preserved) + `EINTR`-safe `userland/src/inject.c`.
-- [x] **Hardware Buttons**: `drivers/input/hakios.buttons.c` (`buttons=1 buttons_board=onyx`) — Power, Volume Up, Volume Down via SPMI arbiter v7.
+- [x] **Boot & Loader**: U-Boot (`onyx-boot.img`, RAM-only via `fastboot boot`) → `xnuloader` → XNU 8796 (`hakios-kernel`) → `launchd` → `backboardd` → iOS 16.5 SpringBoard; 756-file pre-baked shader cache (`m2v-cache-a825`).
+- [x] **CPU & Memory**: **7 cores** — 6× Cortex-A720 + prime **Cortex-X4** (`bootcpu=1 cpus=7 small_cores=0`), SM8735 4-domain EPSS (`drivers/power/hakios.cpufreq.c`, **2016 / 2803 / 2956–3206 / 3014 MHz**), LPDDR5X max RPMh vote (`ddr=2`, **55.3 GB/s**).
+- [x] **GPU (Adreno 825, `gen8_6_0`)**: `drivers/gpu/hakios.onyx_adreno.c` (**1150 MHz**, `adreno_speed=11`, **`hub_clk=600 MHz`**, **LLCC**, **UBWC**) + `HakiosGPU` (O(1) BO buckets, 15 µs IRQ micro-spin) + `metal2vulkan` → Mesa Turnip (**100% GMEM** via `prefer_gmem` + `big_gmem,tune_small`). Peak `GPU work` **10.28 ms**, **0 GPU faults/hangs** (`9 341` IRQ), 86 ms GMU+GX+RSCC recovery.
+- [x] **Display (120 Hz + QSEED4 + 0 Flicker)**: DPU v10 `VIG0` + hardware **QSEED4 v3.4** (`1125×2436 → 1280×2772`), triple-buffered `cont_splash` (`fb_flip=1 fb_hwscale=1 fb_direct=0 fb_threads=6`, `832 µs` avg, **0 flicker / 0 tearing**). **66.4 avg FPS** (`8 153` frames in 3 min, **82.7% `< 18 ms`**, only `46` frames `>= 35 ms`).
+- [x] **Touchscreen (Novatek NT38771)**: `drivers/input/hakios.onyx_touch.c` (`touchscreen=1`) uploads `fw/novatek_nt38771_o10u_fw_csot.bin` cleanly across warm reboots, **header-first 16B `seq` check + 8×-unrolled register-pinned SPI** + adaptive **250 Hz** polling (**7 ms** avg, `crc_bad=0`, TE/GPIO78 preserved) + `EINTR`-safe `userland/src/inject.c`.
+- [x] **Hardware Buttons**: `drivers/input/hakios.buttons.c` (`buttons=1 buttons_board=onyx`) — Power, Volume Up, Volume Down via SPMI arbiter v7 (`125 Hz`, `7 µs`/read).
 - [ ] **UFS Storage**: `baseband_guard` blocks writes to `/dev/block/sda`; everything runs in RAM.
 - [ ] **Wi-Fi / Audio / Battery / Cellular / Camera / Haptics**: not yet ported.
 
@@ -36,7 +36,7 @@ HakiOS device repository for **Xiaomi Redmi Turbo 4 Pro / POCO F7 (`onyx`)** run
    python3 xnuloader/mkpayload.py -o run-onyx.bin \
      kernel=hakios-kernel \
      ramdisk=userland/root.apfs \
-     --cmdline "bootcpu=4 cpus=4 loader_return_after=300 epoch=${EPOCH} sb_delay=8 debug=0x8 small_cores=0 cpufreq=1 adreno_speed=11 gpu=1 metal=1 metal_m2v=1 metal_fps=1 metal_defer=1 gpu_recover=1 anim_max=1 fb_hz=120 fb_ca_hz=120 fb_threads=3 fb_measure=1 ca_metallib=/redwood/share/ca-share/QuartzCore-default.metallib buttons=1 buttons_board=onyx touchscreen=1"
+     --cmdline "rd=md0 bootcpu=1 cpus=7 small_cores=0 cpufreq=1 ddr=2 fb_flip=1 fb_hwscale=1 fb_direct=0 fb_threads=6 gpu_hub_mhz=600 tu_autotune_algo=prefer_gmem tu_autotune_flags=big_gmem,tune_small tu_big_gmem=2 loader_return_after=300 epoch=${EPOCH} gpu=1 adreno_speed=11 metal=1 metal_m2v=1 gpu_recover=1 anim_max=1 fb_hz=120 fb_ca_hz=120 ca_metallib=/redwood/share/ca-share/QuartzCore-default.metallib buttons=1 buttons_board=onyx touchscreen=1"
    ```
 3. Boot `xnuloader` in RAM and run:
    ```bash
