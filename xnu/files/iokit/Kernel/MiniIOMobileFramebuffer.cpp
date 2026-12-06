@@ -1829,9 +1829,9 @@ IOMobileFramebuffer::waitDirectFlipDone(void)
 		if (fDirectPending != NULL) {
 			uint32_t waitFrame = fDirectFlipFrame;
 			IOLockUnlock(fLock);
-			for (unsigned w = 0; w < 80 && (((*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0) ||
+			for (unsigned w = 0; w < 240 && (((*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0) ||
 			    (fBeamIntf != 0 && *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT) == waitFrame)); w++) {
-				delay_for_interval(150, NSEC_PER_USEC);
+				delay_for_interval(50, NSEC_PER_USEC);
 			}
 			IOLockLock(fLock);
 			retireDirectPendingLocked(true);
@@ -2407,7 +2407,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 			IOLockUnlock(fLock);
 			uint64_t vwaitStart = mach_absolute_time();
 			for (unsigned w = 0; w < 100 && (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0; w++) {
-				delay_for_interval(150, NSEC_PER_USEC);
+				delay_for_interval(50, NSEC_PER_USEC);
 			}
 			uint64_t vwait = mach_absolute_time() - vwaitStart;
 			IOLockLock(fLock);
@@ -2457,9 +2457,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 				uint32_t waitFrame = fDirectFlipFrame;
 				IOLockUnlock(fLock);
 				uint64_t vwaitStart = mach_absolute_time();
-				for (unsigned w = 0; w < 100 && (((*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0) ||
+				for (unsigned w = 0; w < 300 && (((*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0) ||
 				    (fBeamIntf != 0 && *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT) == waitFrame)); w++) {
-					delay_for_interval(150, NSEC_PER_USEC);
+					delay_for_interval(50, NSEC_PER_USEC);
 				}
 				uint64_t vwait = mach_absolute_time() - vwaitStart;
 				IOLockLock(fLock);
@@ -2571,7 +2571,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 		if (gDirectVsync && fDirectCur != NULL) {
 			IOLockUnlock(fLock);
 			for (unsigned w = 0; w < 100 && (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0; w++) {
-				delay_for_interval(150, NSEC_PER_USEC);
+				delay_for_interval(50, NSEC_PER_USEC);
 			}
 			IOLockLock(fLock);
 			if (fDirectCur != NULL) {

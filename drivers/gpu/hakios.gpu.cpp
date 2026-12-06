@@ -188,7 +188,7 @@ struct hakios_show {
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_ASK_AGAIN_US        50              /* initial poll interval while waiting for the core */
 #define GPU_ASK_AGAIN_SLOW_US   150             /* poll interval after 2 ms of waiting */
-#define GPU_PUSH_AGAIN_MS       100             /* large writable client BO periodic re-flush interval */
+#define GPU_PUSH_AGAIN_MS       1000             /* large writable client BO periodic re-flush interval */
 #define GPU_CLIENT_FAST_BYTES   (64u << 10)     /* small dynamic client BOs (uniforms/rings) always flushed */
 /* Boot-arg gpu_surf_reflush_ms=N: periodic re-flush for unchanged-seed IOSurfaces (0 = seed-driven only). */
 static TUNABLE(uint32_t, gSurfaceReflushMs, "gpu_surf_reflush_ms", 0);
@@ -1305,7 +1305,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	if (b != NULL) {
 		memory->release();
 		MiniIOSurfaceDrop(s);
-	} else if ((b = newBuffer(s->memory, pixelOff, size, s->scanoutPhys != 0 ? MSM_BO_SCANOUT_UNCACHED : 0, &request->handle)) != NULL) {
+	} else if ((b = newBuffer(s->memory, pixelOff, size, 0, &request->handle)) != NULL) {
 		if (s->scanoutPhys != 0) {
 			fHasScanoutSurface = true;
 		}
@@ -1565,15 +1565,16 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		 * 1-4 command-buffer BO entries needed for IB addresses, and walk the compact
 		 * fFlushBos list (~20-80 surface/client BOs) for cache maintenance and fences.
 		 */
+		uint32_t lastIdx = UINT32_MAX, lastHandle = 0;
 		for (uint32_t i = 0; i < request->nr_cmds; i++) {
 			struct msm_gem_submit_bo cbo;
 
-			if (cmds[i].type != MSM_SUBMIT_CMD_BUF) {
+			if (cmds[i].type != MSM_SUBMIT_CMD_BUF || cmds[i].submit_idx >= request->nr_bos) {
 				cmdHandles[i] = 0;
 				continue;
 			}
-			if (cmds[i].submit_idx >= request->nr_bos) {
-				cmdHandles[i] = 0;
+			if (cmds[i].submit_idx == lastIdx) {
+				cmdHandles[i] = lastHandle;
 				continue;
 			}
 			if (copyin((user_addr_t) request->bos + (user_addr_t) cmds[i].submit_idx * sizeof(cbo),
@@ -1581,7 +1582,9 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				ret = kIOReturnVMError;
 				goto out;
 			}
-			cmdHandles[i] = cbo.handle;
+			lastIdx = cmds[i].submit_idx;
+			lastHandle = cbo.handle;
+			cmdHandles[i] = lastHandle;
 		}
 	} else {
 		if (request->nr_bos > fSubmitBosCap) {

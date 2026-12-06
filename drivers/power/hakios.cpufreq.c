@@ -138,6 +138,7 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 		tell("cpufreq: group %u (%u cores): EPSS disabled, skipping\n", domain, cores);
 		return;
 	}
+	allow_turbo = is_sm8735() ? 1u : 0u;
 	PE_parse_boot_argn("cpufreq_turbo", &allow_turbo, sizeof(allow_turbo));
 	uint32_t domain_max_cores = 0, prev_khz = 0;
 	for (uint32_t row = 0; row < EPSS_TABLE_ROWS; row++) {
@@ -177,16 +178,21 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 		    domain, cores, top, top_khz, was);
 		return;
 	}
-	if (dry_run || was >= top) {
-		uint32_t dstate = *(volatile uint32_t *)(base + EPSS_DOMAIN_STATE);
-		uint32_t cur_mhz = ((dstate & 0xffu) * XO_KHZ) / 1000u;
+	uint32_t dstate_pre = *(volatile uint32_t *)(base + EPSS_DOMAIN_STATE);
+	uint32_t cur_mhz_pre = ((dstate_pre & 0xffu) * XO_KHZ) / 1000u;
+	if (dry_run || (was >= top && cur_mhz_pre + 50u >= top_khz / 1000u)) {
 		tell("cpufreq: group %u (%u of our cores, max=%u): row %u (%u MHz) target %u (%u MHz) [%s], dstate=%#x (%u MHz)\n",
 		    domain, cores, domain_max_cores, was, was_khz / 1000, top, top_khz / 1000,
-		    dry_run ? "dry-run" : (was == top ? "unchanged" : "kept-higher"), dstate, cur_mhz);
+		    dry_run ? "dry-run" : (was == top ? "unchanged" : "kept-higher"), dstate_pre, cur_mhz_pre);
 		return;
 	}
+	/* Force EPSS write even when PERF_STATE == top if live dstate PLL is below target (e.g. X4 stuck at 2956 MHz). */
+	if (was == top && top > 0) {
+		*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top - 1;
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
 	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top;
-	delay_for_interval(20, NSEC_PER_MSEC);
+	delay_for_interval(5, NSEC_PER_MSEC);
 	uint32_t now = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
 	uint32_t dstate = *(volatile uint32_t *)(base + EPSS_DOMAIN_STATE);
 	uint32_t cur_mhz = ((dstate & 0xffu) * XO_KHZ) / 1000u;

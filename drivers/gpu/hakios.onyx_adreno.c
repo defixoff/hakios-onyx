@@ -513,7 +513,7 @@ step_clocks(void)
 		return false;
 	}
 
-	uint32_t hub_mhz = 300;
+	uint32_t hub_mhz = 600;
 	PE_parse_boot_argn("gpu_hub_mhz", &hub_mhz, sizeof(hub_mhz));
 	uint32_t hub_rcg = (hub_mhz >= 600) ? RCG_GPLL0(2) : ((hub_mhz >= 400) ? RCG_GPLL0(3) : RCG_GPLL0(2));
 	uint32_t hub_div = (hub_mhz >= 400) ? 0u : 1u;
@@ -2627,6 +2627,13 @@ hakios_gpu_done(uint32_t fence)
 void
 hakios_gpu_wait_event(uint32_t fence, uint32_t poll_us)
 {
+	/* Brief 15 us micro-spin avoids full scheduler context-switch overhead on short GPU submits. */
+	for (unsigned spin = 0; spin < 15; spin++) {
+		if (hakios_gpu_done(fence)) {
+			return;
+		}
+		sleep_us(1);
+	}
 	if (gpu_irq_attached) {
 		uint64_t deadline;
 		clock_interval_to_deadline(2000, NSEC_PER_USEC, &deadline);
@@ -2952,12 +2959,12 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 		smmu_flush_tlb();
 	}
 
-	for (int i = 0; i < 20000; i++) {
+	for (int i = 0; i < 200000; i++) {
 		room = (rd(gpu.base + A8XX_CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
 		if (room >= wanted) {
 			break;
 		}
-		sleep_us(100);
+		sleep_us(10);
 	}
 	if (room < wanted) {
 		return 0;

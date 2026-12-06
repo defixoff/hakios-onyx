@@ -982,32 +982,38 @@ onyx_bitbang_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 	if (onyx_bb_delay_us) {
 		delay_for_interval(onyx_bb_delay_us, NSEC_PER_USEC);
 	}
-	if (rx && onyx_bb_delay_us == 0 && (!tx || length >= 64)) {
-		/* Fast path: send tx[0] (command byte) if present, then stream zero-MOSI RX bytes at ~2.5x speed. */
+	if (rx && onyx_bb_delay_us == 0 && (!tx || length >= 16)) {
+		/* Fast path: register-pinned, 8x-unrolled zero-MOSI RX SPI (~3.5x faster than scalar loop). */
+		volatile uint32_t *clk_reg = (volatile uint32_t *)GPIO_IO(onyx_tlmm, ONYX_PIN_CLK);
+		volatile uint32_t *miso_reg = (volatile uint32_t *)GPIO_IO(onyx_tlmm, ONYX_PIN_MISO);
+		volatile uint32_t *mosi_reg = (volatile uint32_t *)GPIO_IO(onyx_tlmm, ONYX_PIN_MOSI);
 		uint32_t start = 0;
 		if (tx) {
 			uint8_t out = tx[0], in = 0;
 			for (int bit = 7; bit >= 0; bit--) {
-				onyx_gpio_set(ONYX_PIN_MOSI, out >> bit & 1);
-				(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CLK));
-				onyx_gpio_set(ONYX_PIN_CLK, true);
-				(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CLK));
-				in = (uint8_t)(in << 1 | onyx_gpio_get(ONYX_PIN_MISO));
-				onyx_gpio_set(ONYX_PIN_CLK, false);
+				*mosi_reg = (out >> bit & 1u) ? 2u : 0u;
+				(void)*clk_reg;
+				*clk_reg = 2u;
+				(void)*clk_reg;
+				in = (uint8_t)((in << 1) | (*miso_reg & 1u));
+				*clk_reg = 0u;
 			}
 			rx[0] = in;
 			start = 1;
 		}
-		onyx_gpio_set(ONYX_PIN_MOSI, false);
-		(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_MOSI));
+		*mosi_reg = 0u;
+		(void)*mosi_reg;
 		for (uint32_t i = start; i < length; i++) {
-			uint8_t in = 0;
-			for (int bit = 7; bit >= 0; bit--) {
-				onyx_gpio_set(ONYX_PIN_CLK, true);
-				in = (uint8_t)(in << 1 | onyx_gpio_get(ONYX_PIN_MISO));
-				onyx_gpio_set(ONYX_PIN_CLK, false);
-			}
-			rx[i] = in;
+			uint32_t b = 0;
+			*clk_reg = 2u; b = (*miso_reg & 1u) << 7; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u) << 6; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u) << 5; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u) << 4; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u) << 3; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u) << 2; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u) << 1; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u);      *clk_reg = 0u;
+			rx[i] = (uint8_t)b;
 		}
 	} else {
 		for (uint32_t i = 0; i < length; i++) {
@@ -1942,28 +1948,45 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 	PE_parse_boot_argn("touch_dump", &onyx_touch_dump, sizeof(onyx_touch_dump));
 	printf("onyx-touch: polling THP(0x31500) + 0x31400 every %u us (thresh=%d, TE/GPIO78 preserved)\n",
 	    poll_us, thresh);
+	uint8_t thp_hdr[18];
 	for (;;) {
 		uint64_t looked = onyx_micros_now();
 		/* GPIO78 is shared with MDP TE/vsync: read-only hint, never rely on edge alone. */
 		bool asserted = !onyx_gpio_get(ONYX_PIN_IRQ);
+		bool skip_full = false;
 
 		polls++;
-		if (onyx_nvt_read(ONYX_NVT_THP_BUF, thp_pkt, ONYX_NVT_THP_FRAME_BYTES + 1) &&
-		    onyx_thp_process(thp_pkt + 1, thresh, &last_seq, &seq_init, &touches)) {
-			reads++;
-			if (!thp_announced) {
-				thp_announced = true;
-				printf("onyx-touch: live THP 18x39 tracking active (seq=%#x)\n", last_seq);
+		/* Phase 1: 16-byte header-only SPI check (~90x fewer bytes than full 1468B frame).
+		 * If seq has not advanced since last frame, skip the 1452-byte grid transfer completely. */
+		if (seq_init && onyx_nvt_read(ONYX_NVT_THP_BUF, thp_hdr, 17)) {
+			const uint8_t *h = thp_hdr + 1;
+			if (h[0] == 0xa5 && h[1] == 0x5c) {
+				uint16_t hdr_seq = (uint16_t)(h[2] | ((uint16_t)h[3] << 8));
+				if (hdr_seq == last_seq) {
+					onyx_thp_same_seq++;
+					reads++;
+					skip_full = true;
+				}
 			}
-		} else if (onyx_nvt_read(ONYX_NVT_EVENT, report, sizeof(report))) {
-			uint64_t read_at = onyx_micros_now();
-			if (reads++ == 0 ||
-			    (onyx_touch_dump && report[1] != 0 && report[1] != 0xff && non_empty++ < 8)) {
-				printf("onyx-touch: poll[%u] irq=%u data %02x %02x %02x %02x %02x %02x %02x %02x\n",
-				    reads - 1, asserted, report[1], report[2], report[3], report[4],
-				    report[5], report[6], report[7], report[8]);
+		}
+		if (!skip_full) {
+			if (onyx_nvt_read(ONYX_NVT_THP_BUF, thp_pkt, ONYX_NVT_THP_FRAME_BYTES + 1) &&
+			    onyx_thp_process(thp_pkt + 1, thresh, &last_seq, &seq_init, &touches)) {
+				reads++;
+				if (!thp_announced) {
+					thp_announced = true;
+					printf("onyx-touch: live THP 18x39 tracking active (seq=%#x, hdr-fast=1)\n", last_seq);
+				}
+			} else if (onyx_nvt_read(ONYX_NVT_EVENT, report, sizeof(report))) {
+				uint64_t read_at = onyx_micros_now();
+				if (reads++ == 0 ||
+				    (onyx_touch_dump && report[1] != 0 && report[1] != 0xff && non_empty++ < 8)) {
+					printf("onyx-touch: poll[%u] irq=%u data %02x %02x %02x %02x %02x %02x %02x %02x\n",
+					    reads - 1, asserted, report[1], report[2], report[3], report[4],
+					    report[5], report[6], report[7], report[8]);
+				}
+				onyx_touch_report(report, before, looked, read_at, &touches);
 			}
-			onyx_touch_report(report, before, looked, read_at, &touches);
 		}
 		before = looked;
 		if (polls % (60 * (1000000 / poll_us)) == 0) {
@@ -1973,8 +1996,17 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 			onyx_thp_max_v = 0;
 		}
 		{
+			/* Adaptive polling: 2000 us (up to 250 Hz lock) while touching, poll_us (4000 us) while idle. */
+			bool any_down = false;
+			for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
+				if (onyx_contact[id].down) {
+					any_down = true;
+					break;
+				}
+			}
+			uint32_t target_us = any_down ? (poll_us > 2000u ? 2000u : poll_us) : poll_us;
 			uint64_t elapsed = onyx_micros_now() - looked;
-			uint32_t sleep_us = elapsed < poll_us ? (uint32_t)(poll_us - elapsed) : 1000u;
+			uint32_t sleep_us = elapsed < target_us ? (uint32_t)(target_us - elapsed) : 500u;
 
 			delay_for_interval(sleep_us, NSEC_PER_USEC);
 		}
