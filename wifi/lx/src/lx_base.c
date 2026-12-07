@@ -1073,9 +1073,14 @@ linuxkpi_kfree_skb(struct sk_buff *skb)
 	if (skb == NULL) {
 		return;
 	}
-	if (in_pool(skb->head, 1) && skb->head >= pool.memory + POOL_RINGS) {
+	if (skb->head != NULL && in_pool(skb->head, 1) && skb->head >= pool.memory + POOL_RINGS) {
+		uint32_t slot = (uint32_t)((skb->head - (pool.memory + POOL_RINGS)) / POOL_SLOT);
+		skb->head = NULL;
+		skb->data = NULL;
 		lx_os_lock();
-		pool.free_slots[pool.free_count++] = (uint32_t)((skb->head - (pool.memory + POOL_RINGS)) / POOL_SLOT);
+		if (pool.free_count < POOL_SLOTS) {
+			pool.free_slots[pool.free_count++] = slot;
+		}
 		lx_os_unlock();
 	}
 	lkpi_kfree(skb->m);
