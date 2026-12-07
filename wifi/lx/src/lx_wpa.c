@@ -512,6 +512,10 @@ lx_wpa_message(struct lx_wpa *wpa, const unsigned char *message, unsigned length
 		*why = "its counter is not beyond the last one's (a message played again)";
 		return (LX_WPA_BAD);
 	}
+	if ((info & INFO_PAIRWISE) && (!(info & INFO_INSTALL) || !(info & INFO_SECURE))) {
+		*why = "message 3 is missing Install or Secure flag";
+		return (LX_WPA_BAD);
+	}
 	if ((info & INFO_PAIRWISE) && memcmp(message + AT_NONCE, wpa->peer_nonce, 32) != 0) {
 		*why = "its nonce is not message 1's";
 		return (LX_WPA_BAD);

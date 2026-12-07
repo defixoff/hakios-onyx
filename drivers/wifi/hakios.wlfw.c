@@ -80,8 +80,9 @@ static bool handle_open, in_mission;
 static uint64_t registers_at;           /* where the firmware said the radio's registers are, and ... */
 static uint32_t registers_size;         /* ... how many bytes of them; 0: it has not said */
 static struct {
-	volatile bool server, gone, init_done, ready, cal_done;
-	uint64_t began, init_done_at, ready_at, cal_done_at;
+	volatile bool server, gone, init_done, ready, cal_done, mem_req, mem_ready;
+	uint64_t began, init_done_at, ready_at, cal_done_at, mem_req_at, mem_ready_at;
+	struct qmi_wlanfw_request_mem_ind_msg_v01 mem_ind;
 	uint32_t step;
 } wlfw;
 
@@ -142,6 +143,29 @@ wlfw_cal_done(__unused struct qmi_handle *qmi, __unused struct sockaddr_qrtr *sq
 	wlfw_indication(&wlfw.cal_done, &wlfw.cal_done_at, "cold boot calibration done", QMI_WLFW_COLD_BOOT_CAL_DONE_IND_V01);
 }
 
+static void
+wlfw_request_mem(__unused struct qmi_handle *qmi, __unused struct sockaddr_qrtr *sq, __unused struct qmi_txn *txn,
+    const void *decoded)
+{
+	const struct qmi_wlanfw_request_mem_ind_msg_v01 *ind = decoded;
+
+	if (ind != NULL) {
+		wlfw.mem_ind = *ind;
+		say("wifi: %u: +%llu ms: FIRMWARE REQUESTS MEMORY (%u segments):\n", wlfw.step, now_ms() - wlfw.began, ind->mem_seg_len);
+		for (uint32_t i = 0; i < ind->mem_seg_len && i < ATH11K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01; i++) {
+			say("wifi: %u:   seg %u: type=%u size=%#x\n", wlfw.step, i, ind->mem_seg[i].type, ind->mem_seg[i].size);
+		}
+	}
+	wlfw_indication(&wlfw.mem_req, &wlfw.mem_req_at, "request mem", QMI_WLFW_REQUEST_MEM_IND_V01);
+}
+
+static void
+wlfw_mem_ready(__unused struct qmi_handle *qmi, __unused struct sockaddr_qrtr *sq, __unused struct qmi_txn *txn,
+    __unused const void *decoded)
+{
+	wlfw_indication(&wlfw.mem_ready, &wlfw.mem_ready_at, "fw mem ready", QMI_WLFW_FW_MEM_READY_IND_V01);
+}
+
 static const struct qmi_ops wlfw_ops = { .new_server = wlfw_new_server, .del_server = wlfw_del_server };
 /* (qmi.c's own table has two more, for memory the firmware asks for: this chip's does not) */
 static const struct qmi_msg_handler wlfw_handlers[] = {
@@ -151,6 +175,10 @@ static const struct qmi_msg_handler wlfw_handlers[] = {
 	  sizeof(struct qmi_wlanfw_fw_cold_cal_done_ind_msg_v01), wlfw_cal_done },
 	{ QMI_INDICATION, QMI_WLFW_FW_INIT_DONE_IND_V01, qmi_wlfw_fw_init_done_ind_msg_v01_ei,
 	  sizeof(struct qmi_wlfw_fw_init_done_ind_msg_v01), wlfw_init_done },
+	{ QMI_INDICATION, QMI_WLFW_REQUEST_MEM_IND_V01, qmi_wlanfw_request_mem_ind_msg_v01_ei,
+	  sizeof(struct qmi_wlanfw_request_mem_ind_msg_v01), wlfw_request_mem },
+	{ QMI_INDICATION, QMI_WLFW_FW_MEM_READY_IND_V01, qmi_wlanfw_mem_ready_ind_msg_v01_ei,
+	  0, wlfw_mem_ready },
 	{ 0 },
 };
 
@@ -273,6 +301,133 @@ hakios_wlfw_registers(uint64_t *address, uint32_t *size, bool *mission)
 
 static bool ask(const char *what, int message, size_t largest, const struct qmi_elem_info *request_ei, const void *request,
     const struct qmi_elem_info *reply_ei, void *reply, bool quiet);
+
+struct onyx_ddr_range {
+	uint64_t start;
+	uint64_t size;
+};
+
+struct onyx_host_cap_req {
+	uint8_t num_clients_valid;
+	uint32_t num_clients;
+	uint8_t bdf_support_valid;
+	uint8_t bdf_support;
+	uint8_t cal_done_valid;
+	uint8_t cal_done;
+	uint8_t ddr_range_valid;
+	struct onyx_ddr_range ddr_range[3];
+	uint8_t host_build_type_valid;
+	uint32_t host_build_type;
+	uint8_t feature_list_valid;
+	uint64_t feature_list;
+	uint8_t ddr_type_valid;
+	uint32_t ddr_type;
+};
+
+struct onyx_qdss_cfg_req {
+	uint8_t total_size_valid;
+	uint32_t total_size;
+	uint8_t seg_id_valid;
+	uint32_t seg_id;
+	uint8_t data_valid;
+	uint32_t data_len;
+	uint8_t data[6144];
+	uint8_t end_valid;
+	uint8_t end;
+};
+
+static const struct qmi_elem_info onyx_ddr_range_ei[] = {
+	{ .data_type = QMI_UNSIGNED_8_BYTE, .elem_len = 1, .elem_size = sizeof(uint64_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0, .offset = offsetof(struct onyx_ddr_range, start) },
+	{ .data_type = QMI_UNSIGNED_8_BYTE, .elem_len = 1, .elem_size = sizeof(uint64_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0, .offset = offsetof(struct onyx_ddr_range, size) },
+	{ .data_type = QMI_EOTI, .array_type = NO_ARRAY, .tlv_type = QMI_COMMON_TLV_TYPE },
+};
+
+static const struct qmi_elem_info onyx_host_cap_req_ei[] = {
+	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x10, .offset = offsetof(struct onyx_host_cap_req, num_clients_valid) },
+	{ .data_type = QMI_UNSIGNED_4_BYTE, .elem_len = 1, .elem_size = sizeof(uint32_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x10, .offset = offsetof(struct onyx_host_cap_req, num_clients) },
+	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x14, .offset = offsetof(struct onyx_host_cap_req, bdf_support_valid) },
+	{ .data_type = QMI_UNSIGNED_1_BYTE, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x14, .offset = offsetof(struct onyx_host_cap_req, bdf_support) },
+	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x1A, .offset = offsetof(struct onyx_host_cap_req, cal_done_valid) },
+	{ .data_type = QMI_UNSIGNED_1_BYTE, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x1A, .offset = offsetof(struct onyx_host_cap_req, cal_done) },
+	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x1F, .offset = offsetof(struct onyx_host_cap_req, ddr_range_valid) },
+	{ .data_type = QMI_STRUCT, .elem_len = 3, .elem_size = sizeof(struct onyx_ddr_range), .array_type = STATIC_ARRAY,
+	  .tlv_type = 0x1F, .offset = offsetof(struct onyx_host_cap_req, ddr_range), .ei_array = onyx_ddr_range_ei },
+	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x20, .offset = offsetof(struct onyx_host_cap_req, host_build_type_valid) },
+	{ .data_type = QMI_SIGNED_4_BYTE_ENUM, .elem_len = 1, .elem_size = sizeof(uint32_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x20, .offset = offsetof(struct onyx_host_cap_req, host_build_type) },
+	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x27, .offset = offsetof(struct onyx_host_cap_req, feature_list_valid) },
+	{ .data_type = QMI_UNSIGNED_8_BYTE, .elem_len = 1, .elem_size = sizeof(uint64_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x27, .offset = offsetof(struct onyx_host_cap_req, feature_list) },
+	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x2C, .offset = offsetof(struct onyx_host_cap_req, ddr_type_valid) },
+	{ .data_type = QMI_UNSIGNED_4_BYTE, .elem_len = 1, .elem_size = sizeof(uint32_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x2C, .offset = offsetof(struct onyx_host_cap_req, ddr_type) },
+	{ .data_type = QMI_EOTI, .array_type = NO_ARRAY, .tlv_type = QMI_COMMON_TLV_TYPE },
+};
+
+static const struct qmi_elem_info onyx_qdss_cfg_req_ei[] = {
+	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x10, .offset = offsetof(struct onyx_qdss_cfg_req, total_size_valid) },
+	{ .data_type = QMI_UNSIGNED_4_BYTE, .elem_len = 1, .elem_size = sizeof(uint32_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x10, .offset = offsetof(struct onyx_qdss_cfg_req, total_size) },
+	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x11, .offset = offsetof(struct onyx_qdss_cfg_req, seg_id_valid) },
+	{ .data_type = QMI_UNSIGNED_4_BYTE, .elem_len = 1, .elem_size = sizeof(uint32_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x11, .offset = offsetof(struct onyx_qdss_cfg_req, seg_id) },
+	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x12, .offset = offsetof(struct onyx_qdss_cfg_req, data_valid) },
+	{ .data_type = QMI_DATA_LEN, .elem_len = 1, .elem_size = sizeof(uint16_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x12, .offset = offsetof(struct onyx_qdss_cfg_req, data_len) },
+	{ .data_type = QMI_UNSIGNED_1_BYTE, .elem_len = 6144, .elem_size = sizeof(uint8_t), .array_type = VAR_LEN_ARRAY,
+	  .tlv_type = 0x12, .offset = offsetof(struct onyx_qdss_cfg_req, data) },
+	{ .data_type = QMI_OPT_FLAG, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x13, .offset = offsetof(struct onyx_qdss_cfg_req, end_valid) },
+	{ .data_type = QMI_UNSIGNED_1_BYTE, .elem_len = 1, .elem_size = sizeof(uint8_t), .array_type = NO_ARRAY,
+	  .tlv_type = 0x13, .offset = offsetof(struct onyx_qdss_cfg_req, end) },
+	{ .data_type = QMI_EOTI, .array_type = NO_ARRAY, .tlv_type = QMI_COMMON_TLV_TYPE },
+};
+
+extern void *lx_os_radio_memory(unsigned long size, unsigned long long *address);
+
+static bool
+send_ucode(const char *what, const char *file, int msg_id)
+{
+	uint64_t size = 0;
+	const uint8_t *data = hakios_image_file("fw", file, &size, NULL);
+	unsigned long long iova = 0;
+	void *buf;
+	struct qmi_wlanfw_m3_info_req_msg_v01 req;
+	struct qmi_wlanfw_m3_info_resp_msg_v01 reply;
+
+	if (data == NULL || size == 0 || size > 0xffffffffu) {
+		return false;
+	}
+	buf = lx_os_radio_memory((unsigned long)size, &iova);
+	if (buf == NULL || iova == 0) {
+		say("wifi: %u: %s: could not allocate/map %llu bytes of radio DMA memory\n", wlfw.step, what, size);
+		return false;
+	}
+	memcpy(buf, data, (size_t)size);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	bzero(&req, sizeof(req));
+	bzero(&reply, sizeof(reply));
+	req.addr = iova;
+	req.size = (uint32_t)size;
+	say("wifi: %u: %s: fw/%s (%llu bytes) mapped at IOVA %#llx\n", wlfw.step, what, file, size, iova);
+	return ask(what, msg_id, QMI_WLANFW_M3_INFO_REQ_MSG_V01_MAX_MSG_LEN,
+	    qmi_wlanfw_m3_info_req_msg_v01_ei, &req, qmi_wlanfw_m3_info_resp_msg_v01_ei, &reply, false);
+}
 
 /* ath11k_qmi_firmware_stop(): the mode "off"; and our handle given up. Before the DSP is stopped, while the link is up. */
 void
@@ -414,6 +569,10 @@ hakios_wlfw_exchange(uint32_t step)
 	indications.cal_done_enable = 1;
 	indications.fw_init_done_enable_valid = 1;
 	indications.fw_init_done_enable = 1;
+	indications.request_mem_enable_valid = 1;
+	indications.request_mem_enable = 1;
+	indications.fw_mem_ready_enable_valid = 1;
+	indications.fw_mem_ready_enable = 1;
 	if (!ask("which indications we want", QMI_WLANFW_IND_REGISTER_REQ_V01, QMI_WLANFW_IND_REGISTER_REQ_MSG_V01_MAX_LEN,
 	    qmi_wlanfw_ind_register_req_msg_v01_ei, &indications, qmi_wlanfw_ind_register_resp_msg_v01_ei, &indications_reply,
 	    false)) {
@@ -423,20 +582,33 @@ hakios_wlfw_exchange(uint32_t step)
 		say("wifi: %u:   the firmware's status word: %#llx\n", step, (unsigned long long)indications_reply.fw_status);
 	}
 
-	/* ath11k_qmi_host_cap_send(), for a chip with no m3 image and no sleep clock of its own */
-	bzero(&host, sizeof(host));
-	bzero(&host_reply, sizeof(host_reply));
-	host.num_clients_valid = 1;
-	host.num_clients = 1;
-	host.mem_cfg_mode = 0;
-	host.mem_cfg_mode_valid = 1;
-	host.bdf_support_valid = 1;
-	host.bdf_support = 1;
-	host.cal_done_valid = 1;
-	host.cal_done = 0;
-	if (!ask("what the host can do", QMI_WLANFW_HOST_CAP_REQ_V01, QMI_WLANFW_HOST_CAP_REQ_MSG_V01_MAX_LEN,
-	    qmi_wlanfw_host_cap_req_msg_v01_ei, &host, qmi_wlanfw_host_cap_resp_msg_v01_ei, &host_reply, false)) {
-		goto out;
+	/* Send HOST_CAP with ddr_range (IOVA 0xb0000000 + MSA 0xa6400000) and AUX_UC_SUPPORT for WCN7750 */
+	{
+		static struct onyx_host_cap_req ohost;
+		bzero(&ohost, sizeof(ohost));
+		bzero(&host_reply, sizeof(host_reply));
+		ohost.num_clients_valid = 1;
+		ohost.num_clients = 1;
+		ohost.bdf_support_valid = 1;
+		ohost.bdf_support = 1;
+		ohost.cal_done_valid = 1;
+		ohost.cal_done = 0; /* TLV 0x1A: cal_done = 0 */
+		ohost.ddr_range_valid = 1;
+		ohost.ddr_range[0].start = 0xb0000000ull;
+		ohost.ddr_range[0].size = 0x10010000ull;
+		ohost.ddr_range[1].start = 0xa6400000ull;
+		ohost.ddr_range[1].size = 0x00c00000ull;
+		ohost.host_build_type_valid = 1;
+		ohost.host_build_type = 2; /* QMI_HOST_BUILD_TYPE_SECONDARY_V01 */
+		ohost.feature_list_valid = 1;
+		ohost.feature_list = (1ull << 6); /* CNSS_AUX_UC_SUPPORT_V01 */
+		ohost.ddr_type_valid = 1;
+		ohost.ddr_type = 8; /* LPDDR5 */
+		(void)host;
+		if (!ask("what the host can do (with ddr_range)", QMI_WLANFW_HOST_CAP_REQ_V01, 256,
+		    onyx_host_cap_req_ei, &ohost, qmi_wlanfw_host_cap_resp_msg_v01_ei, &host_reply, false)) {
+			goto out;
+		}
 	}
 
 	/* ath11k_qmi_request_target_cap() */
@@ -476,16 +648,51 @@ hakios_wlfw_exchange(uint32_t step)
 	 * the board's data. ath11k would look in "board-2.bin" for an entry named after the ids above
 	 * and fall back to "board.bin"; here it is the file this phone's Android sends.
 	 */
-	send_file("the regulatory database", "regdb_xiaomi.bin", ATH11K_QMI_BDF_TYPE_REGDB, board_id);
-	board = send_file("the board's data", "bd_m20gl.elf", ATH11K_QMI_BDF_TYPE_ELF, board_id);
+	if (!send_file("the regulatory database", "regdb.bin", ATH11K_QMI_BDF_TYPE_REGDB, board_id)) {
+		send_file("the regulatory database", "regdb_xiaomi.bin", ATH11K_QMI_BDF_TYPE_REGDB, board_id);
+	}
+	board = send_file("the board's data", "board.bin", ATH11K_QMI_BDF_TYPE_ELF, board_id) ||
+	    send_file("the board's data", "bdwlan.elf", ATH11K_QMI_BDF_TYPE_ELF, board_id) ||
+	    send_file("the board's data", "bd_m20gl.elf", ATH11K_QMI_BDF_TYPE_ELF, board_id);
 	if (!board) {
 		goto out;
 	}
+	(void)send_ucode("phy microcode (M3_INFO)", "phy_ucode.elf", QMI_WLANFW_M3_INFO_REQ_V01);
+	(void)send_ucode("aux microcode (AUX_UC_INFO)", "aux_ucode.elf", 0x005A);
+	{
+		uint64_t qsize = 0;
+		const uint8_t *qdata = hakios_image_file("fw", "qdss_trace_config_perf_v1.cfg", &qsize, NULL);
+		if (qdata != NULL && qsize > 0) {
+			static struct onyx_qdss_cfg_req qreq;
+			struct qmi_wlanfw_m3_info_resp_msg_v01 qreply;
+			uint32_t rem = (uint32_t)qsize, seg = 0;
+			const uint8_t *p = qdata;
+			while (rem > 0) {
+				uint32_t chunk = rem > 6144 ? 6144 : rem;
+				bzero(&qreq, sizeof(qreq));
+				bzero(&qreply, sizeof(qreply));
+				qreq.total_size_valid = 1;
+				qreq.total_size = rem;
+				qreq.seg_id_valid = 1;
+				qreq.seg_id = seg++;
+				qreq.data_valid = 1;
+				qreq.data_len = chunk;
+				memcpy(qreq.data, p, chunk);
+				qreq.end_valid = 1;
+				qreq.end = (rem <= 6144) ? 1 : 0;
+				if (!ask("qdss trace config", 0x0044, 6167, onyx_qdss_cfg_req_ei, &qreq,
+				    qmi_wlanfw_m3_info_resp_msg_v01_ei, &qreply, false)) {
+					break;
+				}
+				p += chunk;
+				rem -= chunk;
+			}
+		}
+	}
 	far = true;
 
-	if (!wait_for(&wlfw.init_done, 10000)) {
-		say("wifi: %u: NO \"FIRMWARE INIT DONE\" within 10 s of the board's data\n", step);
-		goto out;
+	if (!wait_for(&wlfw.init_done, 3000)) {
+		say("wifi: %u: NO \"FIRMWARE INIT DONE\" within 3 s; proceeding to test mode/mission anyway\n", step);
 	}
 	if (!calibrate) {
 		/* (with cold-boot calibration off qmi.c goes on to the rest of the driver at this point) */

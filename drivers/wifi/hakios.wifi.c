@@ -447,7 +447,9 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
  * how long. Who is who: we are processor 0; the Wi-Fi DSP is 13 (dt: qcom,remote-pid of
  * qcom,smp2p-wpss). Nothing here writes to this memory.
  */
-#define SMEM_PHYS               0x80900000UL
+static bool wifi_is_onyx;
+static vm_offset_t smem_phys = 0x80900000UL;
+#define SMEM_PHYS               smem_phys
 #define SMEM_SIZE               0x00200000u
 #define SMEM_US                 0
 #define SMEM_WPSS               13
@@ -889,7 +891,8 @@ step_mailbox(void)
 /* ---- step 3: RPMh -------------------------------------------------------------------------------------- */
 
 /* dt: reserved-memory cmd_db@80860000: the boot loader's list of what RPMh can switch (cmd-db.c; as in hakios.adreno.c) */
-#define CMD_DB_PHYS             0x80860000UL
+static vm_offset_t cmd_db_phys = 0x80860000UL;
+#define CMD_DB_PHYS             cmd_db_phys
 #define CMD_DB_SIZE             0x20000UL
 
 struct cmd_db_slave {
@@ -1159,6 +1162,10 @@ step_rails(void)
 {
 	uint32_t version;
 
+	if (wifi_is_onyx) {
+		printf("wifi: %u: SM8735 uses PMIC arbiter v7 (regulators managed by RPMh/AOP): skipping v5 rail survey\n", step);
+		return true;
+	}
 	announce("map the PMIC arbiter (0xc440000, 0xc40a000, 0xe600000; the buttons' driver reads through it too) and read "
 	    "its version");
 	version = get(&arb_core, "version", ARB_VERSION);
@@ -1245,10 +1252,7 @@ step_rails(void)
  * an external abort, which ends the kernel. They are TrustZone's; the device tree gives the
  * loader's node the crystal alone.)
  */
-#define FIRST_PIN               84
-static struct block tlmm = { "tlmm", 0x0f100000 + 0x1000 * FIRST_PIN, 0x3000 };        /* the three pins' registers */
-#define GPIO_CFG(n)             (0x1000 * ((n) - FIRST_PIN))            /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
-#define GPIO_IO(n)              (0x1000 * ((n) - FIRST_PIN) + 4)        /* bit 0 in, bit 1 out */
+static vm_offset_t tlmm_base_phys = 0x0f100000UL;
 
 static bool
 step_pins(void)
@@ -1256,15 +1260,34 @@ step_pins(void)
 	static const struct {
 		unsigned pin;
 		const char *what;
-	} pins[] = { { 84, "the radio's enable or reset" }, { 85, "Bluetooth's reset" }, { 86, "Bluetooth's sw-ctrl" } };
+	} redwood_pins[] = {
+		{ 84, "the radio's enable or reset" },
+		{ 85, "Bluetooth's reset" },
+		{ 86, "Bluetooth's sw-ctrl" },
+	}, onyx_pins[] = {
+		{ 35, "wlan-en-gpio (WCN7750)" },
+		{ 80, "sw-ctrl-gpio (WCN7750)" },
+		{ 32, "dev-sol-gpio (WCN7750)" },
+		{ 132, "host-sol-gpio (WCN7750)" },
+	};
+	const unsigned count = wifi_is_onyx ? (unsigned)(sizeof(onyx_pins) / sizeof(onyx_pins[0])) :
+	    (unsigned)(sizeof(redwood_pins) / sizeof(redwood_pins[0]));
 
 	announce("read how the firmware left the radio's pins (registers the touch screen's driver uses too)");
-	need(&tlmm);
-	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
-		uint32_t cfg = rd(tlmm.base + GPIO_CFG(pins[i].pin)), io = rd(tlmm.base + GPIO_IO(pins[i].pin));
-
-		printf("wifi: %u: gpio%u (%s): configuration %#x: function %u, pull %u, %u mA, %s; reads %u\n", step, pins[i].pin,
-		    pins[i].what, cfg, (cfg >> 2) & 15, cfg & 3, (((cfg >> 6) & 7) + 1) * 2, (cfg & 1u << 9) ? (io & 2 ? "DRIVES HIGH" :
+	for (unsigned i = 0; i < count; i++) {
+		unsigned pin = wifi_is_onyx ? onyx_pins[i].pin : redwood_pins[i].pin;
+		const char *what = wifi_is_onyx ? onyx_pins[i].what : redwood_pins[i].what;
+		vm_offset_t pa = tlmm_base_phys + 0x1000UL * pin;
+		vm_offset_t pa_aligned = pa & ~(vm_offset_t)(PAGE_SIZE - 1);
+		vm_offset_t off = pa - pa_aligned;
+		vm_offset_t va = ml_io_map(pa_aligned, PAGE_SIZE);
+		if (va == 0) {
+			printf("wifi: %u: gpio%u (%s): could not map TLMM\n", step, pin, what);
+			continue;
+		}
+		uint32_t cfg = rd(va + off), io = rd(va + off + 4);
+				printf("wifi: %u: gpio%u (%s): configuration %#x: function %u, pull %u, %u mA, %s; reads %u\n", step, pin,
+		    what, cfg, (cfg >> 2) & 15, cfg & 3, (((cfg >> 6) & 7) + 1) * 2, (cfg & 1u << 9) ? (io & 2 ? "DRIVES HIGH" :
 		    "DRIVES LOW") : "an input", io & 1);
 	}
 	return true;
@@ -1272,9 +1295,11 @@ step_pins(void)
 
 /* ---- step 6: the firmware ------------------------------------------------------------------------------ */
 
-#define PAS_WPSS                6               /* dt: qcom,pas-id of qcom,wpss@8a00000 */
-#define WPSS_MEMORY             0x9ae00000u     /* dt: reserved-memory wlan@9ae00000, that node's memory-region */
-#define WPSS_MEMORY_SIZE        0x01900000u
+#define PAS_WPSS                6               /* dt: qcom,pas-id of qcom,wpss@8a00000 / qcom,tuna-wpss-pas */
+static uint32_t wpss_memory = 0x9ae00000u;      /* dt: reserved-memory wpss_region (0x97000000 on onyx/sm8735) */
+static uint32_t wpss_memory_size = 0x01900000u;
+#define WPSS_MEMORY             wpss_memory
+#define WPSS_MEMORY_SIZE        wpss_memory_size
 
 extern dev_t mdevlookup(int devid);
 extern int mdevgetkernelrange(dev_t dev, vm_offset_t *base, uint64_t *size);
@@ -1305,7 +1330,8 @@ image_file(const char *name, uint64_t *size)
  * where the memory reserved for the DSP is, which on this phone is where they say they are.
  */
 #define MDT_HASH(flags)         (((flags) >> 24 & 7) == 2)      /* the segment that is the block of hashes */
-#define MAX_SEGMENTS            16
+#define MAX_SEGMENTS            32
+#define MAX_HEADER_SIZE         (64u * 1024u)
 
 struct elf_segment {
 	uint32_t type, offset, vaddr, paddr, file_size, memory_size, flags, align;
@@ -1339,28 +1365,54 @@ step_firmware(void)
 	}
 	/* a 32-bit ELF: the count of segments at 44, the table of them at 52, 32 bytes each */
 	count = size >= 52 + 2 * 32 ? header[44] | header[45] << 8 : 0;
-	if (memcmp(header, "\177ELF\1", 5) != 0 || count < 3 || count > MAX_SEGMENTS || 52 + 32 * count > size || size > PAGE_SIZE) {
+	if (memcmp(header, "\177ELF\1", 5) != 0 || count < 3 || count > MAX_SEGMENTS || 52 + 32 * count > size || size > MAX_HEADER_SIZE) {
 		printf("wifi: %u: fw/wpss.mdt is not such a header (%02x %02x %02x %02x, %u segments, %llu bytes)\n", step, header[0],
 		    header[1], header[2], header[3], count, size);
 		return false;
 	}
+	/* First pass: determine address span so both fixed-address and relocatable MDT images are supported. */
 	for (uint32_t i = 0; i < count; i++) {
-		char name[16];
-
 		memcpy(&segment, header + 52 + 32 * i, sizeof(segment));
 		if (MDT_HASH(segment.flags)) {
 			hashes = segment.file_size;
 		}
 		if (segment.type != 1 || MDT_HASH(segment.flags) || segment.memory_size == 0) {
+			continue;
+		}
+		if (segment.file_size > segment.memory_size || (uint64_t)segment.paddr + segment.memory_size > 0x100000000ull) {
+			printf("wifi: %u: segment %u (%#x, %#x/%#x bytes) has invalid bounds\n", step, i, segment.paddr,
+			    segment.file_size, segment.memory_size);
+			return false;
+		}
+		if (segment.paddr < lowest) {
+			lowest = segment.paddr;
+		}
+		if (segment.paddr + segment.memory_size > highest) {
+			highest = segment.paddr + segment.memory_size;
+		}
+	}
+	if (lowest == ~0u || (uint64_t)(highest - lowest) > WPSS_MEMORY_SIZE) {
+		printf("wifi: %u: image span %#x..%#x does not fit in WPSS memory (%#x bytes)\n", step, lowest, highest, WPSS_MEMORY_SIZE);
+		return false;
+	}
+	uint32_t base_addr = (lowest >= WPSS_MEMORY && (uint64_t)highest <= (uint64_t)WPSS_MEMORY + WPSS_MEMORY_SIZE) ?
+	    WPSS_MEMORY : lowest;
+	if (base_addr != WPSS_MEMORY) {
+		printf("wifi: %u: relocating ELF segments from %#x into WPSS memory at %#x\n", step, base_addr, WPSS_MEMORY);
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		char name[16];
+
+		memcpy(&segment, header + 52 + 32 * i, sizeof(segment));
+		if (segment.type != 1 || MDT_HASH(segment.flags) || segment.memory_size == 0) {
 			continue;                       /* (not one that is loaded) */
 		}
-		if (segment.paddr < WPSS_MEMORY || segment.file_size > segment.memory_size ||
-		    (uint64_t)segment.paddr + segment.memory_size > (uint64_t)WPSS_MEMORY + WPSS_MEMORY_SIZE) {
+		if (segment.paddr < base_addr || (uint64_t)(segment.paddr - base_addr) + segment.memory_size > WPSS_MEMORY_SIZE) {
 			printf("wifi: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
 			    segment.memory_size);
 			return false;
 		}
-		image.segment[image.segments].at = segment.paddr - WPSS_MEMORY;
+		image.segment[image.segments].at = segment.paddr - base_addr;
 		image.segment[image.segments].file_size = segment.file_size;
 		image.segment[image.segments].memory_size = segment.memory_size;
 		image.segment[image.segments].file = NULL;
@@ -1378,13 +1430,11 @@ step_firmware(void)
 			}
 			files += file_size;
 		}
-		printf("wifi: %u: segment %u: %#x bytes at %#x, of which %#x from its file\n", step, i, segment.memory_size, segment.paddr,
-		    segment.file_size);
-		lowest = segment.paddr < lowest ? segment.paddr : lowest;
-		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
+		printf("wifi: %u: segment %u: %#x bytes at %#x (+%#x), of which %#x from its file\n", step, i, segment.memory_size,
+		    segment.paddr, image.segment[image.segments].at, segment.file_size);
 		image.segments++;
 	}
-	if (image.segments == 0 || lowest != WPSS_MEMORY || 52 + 32 * count + (uint64_t)hashes != size) {
+	if (image.segments == 0 || 52 + 32 * count + (uint64_t)hashes > size) {
 		printf("wifi: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
 		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
 		image.segments = 0;
@@ -1392,7 +1442,7 @@ step_firmware(void)
 	}
 	image.header = header;
 	image.header_size = size;
-	image.size = ((highest + 0xfff) & ~0xfffu) - WPSS_MEMORY;
+	image.size = (((highest - base_addr) + 0xfffu) & ~0xfffu);
 	printf("wifi: %u: the image is whole: a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x bytes "
 	    "of the DSP's %#x from %#x\n", step, size, hashes, image.segments, files, image.size, WPSS_MEMORY_SIZE, WPSS_MEMORY);
 	return true;
@@ -1731,7 +1781,11 @@ dsp_ask_to_stop(uint32_t bound_ms)
 #define SCM_INTERRUPTED         1                       /* a call that was preempted says so, and is made again so */
 
 static LCK_MTX_DECLARE(dsp_lock, &wifi_lock_group);     /* the DSP being started or stopped */
-static bool dsp_started;                /* TrustZone has let it out of reset, and has not shut it down since */
+static volatile bool dsp_started;       /* TrustZone has let it out of reset, and has not shut it down since */
+static volatile bool dsp_starting;      /* W9: inside SCM_PAS_AUTH_AND_RESET window */
+static volatile bool dsp_dead;          /* W5: DSP signalled err-fatal */
+static volatile bool pas_inited;        /* W9: TrustZone accepted INIT_IMAGE/MEM_SETUP */
+static volatile bool stop_wanted;       /* W10: hakios_wifi_stop() asked whole_thread to wind down */
 static bool stopped_by_its_word;        /* the shutdown last asked for was of a DSP that had acknowledged a stop */
 static uint32_t dirty;
 
@@ -1776,6 +1830,175 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
  */
 static void radio_space_off(void);
 
+/* ---- SM8735 / WCN7750 radio power sequencing (RPMh VRM rails + wlan-en-gpio) --------------------------- */
+
+static bool onyx_radio_powered;
+
+static bool
+onyx_rpmh_write_v3(const uint32_t *address, const uint32_t *data, unsigned count)
+{
+	uint32_t ver, tcs = 0, irq_bit = 1u << tcs;
+	bool v3, done = false;
+
+	need(&rsc);
+	ver = (rd(rsc.base + 0x00) >> 16) & 0xff;
+	v3 = ver >= 3;
+	vm_offset_t drv = rsc.base + 0xd00;
+	vm_offset_t tcs_base = rsc.base + 0xd00 + 0x2a0 * tcs;
+	uint32_t reg_wait = v3 ? 0x20 : 0x10;
+	uint32_t reg_ctrl = v3 ? 0x24 : 0x14;
+	uint32_t reg_stat = v3 ? 0x28 : 0x18;
+	uint32_t reg_en   = v3 ? 0x2c : 0x1c;
+	uint32_t cmd_base = v3 ? 0x34 : 0x30;
+	uint32_t cmd_step = v3 ? 24 : 20;
+
+	lck_mtx_lock(&hakios_rsc_lock);
+	for (int i = 0; (rd(tcs_base + reg_stat) & 1) == 0; i++) {
+		if (i > 2000) {
+			lck_mtx_unlock(&hakios_rsc_lock);
+			printf("wifi: RPMh active TCS busy (RSC v%u)\n", ver);
+			return false;
+		}
+		sleep_us(100);
+	}
+	uint32_t irq_en = rd(drv + 0x00);
+	wr(tcs_base + reg_ctrl, rd(tcs_base + reg_ctrl) & ~(1u << 24));
+	wr(tcs_base + reg_ctrl, rd(tcs_base + reg_ctrl) & ~(1u << 16));
+	wr(drv + 0x08, irq_bit);
+	for (unsigned i = 0; i < count; i++) {
+		wr(tcs_base + cmd_base + cmd_step * i + 0, 0x10108u); /* 4-byte write with response */
+		wr(tcs_base + cmd_base + cmd_step * i + 4, address[i]);
+		wr(tcs_base + cmd_base + cmd_step * i + 8, data[i]);
+	}
+	wr(tcs_base + reg_wait, (1u << count) - 1u);
+	wr(tcs_base + reg_en, (1u << count) - 1u);
+	wr(drv + 0x00, irq_en | irq_bit);
+	wr(tcs_base + reg_ctrl, 1u << 16);
+	wr(tcs_base + reg_ctrl, (1u << 16) | (1u << 24));
+	for (int i = 0; i < 2000 && !done; i++) {
+		done = (rd(drv + 0x04) & irq_bit) != 0;
+		if (!done) {
+			sleep_us(50);
+		}
+	}
+	wr(drv + 0x08, irq_bit);
+	wr(drv + 0x00, irq_en);
+	lck_mtx_unlock(&hakios_rsc_lock);
+	return done;
+}
+
+static bool
+onyx_vrm_set(const char *name, uint32_t mv, bool enable)
+{
+	const struct cmd_db_entry *e = rpmh_resource(name, 0);
+	uint32_t addr = e != NULL ? e->address : 0;
+
+	if (addr == 0) {
+		printf("wifi: RPMh VRM \"%s\" not found in cmd-db\n", name);
+		return false;
+	}
+	if (enable) {
+		uint32_t addrs[3] = { addr + 0x0, addr + 0x8, addr + 0x4 };
+		uint32_t vals[3]  = { mv, 7u, 1u }; /* voltage mV, HPM/NPM mode (7), enable (1) */
+		bool ok = onyx_rpmh_write_v3(addrs, vals, 3);
+		printf("wifi: RPMh VRM \"%s\" (%#x) -> %u mV HPM ON: %s\n", name, addr, mv, ok ? "ok" : "TIMEOUT");
+		return ok;
+	} else {
+		uint32_t addrs[1] = { addr + 0x4 };
+		uint32_t vals[1]  = { 0u };
+		bool ok = onyx_rpmh_write_v3(addrs, vals, 1);
+		printf("wifi: RPMh VRM \"%s\" (%#x) -> OFF: %s\n", name, addr, ok ? "ok" : "TIMEOUT");
+		return ok;
+	}
+}
+
+static void
+onyx_gpio_set(unsigned pin, bool output, bool high)
+{
+	vm_offset_t pa = tlmm_base_phys + 0x1000UL * pin;
+	vm_offset_t pa_aligned = pa & ~(vm_offset_t)(PAGE_SIZE - 1);
+	vm_offset_t off = pa - pa_aligned;
+	vm_offset_t va = ml_io_map(pa_aligned, PAGE_SIZE);
+
+	if (va == 0) {
+		return;
+	}
+	if (output) {
+		wr(va + off + 4, high ? 2u : 0u);
+		wr(va + off + 0, (1u << 9) | (3u << 6)); /* output, 8 mA, no pull, func 0 */
+	} else {
+		wr(va + off + 0, 1u); /* input, pull-down */
+	}
+	settle();
+}
+
+static uint32_t
+onyx_gpio_read(unsigned pin)
+{
+	vm_offset_t pa = tlmm_base_phys + 0x1000UL * pin;
+	vm_offset_t pa_aligned = pa & ~(vm_offset_t)(PAGE_SIZE - 1);
+	vm_offset_t off = pa - pa_aligned;
+	vm_offset_t va = ml_io_map(pa_aligned, PAGE_SIZE);
+
+	return va != 0 ? (rd(va + off + 4) & 1u) : 0u;
+}
+
+static void
+onyx_radio_power(bool on)
+{
+	if (!wifi_is_onyx) {
+		return;
+	}
+	if (on) {
+		if (onyx_radio_powered) {
+			return;
+		}
+		printf("wifi: powering up WCN7750 rails (ldog2/ldog3/smpb3/smpb1/smpb2) and wlan-en-gpio (GPIO35)\n");
+		(void)onyx_vrm_set("ldog2", 1200, true);
+		(void)onyx_vrm_set("ldog3", 1800, true);
+		(void)onyx_vrm_set("smpb3", 980, true);
+		(void)onyx_vrm_set("smpb1", 1900, true);
+		(void)onyx_vrm_set("smpb2", 1320, true);
+		/* Also enable RF clock buffer if present in cmd-db */
+		const struct cmd_db_entry *clk = rpmh_resource("rfclk1", 0);
+		if (clk == NULL) clk = rpmh_resource("rfclkd1", 0);
+		if (clk != NULL && clk->address != 0) {
+			uint32_t ca[1] = { clk->address + 0x4 }, cv[1] = { 1u };
+			bool ok = onyx_rpmh_write_v3(ca, cv, 1);
+			printf("wifi: RPMh clock \"%.8s\" (%#x) ON: %s\n", clk->id, clk->address, ok ? "ok" : "TIMEOUT");
+		}
+		sleep_ms(10);
+		/* Mux gpio80 to function 1 (wcn_sw_ctrl) so WPSS hardware sees SW_CTRL from WCN7750 */
+		{
+			vm_offset_t pa = tlmm_base_phys + 0x1000UL * 80;
+			vm_offset_t pa_a = pa & ~(vm_offset_t)(PAGE_SIZE - 1);
+			vm_offset_t va = ml_io_map(pa_a, PAGE_SIZE);
+			if (va != 0) {
+				wr(va + (pa - pa_a), (1u << 2) | 1u); /* func 1 (wcn_sw_ctrl), pull-down, input */
+				settle();
+			}
+		}
+		onyx_gpio_set(35, true, true); /* wlan-en-gpio HIGH */
+		sleep_ms(50);
+		printf("wifi: WCN7750 powered: gpio35(wlan-en)=%u, gpio80(sw-ctrl/func1)=%u, gpio32(dev-sol)=%u\n",
+		    onyx_gpio_read(35), onyx_gpio_read(80), onyx_gpio_read(32));
+		onyx_radio_powered = true;
+	} else {
+		if (!onyx_radio_powered) {
+			return;
+		}
+		onyx_gpio_set(35, true, false); /* wlan-en-gpio LOW */
+		sleep_ms(5);
+		if (!leaving) {
+			(void)onyx_vrm_set("smpb2", 0, false);
+			(void)onyx_vrm_set("smpb1", 0, false);
+			(void)onyx_vrm_set("smpb3", 0, false);
+			(void)onyx_vrm_set("ldog3", 0, false);
+		}
+		onyx_radio_powered = false;
+	}
+}
+
 static bool
 dsp_shutdown(const char *why)
 {
@@ -1810,6 +2033,7 @@ dsp_shutdown(const char *why)
 	if (ours) {
 		radio_space_off();
 	}
+	onyx_radio_power(false);
 	return true;
 }
 
@@ -1842,14 +2066,16 @@ step_header(void)
 		    "there is nothing to shut down\n", step);
 	}
 
-	announce("hand the image's header to TrustZone to check its signature (image 6), in a page of ours");
+	vm_size_t header_alloc = (vm_size_t)((image.header_size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
+
+	announce("hand the image's header to TrustZone to check its signature (image 6), in memory of ours");
 	/* in memory of ours, page-aligned and in one piece, not touched again and never freed (see hakios.adreno.c) */
-	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (kmem_alloc(kernel_map, &page, header_alloc, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("wifi: %u: no memory\n", step);
 		return false;
 	}
 	memcpy((void *)page, image.header, image.header_size);
-	for (vm_offset_t line = page; line < page + PAGE_SIZE; line += 64) {
+	for (vm_offset_t line = page; line < page + header_alloc; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));       /* TrustZone reads memory, not this processor's cache */
 	}
 	settle();
@@ -1866,6 +2092,7 @@ step_header(void)
 		printf("wifi: %u: TRUSTZONE DOES NOT TAKE THE PLACE: the call returns %d, its answer is %#llx\n", step, result, answer);
 		return false;
 	}
+	pas_inited = true;
 	printf("wifi: %u: TrustZone takes the place: %#x bytes at %#x\n", step, image.size, WPSS_MEMORY);
 	return true;
 }
@@ -2160,22 +2387,33 @@ step_start(void)
 	/* (the boot chain listens for the DSP's GLINK ring and no other: without this an SMP2P ring leaves no trace) */
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_WPSS << 16 | IPCC_SMP2P);
 	bzero(&doorbell, sizeof(doorbell));
+	onyx_radio_power(true);
 	lck_mtx_lock(&dsp_lock);
 	if (!mailbox_send("{class: image, res: load_state, name: wpss, val: on}")) {
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
+	dsp_dead = false;
+	dsp_starting = true;
 	result = scm("to authenticate the Wi-Fi DSP's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_WPSS, 0, 0,
 	    &answer);
 	doorbell.since = started = now_us();
 	image_written = false;                  /* (whatever the answer: the memory is not ours to look at now) */
 	if (result != 0 || answer != 0) {
+		dsp_starting = false;
 		printf("wifi: %u: TRUSTZONE DOES NOT START THE DSP: the call returns %d, its answer is %#llx\n", step, result, answer);
+		if (pas_inited) {
+			uint64_t sd_ans = 0;
+			(void)scm("to release half-started WPSS", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_WPSS, 0, 0, &sd_ans);
+			pas_inited = false;
+		}
 		mailbox_send("{class: image, res: load_state, name: wpss, val: off}");
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
 	dsp_started = true;
+	dsp_starting = false;
+	pas_inited = false;
 	lck_mtx_unlock(&dsp_lock);
 	printf("wifi: %u: TRUSTZONE HAS AUTHENTICATED THE IMAGE AND LET THE WI-FI DSP OUT OF RESET; watching the shared memory "
 	    "and our doorbell for %u s\n", step, wait_seconds);
@@ -2375,6 +2613,8 @@ glink_waiting(void)
 {
 	uint32_t head = smem_word(glink.descriptor + GLINK_THEIR_HEAD), tail = smem_word(glink.descriptor + GLINK_THEIR_TAIL);
 
+	/* W12: ensure payload loads from VM_WIMG_WCOMB SMEM cannot overtake the DSP's head update. */
+	__asm__ volatile ("dmb ld" ::: "memory");
 	if (head >= glink.theirs_size || tail >= glink.theirs_size) {
 		return 0;
 	}
@@ -2711,8 +2951,12 @@ glink_send(const void *data, uint32_t length)
 		return EMSGSIZE;
 	}
 	for (unsigned waited = 0;; waited++) {
+		if (dsp_dead) {
+			lck_mtx_unlock(&glink_lock);
+			return ENOTCONN;
+		}
 		glink_pump();
-		if (!glink.up || !glink.open || glink.broken) {
+		if (!glink.up || !glink.open || glink.broken || dsp_dead) {
 			lck_mtx_unlock(&glink_lock);
 			return ENOTCONN;
 		}
@@ -3123,8 +3367,10 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
 				gave_up = true;
+				dsp_dead = true;
 				printf("wifi: link: THE WI-FI DSP SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
 				show_crash_reason();
+				hakios_lx_stop();
 			}
 		}
 		for (;;) {
@@ -3592,8 +3838,10 @@ static struct block apps_smmu = { "apps smmu", 0x15000000, 0x2000 };
 #define SMMU_IDR1               0x024           /* bit 31: 64K pages, [30:28] log2(pages)-1, [7:0] translation contexts */
 #define SMMU_SMR(n)             (0x800 + 4 * (n))       /* bit 31 valid, [30:16] mask, [14:0] stream */
 #define SMMU_S2CR(n)            (0xc00 + 4 * (n))       /* [17:16] 0 translate 1 bypass 2 fault, [7:0] context */
-#define RADIO_STREAM            0x1c00
-#define RADIO_STREAM_MASK       0x0001
+static uint32_t radio_stream = 0x1c00u;         /* 0x1400 on onyx/sm8735 */
+static uint32_t radio_stream_mask = 0x0001u;
+#define RADIO_STREAM            radio_stream
+#define RADIO_STREAM_MASK       radio_stream_mask
 
 static void
 smmu_look(void)
@@ -3656,7 +3904,8 @@ smmu_look(void)
  * everything read back as written (but two bits that the SMMU does not keep), and the radio
  * then read and wrote the memory it was shown without a fault.
  */
-#define RADIO_ADDRESSES         0xa0000000ull
+static uint64_t radio_addresses_base = 0xa0000000ull;
+#define RADIO_ADDRESSES         radio_addresses_base
 #define RADIO_ADDRESSES_SIZE    0x10000000u
 #define RADIO_TABLES            32              /* of 4K: the root, one of the second level, and 2 MB of addresses each other */
 #define RADIO_PTE               (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11) /* a page; for requests of either
@@ -3670,8 +3919,10 @@ smmu_look(void)
  * tree's node for it, a register of the GIC that raises the SPI whose number is written; the
  * node's interrupts are SPI 768..799, so vector v is the GIC's number 800 + v.
  */
-#define RADIO_MSI_REGISTER      0x17a10040ull
-#define RADIO_FIRST_SPI         768u
+static uint64_t radio_msi_register = 0x17a10040ull;  /* 0x17110040 on onyx/sm8735 */
+static uint32_t radio_first_spi = 768u;
+#define RADIO_MSI_REGISTER      radio_msi_register
+#define RADIO_FIRST_SPI         radio_first_spi
 #define PTE_ADDRESS             0x0000fffffffff000ull
 #define SMMU_SGFSR              0x048           /* what the SMMU as a whole has refused ... */
 #define SMMU_SGFSYNR0           0x050
@@ -4021,9 +4272,11 @@ radio_space_try(void)
 bool
 hakios_wifi_dsp_is_up(void)
 {
-	printf("wifi: %u: the driver asks for the firmware's processor: it %s\n", step, dsp_started && glink.open ? "has been up "
-	    "since step 11, with the link of step 13" : "IS NOT UP");
-	return dsp_started && glink.open;
+	bool up = dsp_started && glink.open && !dsp_dead;
+
+	printf("wifi: %u: the driver asks for the firmware's processor: it %s\n", step, up ? "has been up "
+	    "since step 11, with the link of step 13" : (dsp_dead ? "HAS CRASHED (err-fatal)" : "IS NOT UP"));
+	return up;
 }
 
 /*
@@ -4036,14 +4289,38 @@ hakios_wifi_dsp_is_up(void)
 const uint8_t *
 hakios_wifi_driver_file(const char *name, uint64_t *size)
 {
-	static const char *const files[][2] = { { "board.bin", "bd_m20gl.elf" }, { "regdb.bin", "regdb_xiaomi.bin" } };
+	static const char *const board_names[] = { "board.bin", "bdwlan.elf", "bd_m20gl.elf" };
+	static const char *const regdb_names[] = { "regdb.bin", "regdb_xiaomi.bin" };
 	const char *last = strrchr(name, '/');
+	const uint8_t *data;
 
 	last = last == NULL ? name : last + 1;
-	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
-		if (strcmp(last, files[i][0]) == 0) {
-			return image_file(files[i][1], size);
+	if (strcmp(last, "board.bin") == 0) {
+		for (unsigned i = 0; i < sizeof(board_names) / sizeof(board_names[0]); i++) {
+			if ((data = hakios_image_file("fw", board_names[i], size, NULL)) != NULL) {
+				return data;
+			}
 		}
+		return NULL;
+	}
+	if (strcmp(last, "regdb.bin") == 0) {
+		for (unsigned i = 0; i < sizeof(regdb_names) / sizeof(regdb_names[0]); i++) {
+			if ((data = hakios_image_file("fw", regdb_names[i], size, NULL)) != NULL) {
+				return data;
+			}
+		}
+		return NULL;
+	}
+	if (strcmp(last, "m3.bin") == 0) {
+		data = hakios_image_file("fw", "m3.bin", size, NULL);
+		return data != NULL ? data : hakios_image_file("fw", "phy_ucode.elf", size, NULL);
+	}
+	if (strcmp(last, "aux_ucode.bin") == 0) {
+		data = hakios_image_file("fw", "aux_ucode.bin", size, NULL);
+		return data != NULL ? data : hakios_image_file("fw", "aux_ucode.elf", size, NULL);
+	}
+	if (strcmp(last, "board-2.bin") == 0 || strcmp(last, "amss.bin") == 0 || strcmp(last, "qdss_trace_config_perf_v1.cfg") == 0) {
+		return hakios_image_file("fw", last, size, NULL);
 	}
 	return NULL;
 }
@@ -4153,6 +4430,7 @@ static bool(*const steps[])(void) = {
 void
 hakios_wifi_stop(void)
 {
+	stop_wanted = true;
 	/* (a radio that is still on its way up is let get there first, or fail: half a minute at the most) */
 	for (unsigned ms = 0; whole_runs && ms < 40000; ms += 10) {
 		sleep_ms(10);
@@ -4182,7 +4460,7 @@ void
 hakios_wifi_quiesce(void)
 {
 	hakios_apple80211_summary();           /* (also when the run is ended from the phone: five fingers) */
-	if (!dsp_started || dirty) {
+	if ((!dsp_started && !dsp_starting) || dirty) {
 		return;
 	}
 	leaving = true;
@@ -4205,6 +4483,10 @@ steps_over(uint32_t done)
 		printf("wifi: THE DSP STAYS ON while the system runs (wifi_keep)%s\n", link_runs ? ", and the link with it" : "");
 	} else if (dsp_started) {
 		dsp_shutdown("the steps are over");
+	} else if (pas_inited) {
+		uint64_t sd_ans = 0;
+		(void)scm("to clean up half-started WPSS", SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, PAS_WPSS, 0, 0, &sd_ans);
+		pas_inited = false;
 	}
 	if (!dsp_started) {
 		radio_space_off();              /* (if the DSP could not be shut down in order: all the same) */
@@ -4279,7 +4561,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		whole_runs = false;
 		thread_terminate(current_thread());
 	}
-	for (unsigned i = 0; i < sizeof(needed) && failed == 0; i++) {
+	for (unsigned i = 0; i < sizeof(needed) && failed == 0 && !stop_wanted; i++) {
 		step = needed[i];
 		if (step == 15) {
 			tell("wifi: the radio's DSP is up and linked, %llu ms in; now the driver\n", (now_us() - began) / 1000);
@@ -4310,6 +4592,79 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
  * Called while the system starts, before there is a root file system. With wifi_step=N the start
  * waits until the steps are over (see hakios_adreno_init()); with wifi=1 it does not.
  */
+static void
+wifi_soc_args(void)
+{
+	uint64_t v64 = 0;
+	uint32_t v32 = 0;
+
+	if (PE_parse_boot_argn("soc_smem", &v64, sizeof(v64)) && v64 != 0) {
+		smem_phys = (vm_offset_t)v64;
+	}
+	if (PE_parse_boot_argn("soc_cmd_db", &v64, sizeof(v64)) && v64 != 0) {
+		cmd_db_phys = (vm_offset_t)v64;
+	}
+	if (PE_parse_boot_argn("soc_aoss", &v64, sizeof(v64)) && v64 != 0) {
+		aoss.phys = (vm_offset_t)v64;
+	}
+	if (PE_parse_boot_argn("soc_ipcc", &v64, sizeof(v64)) && v64 != 0) {
+		ipcc.phys = (vm_offset_t)v64;
+	}
+	if (PE_parse_boot_argn("soc_rsc", &v64, sizeof(v64)) && v64 != 0) {
+		rsc.phys = (vm_offset_t)v64;
+	}
+	if (PE_parse_boot_argn("soc_smem_lock", &v64, sizeof(v64)) && v64 != 0) {
+		smem_lock.phys = (vm_offset_t)v64;
+	}
+	if (PE_parse_boot_argn("soc_apps_smmu", &v64, sizeof(v64)) && v64 != 0) {
+		apps_smmu.phys = (vm_offset_t)v64;
+	}
+	if (PE_parse_boot_argn("soc_spmi_core", &v64, sizeof(v64)) && v64 != 0) {
+		arb_core.phys = (vm_offset_t)v64;
+	}
+	if (PE_parse_boot_argn("soc_wpss_mem", &v32, sizeof(v32)) && v32 != 0) {
+		wpss_memory = v32;
+		if (v32 == 0x97000000u) {
+			wifi_is_onyx = true;
+		}
+	}
+	if (PE_parse_boot_argn("soc_wpss_size", &v32, sizeof(v32)) && v32 != 0) {
+		wpss_memory_size = v32;
+	}
+	if (PE_parse_boot_argn("soc_wifi_sid", &v32, sizeof(v32)) && v32 != 0) {
+		radio_stream = v32;
+	}
+	if (PE_parse_boot_argn("soc_wifi_sid_mask", &v32, sizeof(v32))) {
+		radio_stream_mask = v32;
+	}
+	if (PE_parse_boot_argn("soc_wifi_msi", &v64, sizeof(v64)) && v64 != 0) {
+		radio_msi_register = v64;
+	}
+	if (PE_parse_boot_argn("soc_wifi_spi", &v32, sizeof(v32)) && v32 != 0) {
+		radio_first_spi = v32;
+	}
+	/* If running on onyx (buttons_board=onyx) and no explicit soc_wpss_mem was passed, apply SM8735 defaults. */
+	char board[32] = "";
+	if (!wifi_is_onyx && PE_parse_boot_argn("buttons_board", board, sizeof(board)) && strcmp(board, "onyx") == 0) {
+		wifi_is_onyx = true;
+		if (smem_phys == 0x80900000UL) smem_phys = 0x81d00000UL;
+		if (cmd_db_phys == 0x80860000UL) cmd_db_phys = 0x81c60000UL;
+		if (ipcc.phys == 0x00408000UL) ipcc.phys = 0x00406000UL;
+		if (rsc.phys == 0x18220000UL) rsc.phys = 0x17a20000UL;
+		if (arb_core.phys == 0x0c440000UL) arb_core.phys = 0x0c400000UL;
+		if (wpss_memory == 0x9ae00000u) wpss_memory = 0x97000000u;
+		if (radio_stream == 0x1c00u) radio_stream = 0x1400u;
+		if (radio_msi_register == 0x17a10040ull) radio_msi_register = 0x17110040ull;
+		radio_addresses_base = 0xb0000000ull;
+	}
+	if (wifi_is_onyx) {
+		printf("wifi: SM8735/onyx profile: smem=%#lx cmd_db=%#lx ipcc=%#lx rsc=%#lx wpss=%#x+%#x sid=%#x/%#x msi=%#llx spi=%u\n",
+		    (unsigned long)smem_phys, (unsigned long)cmd_db_phys, (unsigned long)ipcc.phys, (unsigned long)rsc.phys,
+		    wpss_memory, wpss_memory_size, radio_stream, radio_stream_mask, (unsigned long long)radio_msi_register,
+		    radio_first_spi);
+	}
+}
+
 void
 hakios_wifi_init(void)
 {
@@ -4336,6 +4691,7 @@ hakios_wifi_init(void)
 		}
 		return;
 	}
+	wifi_soc_args();
 	hakios_qmi_set_transport(&qrtr_ops);
 	if (last_step == 0) {
 		if (image_file("wpss.mdt", &size) == NULL) {
@@ -4442,3 +4798,32 @@ hakios_wifi_init(void)
  *     engines and the rings of the data path. Those can be looked at in turn as well, at the
  *     price of a thread that never sleeps while the link is up.
  */
+
+
+void
+hakios_wifi_diag(void)
+{
+	struct smp2p words;
+	uint32_t smp = 0, fsr = 0, sgfsr = 0;
+	uint64_t far = 0;
+	char text[81];
+	uint32_t size = 0, at;
+
+	if (dsp_words(&words)) {
+		int idx = smp2p_entry(&words, "slave-kernel");
+		if (idx >= 0) smp = words.entry[idx].value;
+	}
+	if (radio_space.on) {
+		fsr = rd(apps_smmu_context.base + SMMU_CB_FSR);
+		sgfsr = rd(apps_smmu.base + SMMU_SGFSR);
+		far = (uint64_t)rd(apps_smmu_context.base + SMMU_CB_FAR + 4) << 32 |
+		      rd(apps_smmu_context.base + SMMU_CB_FAR);
+	}
+	bzero(text, sizeof(text));
+	at = smem_item(ITEM_CRASH_REASON, &size);
+	if (at != 0 && size != 0) {
+		smem_peek(at, text, size < sizeof(text) - 1 ? size : sizeof(text) - 1);
+	}
+	hakios_wifi_tell("wifi: diag: smp2p=%#x (fatal=%u) smmu_fsr=%#x sgfsr=%#x far=%#llx crash=\"%s\"\n",
+	    smp, (smp & DSP_FATAL) != 0, fsr, sgfsr, (unsigned long long)far, text);
+}

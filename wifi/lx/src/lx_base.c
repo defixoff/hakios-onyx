@@ -247,6 +247,8 @@ static struct {
 	unsigned long when;
 } later[16];
 
+static struct timer_list *running_timer;
+
 static void
 ticker(void *argument)
 {
@@ -273,10 +275,19 @@ ticker(void *argument)
 				later[i].work = NULL;
 			}
 		}
+		if (due != NULL) {
+			running_timer = due;
+		}
 		lx_os_unlock();
 		/* (a timer that a part of the driver not built yet would have given its function has none) */
-		if (due != NULL && due->function_415 != NULL) {
-			due->function_415(due);
+		if (due != NULL) {
+			if (due->function_415 != NULL) {
+				due->function_415(due);
+			}
+			lx_os_lock();
+			running_timer = NULL;
+			lx_os_wakeup(&running_timer);
+			lx_os_unlock();
 		}
 		if (work != NULL) {
 			linux_queue_work_on(0, queue, &work->work);
@@ -339,7 +350,6 @@ linux_cancel_delayed_work(struct delayed_work *dwork)
 	return (waited);
 }
 
-/* (A timer's function that is running on the ticker's thread at this moment is not waited for.) */
 int
 timer_delete_sync(struct timer_list *timer)
 {
@@ -351,6 +361,9 @@ timer_delete_sync(struct timer_list *timer)
 			armed[i] = NULL;
 			was = 1;
 		}
+	}
+	while (running_timer == timer) {
+		lx_os_sleep(&running_timer, 1000000ull);
 	}
 	lx_os_unlock();
 	return (was);
@@ -709,11 +722,30 @@ linux_work_fn(void *context, int pending)
 /* kmalloc(): the size goes in front, because kfree() is not told it. */
 static volatile long allocations, allocated;	/* pieces out now, and their bytes: for lx_memory_say() */
 
+static void *ring_pool_alloc(size_t size, uint32_t align, uint32_t *out_size);
+static bool ring_pool_try_free(const void *memory, uint32_t size);
+
 void *
 lkpi_kmalloc(size_t size, gfp_t flags)
 {
-	size_t *block = lx_os_alloc(size + 16);
+	size_t *block = NULL;
+	uint32_t rsize = 0;
 
+	/*
+	 * ath12k allocates REO reorder queue descriptors (reoq_buf) and similar DMA
+	 * structures via kzalloc(..., GFP_ATOMIC) and then passes them to dma_map_single().
+	 * Serve 128B..32KB allocations from the radio-reachable DMA ring pool when ready.
+	 */
+	if ((flags & GFP_ATOMIC) == GFP_ATOMIC && !(flags & GFP_KERNEL) && size >= 128 && size <= 4096) {
+		block = ring_pool_alloc(size + 16, 64, &rsize);
+		if (block != NULL) {
+			block[0] = rsize;
+			__sync_fetch_and_add(&allocations, 1);
+			__sync_fetch_and_add(&allocated, (long)rsize);
+			return (block + 2);
+		}
+	}
+	block = lx_os_alloc(size + 16);
 	if (block == NULL) {
 		return (NULL);
 	}
@@ -729,9 +761,13 @@ lkpi_kfree(const void *memory)
 	size_t *block = (size_t *)(uintptr_t)memory - 2;
 
 	if (memory != NULL) {
+		size_t sz = block[0];
 		__sync_fetch_and_sub(&allocations, 1);
-		__sync_fetch_and_sub(&allocated, (long)block[0]);
-		lx_os_free(block, block[0]);
+		__sync_fetch_and_sub(&allocated, (long)sz);
+		if (ring_pool_try_free(block, (uint32_t)sz)) {
+			return;
+		}
+		lx_os_free(block, sz);
 	}
 }
 
@@ -755,15 +791,21 @@ iounmap(void *address)
  * or the other way round. The first part of it is handed out for good, a stretch at a time
  * (rings); the rest is slots of one size, taken and given back (buffers).
  */
-#define POOL_SIZE	(44u << 20)
-#define POOL_RINGS	(12u << 20)		/* (the data path's rings and link descriptors come to about 6 MB) */
+#define POOL_SIZE	(48u << 20)
+#define POOL_RINGS	(16u << 20)		/* (the data path's rings and link descriptors come to about 6 MB) */
 #define POOL_SLOT	4096u
 #define POOL_SLOTS	((POOL_SIZE - POOL_RINGS) / POOL_SLOT)
+
+#define POOL_RING_EXTENTS 512u
 
 static struct {
 	uint8_t *memory;
 	unsigned long long address;		/* the radio's, of the first byte */
 	uint32_t rings_used;
+	struct {
+		uint32_t offset, size;
+	} ring_free[POOL_RING_EXTENTS];
+	uint32_t ring_free_count;
 	uint32_t free_slots[POOL_SLOTS], free_count;
 } pool;
 
@@ -791,37 +833,156 @@ in_pool(const void *memory, size_t size)
 	return ((const uint8_t *)memory >= pool.memory && (const uint8_t *)memory + size <= pool.memory + POOL_SIZE);
 }
 
+static void
+ring_pool_free_locked(uint32_t offset, uint32_t size)
+{
+	if (size == 0 || offset >= POOL_RINGS || size > POOL_RINGS - offset) {
+		return;
+	}
+	/* Reclaim directly into bump watermark if adjacent to the top. */
+	if (offset + size == pool.rings_used) {
+		pool.rings_used = offset;
+		for (;;) {
+			bool shrunk = false;
+			for (uint32_t i = 0; i < pool.ring_free_count; i++) {
+				if (pool.ring_free[i].offset + pool.ring_free[i].size == pool.rings_used) {
+					pool.rings_used = pool.ring_free[i].offset;
+					pool.ring_free[i] = pool.ring_free[--pool.ring_free_count];
+					shrunk = true;
+					break;
+				}
+			}
+			if (!shrunk) {
+				break;
+			}
+		}
+		return;
+	}
+	/* Coalesce with any adjacent free extent(s). */
+	for (uint32_t i = 0; i < pool.ring_free_count; ) {
+		if (pool.ring_free[i].offset + pool.ring_free[i].size == offset) {
+			offset = pool.ring_free[i].offset;
+			size += pool.ring_free[i].size;
+			pool.ring_free[i] = pool.ring_free[--pool.ring_free_count];
+		} else if (offset + size == pool.ring_free[i].offset) {
+			size += pool.ring_free[i].size;
+			pool.ring_free[i] = pool.ring_free[--pool.ring_free_count];
+		} else {
+			i++;
+		}
+	}
+	if (offset + size == pool.rings_used) {
+		pool.rings_used = offset;
+		return;
+	}
+	if (pool.ring_free_count < POOL_RING_EXTENTS) {
+		pool.ring_free[pool.ring_free_count].offset = offset;
+		pool.ring_free[pool.ring_free_count].size = size;
+		pool.ring_free_count++;
+	}
+}
+
+static void *
+ring_pool_alloc(size_t size, uint32_t align, uint32_t *out_size)
+{
+	uint32_t at = 0, need;
+	bool found = false;
+
+	if (size == 0 || size > POOL_RINGS) {
+		return (NULL);
+	}
+	need = (uint32_t)roundup2(size, align);
+	lx_os_lock();
+	if (pool.memory == NULL) {
+		lx_os_unlock();
+		return (NULL);
+	}
+	int best = -1;
+	for (uint32_t i = 0; i < pool.ring_free_count; i++) {
+		if (pool.ring_free[i].size >= need &&
+		    (pool.ring_free[i].offset & (align - 1)) == 0 &&
+		    (best < 0 || pool.ring_free[i].size < pool.ring_free[best].size)) {
+			best = (int)i;
+		}
+	}
+	if (best >= 0) {
+		at = pool.ring_free[best].offset;
+		if (pool.ring_free[best].size == need) {
+			pool.ring_free[best] = pool.ring_free[--pool.ring_free_count];
+		} else {
+			pool.ring_free[best].offset += need;
+			pool.ring_free[best].size -= need;
+		}
+		found = true;
+	} else {
+		uint32_t aligned_used = (uint32_t)roundup2(pool.rings_used, align);
+		if (aligned_used <= POOL_RINGS && need <= POOL_RINGS - aligned_used) {
+			if (aligned_used > pool.rings_used) {
+				ring_pool_free_locked(pool.rings_used, aligned_used - pool.rings_used);
+			}
+			at = aligned_used;
+			pool.rings_used = aligned_used + need;
+			found = true;
+		}
+	}
+	lx_os_unlock();
+	if (!found) {
+		return (NULL);
+	}
+	memset(pool.memory + at, 0, need);
+	if (out_size != NULL) {
+		*out_size = need;
+	}
+	return (pool.memory + at);
+}
+
+static bool
+ring_pool_try_free(const void *memory, uint32_t size)
+{
+	if (pool.memory == NULL || !in_pool(memory, 1)) {
+		return (false);
+	}
+	uintptr_t offset = (const uint8_t *)memory - pool.memory;
+	if (offset < POOL_RINGS) {
+		lx_os_lock();
+		ring_pool_free_locked((uint32_t)offset, size);
+		lx_os_unlock();
+		return (true);
+	}
+	return (false);
+}
+
 void *
 linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t flag)
 {
-	uint32_t at;
-
-	size = roundup2(size, 64);
-	lx_os_lock();
-	at = pool.rings_used;
-	if (pool.memory == NULL || at + size > POOL_RINGS) {
-		lx_os_unlock();
-		printf("lx: no room for %zu more bytes of rings\n", size);
+	void *mem = ring_pool_alloc(size, 4096, NULL);
+	if (mem == NULL) {
+		printf("lx: no room in the radio\x27s memory for a %zu-byte ring (used %u of %u)\n", size, pool.rings_used, POOL_RINGS);
 		return (NULL);
 	}
-	pool.rings_used += size;
-	lx_os_unlock();
-	bzero(pool.memory + at, size);
-	*dma_handle = pool.address + at;
-	return (pool.memory + at);
+	if (dma_handle != NULL) {
+		*dma_handle = pool.address + ((uint8_t *)mem - pool.memory);
+	}
+	return (mem);
 }
 
 void
 kmem_free(void *address, vm_size_t size)
 {
-	/* (dma_free_coherent() ends here: rings are not given back) */
+	if (address == NULL || size == 0 || pool.memory == NULL) {
+		return;
+	}
+	uint8_t *ptr = (uint8_t *)address;
+	if (ptr < pool.memory || ptr >= pool.memory + POOL_RINGS) {
+		return;
+	}
+	uint32_t offset = (uint32_t)(ptr - pool.memory);
+	uint32_t rounded = (uint32_t)roundup2(size, 4096);
+	lx_os_lock();
+	ring_pool_free_locked(offset, rounded);
+	lx_os_unlock();
 }
 
-/*
- * Linux's memory for a device that need not be coherent: the same piece. (The data path takes a
- * few kilobytes of it for every traffic class of a station it meets, and gives them back when
- * the station goes: here they stay taken, like the rings.)
- */
 void *
 dma_alloc_noncoherent(struct device *dev, size_t size, dma_addr_t *handle, enum dma_data_direction direction, gfp_t gfp)
 {
@@ -831,6 +992,7 @@ dma_alloc_noncoherent(struct device *dev, size_t size, dma_addr_t *handle, enum 
 void
 dma_free_noncoherent(struct device *dev, size_t size, void *memory, dma_addr_t handle, enum dma_data_direction direction)
 {
+	kmem_free(memory, size);
 }
 
 /*

@@ -481,11 +481,18 @@ fi
 # ... and the image of the Wi-Fi DSP, from /vendor/firmware_mnt/image of the same Android into ../fw-wifi
 # (drivers/wifi/hakios.wifi.c; 7.6 MB), with what the radio's firmware is sent once it runs: this phone's
 # board data and the regulatory database (image/qca6750 there; 60 and 24 KB)
-if [ -f ../fw-wifi/wpss.mdt ]; then
+if [ -f ../fw-wifi/wpss.mdt ] || [ -f ../fw-wifi/wcn7750/wpss.mdt ]; then
 	mkdir -p root/fw
-	install -m 0644 ../fw-wifi/wpss.mdt ../fw-wifi/wpss.b0[2-9] root/fw/
-	for f in bd_m20gl.elf regdb_xiaomi.bin; do
-		[ -f ../fw-wifi/qca6750/$f ] && install -m 0644 ../fw-wifi/qca6750/$f root/fw/
+	WIFI_MDT_DIR=../fw-wifi
+	[ -f ../fw-wifi/wcn7750/wpss.mdt ] && WIFI_MDT_DIR=../fw-wifi/wcn7750
+	install -m 0644 "$WIFI_MDT_DIR"/wpss.mdt root/fw/
+	for f in "$WIFI_MDT_DIR"/wpss.b*; do
+		[ -f "$f" ] && install -m 0644 "$f" root/fw/
+	done
+	for f in board.bin board-2.bin bdwlan.elf bd_m20gl.elf regdb.bin regdb_xiaomi.bin amss.bin m3.bin phy_ucode.elf aux_ucode.elf qdss_trace_config_perf_v1.cfg; do
+		for d in ../fw-wifi ../fw-wifi/wcn7750 ../fw-wifi/qca6750; do
+			[ -f "$d/$f" ] && install -m 0644 "$d/$f" root/fw/ && break
+		done
 	done
 	# the network the radio is to join: its name on the first line, its passphrase on the second. Yours, and
 	# so not in the repository; it goes where the firmware goes and the kernel reads it there (wifi_join=1)

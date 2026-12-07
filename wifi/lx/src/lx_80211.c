@@ -108,6 +108,9 @@ struct lx_radio {
 	struct lx_wpa wpa;
 	volatile int handshake;			/* the last thing lx_wpa_message() said */
 	const char *handshake_why;
+	volatile bool assoc_ready;		/* bss_changed(ASSOC) + conf_tx finished: data TX safe */
+	uint8_t pending_eapol[14 + LX_WPA_REPLY_MOST];
+	unsigned pending_eapol_len;
 	struct work_struct group_work;		/* a new group key, later on */
 	/* block ack: the access point's requests to send us frames in aggregates, by traffic class (TID) */
 	struct work_struct ba_work;
@@ -128,6 +131,7 @@ struct lx_radio {
 	int last_error;
 	unsigned sent, sent_lost, received, received_group, eapol, rekeys;
 	unsigned long long joined_at;		/* nanoseconds */
+	volatile bool leaving;			/* W9: station_leave() in progress */
 };
 
 static struct lx_radio *the_radio;
@@ -160,6 +164,10 @@ linuxkpi_ieee80211_alloc_hw(size_t private, const struct ieee80211_ops *ops)
 	radio->hw.wiphy = wiphy;
 	radio->hw.priv = (uint8_t *)radio + ours;
 	radio->work = alloc_ordered_workqueue("wifi-80211", 0);
+	wiphy->rts_threshold = (uint32_t)-1;
+	wiphy->frag_threshold = (uint32_t)-1;
+	wiphy->retry_short = 7;
+	wiphy->retry_long = 4;
 	mutex_init(&wiphy->mtx);
 	return (&radio->hw);
 }
@@ -192,6 +200,13 @@ linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 		if (hw->wiphy->bands[band] != NULL) {
 			snprintf(bands + strlen(bands), sizeof(bands) - strlen(bands), " %d in band %u,", hw->wiphy->bands[band]->n_channels,
 			    band);
+		}
+	}
+	if (is_zero_ether_addr(hw->wiphy->perm_addr)) {
+		if (!lx_os_radio_address(hw->wiphy->perm_addr)) {
+			hw->wiphy->perm_addr[0] = 0x02; hw->wiphy->perm_addr[1] = 0x77;
+			hw->wiphy->perm_addr[2] = 0x50; hw->wiphy->perm_addr[3] = 0x11;
+			hw->wiphy->perm_addr[4] = 0x22; hw->wiphy->perm_addr[5] = 0x33;
 		}
 	}
 	printf("lx: the driver registers a radio: channels:%s (0: 2.4 GHz, 1: 5 GHz, 3: 6 GHz); %s; up to %d names and %u "
@@ -732,20 +747,99 @@ management(struct lx_radio *radio, uint8_t *frame, unsigned kind)
 	return (frame + 24);
 }
 
-/* An Ethernet frame, through the driver's data path: the firmware makes 802.11 of it, and ciphers it once there is a key. */
+/* An Ethernet frame, through the driver's data path: HW Ethernet encap if offloaded, else 802.11 Native Wi-Fi + LLC/SNAP. */
 static bool
 ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 {
 	struct sk_buff *skb;
 	uint8_t *bytes;
 
-	if (radio->vif == NULL || radio->sta == NULL || (skb = frame_new(radio, length, &bytes)) == NULL) {
+	if (radio->vif == NULL || radio->sta == NULL || length < 14) {
 		radio->sent_lost++;
 		return (false);
 	}
-	memcpy(bytes, frame, length);
-	IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
-	IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
+	if (radio->vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED) {
+		if ((skb = frame_new(radio, length, &bytes)) == NULL) {
+			radio->sent_lost++;
+			return (false);
+		}
+		memcpy(bytes, frame, length);
+		IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
+		IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
+	} else {
+		uint16_t ethertype = ((uint16_t)frame[12] << 8) | frame[13];
+		bool qos = radio->sta->wme;
+		unsigned hdr_len = qos ? 26 : 24;
+		unsigned llc_len = ethertype >= 0x0600 ? 8 : 0;
+		unsigned payload_len = length - 14;
+
+		if ((skb = frame_new(radio, hdr_len + llc_len + payload_len, &bytes)) == NULL) {
+			radio->sent_lost++;
+			return (false);
+		}
+		bzero(bytes, hdr_len);
+		bytes[0] = qos ? 0x88 : 0x08;
+		bytes[1] = radio->pairwise_key != NULL ? 0x41 : 0x01;
+		memcpy(bytes + 4, radio->target.address, ETH_ALEN);
+		memcpy(bytes + 10, frame + 6, ETH_ALEN);
+		memcpy(bytes + 16, frame + 0, ETH_ALEN);
+		if (llc_len != 0) {
+			bytes[hdr_len + 0] = 0xaa;
+			bytes[hdr_len + 1] = 0xaa;
+			bytes[hdr_len + 2] = 0x03;
+			bytes[hdr_len + 3] = 0x00;
+			bytes[hdr_len + 4] = 0x00;
+			bytes[hdr_len + 5] = 0x00;
+			bytes[hdr_len + 6] = frame[12];
+			bytes[hdr_len + 7] = frame[13];
+		}
+		memcpy(bytes + hdr_len + llc_len, frame + 14, payload_len);
+		skb->protocol = htons(ethertype);
+		IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
+	}
+	radio->sent++;
+	frame_send(radio, skb);
+	return (true);
+}
+
+/*
+ * EAPOL frames in HW encap offload mode: Linux mac80211 sends EAPOL as an 802.11 Native Wi-Fi
+ * data frame (24B header + 8B LLC/SNAP + EAPOL payload) with skb->protocol == htons(ETH_P_PAE)
+ * and WITHOUT IEEE80211_TX_CTL_HW_80211_ENCAP, so ath12k wraps it in an ext desc + HTT metadata
+ * with TO_FW flag (otherwise WCN7750 firmware drops Ethernet-encap EAPOL on unauthorized peers).
+ */
+static bool
+eapol_send(struct lx_radio *radio, const uint8_t *eth_frame, unsigned eth_len)
+{
+	struct sk_buff *skb;
+	uint8_t *bytes;
+	unsigned eapol_len;
+	bool protected_frame;
+
+	if (eth_len <= 14 || radio->vif == NULL || radio->sta == NULL) {
+		radio->sent_lost++;
+		return (false);
+	}
+	eapol_len = eth_len - 14;
+	skb = frame_new(radio, 24 + 8 + eapol_len, &bytes);
+	if (skb == NULL) {
+		radio->sent_lost++;
+		return (false);
+	}
+	protected_frame = (radio->joined && radio->pairwise_key != NULL);
+	bzero(bytes, 24);
+	bytes[0] = 0x08;				/* Data frame */
+	bytes[1] = protected_frame ? 0x41 : 0x01;	/* ToDS=1 (+ Protected if post-join rekey) */
+	memcpy(bytes + 4, radio->target.address, ETH_ALEN);	/* Addr1: BSSID */
+	memcpy(bytes + 10, radio->vif->addr, ETH_ALEN);		/* Addr2: SA */
+	memcpy(bytes + 16, radio->target.address, ETH_ALEN);	/* Addr3: DA (BSSID) */
+	/* LLC/SNAP for 0x888e (EAPOL) */
+	bytes[24] = 0xaa; bytes[25] = 0xaa; bytes[26] = 0x03;
+	bytes[27] = 0x00; bytes[28] = 0x00; bytes[29] = 0x00;
+	bytes[30] = 0x88; bytes[31] = 0x8e;
+	memcpy(bytes + 32, eth_frame + 14, eapol_len);
+	skb->protocol = htons(ETH_P_PAE);
+	IEEE80211_SKB_CB(skb)->control.hw_key = protected_frame ? radio->pairwise_key : NULL;
 	radio->sent++;
 	frame_send(radio, skb);
 	return (true);
@@ -759,14 +853,21 @@ ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
  * there, the cipher's 8 bytes; then 8 bytes of LLC and SNAP whose last two are the type.
  */
 static bool
-to_ethernet(struct sk_buff *skb, bool cipher_header_gone)
+to_ethernet(struct sk_buff *skb, bool cipher_header_gone, bool *protected_out)
 {
 	const uint8_t *f = skb->data;
-	unsigned control = f[0] | f[1] << 8, header = 24;
+	unsigned control, header = 24;
 	uint8_t to[ETH_ALEN], from[ETH_ALEN], type[2], *e;
 
-	if ((control & 0x000c) != 0x0008 || skb->len < 32) {
+	if (skb->len < 32) {
 		return (false);
+	}
+	control = f[0] | f[1] << 8;
+	if ((control & 0x000c) != 0x0008) {
+		return (false);
+	}
+	if (protected_out != NULL) {
+		*protected_out = (control & 0x4000) != 0;
 	}
 	memcpy(to, control & 0x0100 ? f + 16 : f + 4, ETH_ALEN);
 	memcpy(from, (control & 0x0300) == 0x0300 ? f + 24 : control & 0x0200 ? f + 16 : f + 10, ETH_ALEN);
@@ -795,18 +896,30 @@ handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	int said;
 
 	radio->eapol++;
-	if (radio->sta == NULL || memcmp(frame + 6, radio->target.address, ETH_ALEN) != 0) {
+	if (radio->leaving || radio->sta == NULL || memcmp(frame + 6, radio->target.address, ETH_ALEN) != 0) {
 		return;
 	}
 	said = lx_wpa_message(&radio->wpa, frame + 14, length - 14, reply + 14, &reply_length, &why);
 	if (reply_length != 0) {
+		bool send_now;
 		memcpy(reply, radio->target.address, ETH_ALEN);
 		memcpy(reply + 6, radio->vif->addr, ETH_ALEN);
 		reply[12] = 0x88;
 		reply[13] = 0x8e;
-		ethernet_send(radio, reply, 14 + reply_length);
+		lx_os_lock();
+		send_now = radio->assoc_ready;
+		if (!send_now) {
+			memcpy(radio->pending_eapol, reply, 14 + reply_length);
+			radio->pending_eapol_len = 14 + reply_length;
+		}
+		lx_os_unlock();
+		if (send_now) {
+			eapol_send(radio, reply, 14 + reply_length);
+		} else {
+			lx_tell("lx: deferred EAPOL reply (%u bytes) until vdev is up\n", 14 + reply_length);
+		}
 	}
-	printf("lx: the handshake: a message of %u bytes from the access point: %s%s\n", length - 14, said == LX_WPA_ANSWER ?
+	lx_tell("lx: the handshake: a message of %u bytes from the access point: %s%s\n", length - 14, said == LX_WPA_ANSWER ?
 	    "its first; answered with ours (message 2)" : said == LX_WPA_KEYS ? "its second, SIGNED WITH THE KEY WE HAVE TOO, and "
 	    "with the group's key; answered (message 4)" : said == LX_WPA_GROUP ? "a new key for the group; answered" :
 	    said == LX_WPA_BAD ? "NOT GOOD: " : "not one to answer", why);
@@ -831,11 +944,11 @@ handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 
 /* An Ethernet frame the radio has received. */
 static void
-ethernet_received(struct lx_radio *radio, struct sk_buff *skb)
+ethernet_received(struct lx_radio *radio, struct sk_buff *skb, bool ciphered)
 {
 	if (skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {
 		handshake_message(radio, skb->data, skb->len);
-	} else if (radio->joined && skb->len >= 14) {
+	} else if (radio->joined && !radio->leaving && ciphered && skb->len >= 14) {
 		*(skb->data[0] & 1 ? &radio->received_group : &radio->received) += 1;
 		lx_os_net_input(skb->data, skb->len);
 	}
@@ -848,7 +961,7 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 	int answer = ANSWER_NONE;
 	unsigned status = 0;
 
-	if (radio->sta == NULL || length < 26 || memcmp(f + 10, radio->target.address, ETH_ALEN) != 0 ||
+	if (radio->leaving || radio->sta == NULL || length < 26 || memcmp(f + 10, radio->target.address, ETH_ALEN) != 0 ||
 	    memcmp(f + 4, radio->vif->addr, ETH_ALEN) != 0) {
 		return;
 	}
@@ -919,15 +1032,21 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 	const struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
 
 	radio->frames++;
+	bool prot = false;
 	if (status->flag & RX_FLAG_8023) {
-		ethernet_received(radio, skb);
+		ethernet_received(radio, skb, true);
 	} else if (skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50)) {	/* a beacon, an answer to a probe */
 		heard(radio, skb->data, skb->len, status->freq, status->signal);
 	} else if (skb->len >= 24 && (skb->data[0] & 0x0c) == 0x00) {
 		radio->others++;
 		management_received(radio, skb->data, skb->len);
-	} else if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
-		ethernet_received(radio, skb);
+	} else if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0, &prot)) {
+		/* W3: drop unencrypted 802.11 data frames once joined (EAPOL still passes inside ethernet_received).
+		 * Note: ath12k clears IEEE80211_FCTL_PROTECTED on hardware-decrypted unicast Native Wi-Fi frames
+		 * (wifi7/dp_rx.c) while setting RX_FLAG_DECRYPTED, so trust RX_FLAG_DECRYPTED directly. */
+		bool decrypted = ((status->flag & RX_FLAG_DECRYPTED) != 0) ||
+		    (prot && ((status->flag & RX_FLAG_IV_STRIPPED) != 0));
+		ethernet_received(radio, skb, decrypted);
 	} else {
 		radio->others++;
 	}
@@ -1120,13 +1239,18 @@ ba_handle(struct work_struct *work)
 	struct ieee80211_hw *hw = &radio->hw;
 
 	for (unsigned tid = 0; tid < 8; tid++) {
-		struct ieee80211_ampdu_params params = { .sta = radio->sta, .tid = (uint8_t)tid };
+		struct ieee80211_ampdu_params params = { .sta = NULL, .tid = (uint8_t)tid };
 		struct sk_buff *skb;
 		uint8_t *frame;
 		bool asked;
 		int ret = 0;
 
 		lx_os_lock();
+		if (radio->leaving || radio->sta == NULL) {
+			lx_os_unlock();
+			return;
+		}
+		params.sta = radio->sta;
 		asked = (radio->ba_asked & 1u << tid) != 0;
 		radio->ba_asked &= (uint8_t)~(1u << tid);
 		params.ssn = radio->ba[tid].ssn;
@@ -1471,7 +1595,19 @@ static void
 bss_changed(struct lx_radio *radio, u64 what)
 {
 	mutex_lock(&radio->wiphy->mtx);
-	radio->ops->bss_info_changed(&radio->hw, radio->vif, &radio->vif->bss_conf, what);
+	if (radio->ops->bss_info_changed != NULL) {
+		radio->ops->bss_info_changed(&radio->hw, radio->vif, &radio->vif->bss_conf, what);
+	} else {
+		u64 vif_mask = BSS_CHANGED_ASSOC | BSS_CHANGED_SSID | BSS_CHANGED_IDLE | BSS_CHANGED_PS;
+		u64 link_what = what & ~vif_mask;
+		u64 vif_what = what & vif_mask;
+		if (radio->ops->link_info_changed != NULL && link_what != 0) {
+			radio->ops->link_info_changed(&radio->hw, radio->vif, &radio->vif->bss_conf, link_what);
+		}
+		if (radio->ops->vif_cfg_changed != NULL && vif_what != 0) {
+			radio->ops->vif_cfg_changed(&radio->hw, radio->vif, vif_what);
+		}
+	}
 	mutex_unlock(&radio->wiphy->mtx);
 }
 
@@ -1483,6 +1619,9 @@ station_leave(struct lx_radio *radio)
 	struct ieee80211_vif *vif = radio->vif;
 	int state = radio->reached;
 
+	lx_os_lock();
+	radio->leaving = true;
+	lx_os_unlock();
 	if (radio->joined) {
 		radio->joined = false;
 		lx_os_net_link(0);
@@ -1622,6 +1761,9 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		station_leave(radio);
 		lx_tell("lx: the network joined before is left\n");
 	}
+	lx_os_lock();
+	radio->leaving = false;
+	lx_os_unlock();
 	INIT_WORK(&radio->group_work, group_rekey);
 	INIT_WORK(&radio->ba_work, ba_handle);
 	radio->ba_asked = 0;
@@ -1697,6 +1839,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	get_random_bytes(radio->wpa.own_nonce, sizeof(radio->wpa.own_nonce));
 	radio->wpa.rsn = radio->rsn;
 	radio->wpa.rsn_length = 22;
+	radio->assoc_ready = false;
+	radio->pending_eapol_len = 0;
 	radio->handshake = LX_WPA_NOTHING;
 	printf("lx: the key of the name (%u bytes) and the passphrase (%u bytes; 0: the key itself was given) is there: %llu ms\n",
 	    name_length, what->passphrase_length, (lx_os_nanoseconds() - began) / 1000000ull);
@@ -1826,6 +1970,22 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	    radio->sta->deflink.supp_rates[channel->band], radio->sta->deflink.ht_cap.ht_supported ? "yes" : "no",
 	    radio->sta->deflink.vht_cap.vht_supported ? "yes" : "no", radio->sta->deflink.rx_nss);
 
+	{
+		uint8_t deferred[14 + LX_WPA_REPLY_MOST];
+		unsigned deferred_len = 0;
+		lx_os_lock();
+		radio->assoc_ready = true;
+		if (radio->pending_eapol_len != 0) {
+			deferred_len = radio->pending_eapol_len;
+			memcpy(deferred, radio->pending_eapol, deferred_len);
+			radio->pending_eapol_len = 0;
+		}
+		lx_os_unlock();
+		if (deferred_len != 0) {
+			lx_tell("lx: sending deferred EAPOL reply (%u bytes) now that vdev is up\n", deferred_len);
+			eapol_send(radio, deferred, deferred_len);
+		}
+	}
 	/* the handshake: the access point begins it; its messages come in as frames and are answered where they come in */
 	began = lx_os_nanoseconds();
 	lx_os_lock();
@@ -1978,6 +2138,10 @@ boundary_scan(const struct hakios_sta_scan *what)
 	}
 	if ((error = station_up(radio)) != 0) {
 		return (error);
+	}
+	if (radio->joined && lx_os_nanoseconds() - radio->joined_at < 15000000000ull) {
+		lx_tell("lx: skipping off-channel scan during post-join DHCP window (using %u cached APs)\n", radio->heard_count);
+		return (0);
 	}
 	began = lx_os_nanoseconds();
 	error = station_scan(radio, what->ssid, what->ssid_length <= sizeof(what->ssid) ? what->ssid_length : 0, what->passive, what);

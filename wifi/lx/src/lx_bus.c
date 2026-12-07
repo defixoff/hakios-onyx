@@ -406,11 +406,13 @@ irq_group(void *argument)
 {
 	struct ath11k_ext_irq_grp *group = argument;
 	int done;
+	unsigned rounds = 0;
 
+	/* W11: cap rounds per interrupt so sustained RX bursts do not starve CE/WMI control interrupts. */
 	mutex_lock(&bus.service);
 	do {
 		done = bus.data ? ath11k_dp_service_srng(group->ab, group, DATA_BUDGET) : 0;
-	} while (done >= DATA_BUDGET);
+	} while (done >= DATA_BUDGET && ++rounds < 4);
 	mutex_unlock(&bus.service);
 	if (bus.data) {
 		lx_os_irq_enable(bus.group_vector[group->grp_id]);

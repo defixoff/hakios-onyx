@@ -17,8 +17,14 @@
  */
 int lx_qmi_send_request(struct qmi_handle *qmi, struct sockaddr_qrtr *sq, struct qmi_txn *txn, int msg_id, size_t largest,
     const struct qmi_elem_info *ei, const void *structure);
+int lx_qmi_add_lookup(struct qmi_handle *qmi, unsigned int service, unsigned int version, unsigned int instance);
+int lx_qmi_handle_init(struct qmi_handle *qmi, size_t max_msg_len, const struct qmi_ops *ops, const struct qmi_msg_handler *handlers);
 #ifndef LX_QMI_AS_IT_IS
 #define qmi_send_request	lx_qmi_send_request
+#ifdef LX_ATH12K
+#define qmi_add_lookup		lx_qmi_add_lookup
+#define qmi_handle_init		lx_qmi_handle_init
+#endif
 #endif
 #else
 #include <linux/socket.h>

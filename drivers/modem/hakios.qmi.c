@@ -657,7 +657,8 @@ to_handler(struct qmi_state *s, uint8_t type, uint16_t id, uint16_t message, uin
 		}
 		return;
 	}
-	decoded = os_alloc(h->decoded_size);
+	size_t dsz = h->decoded_size ? h->decoded_size : 8;
+	decoded = os_alloc(dsz);
 	if (decoded == NULL) {
 		return;
 	}
@@ -670,7 +671,7 @@ to_handler(struct qmi_state *s, uint8_t type, uint16_t id, uint16_t message, uin
 	} else {
 		h->fn(s->handle, &from, &txn, decoded);
 	}
-	os_free(decoded, h->decoded_size);
+	os_free(decoded, dsz);
 }
 
 /* The router has a datagram for us. */
