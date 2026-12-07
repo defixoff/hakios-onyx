@@ -192,12 +192,18 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
 	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top;
-	delay_for_interval(5, NSEC_PER_MSEC);
+	uint32_t dstate = 0, cur_mhz = 0;
+	for (unsigned wait_ms = 0; wait_ms < 15; wait_ms++) {
+		delay_for_interval(1, NSEC_PER_MSEC);
+		dstate = *(volatile uint32_t *)(base + EPSS_DOMAIN_STATE);
+		cur_mhz = ((dstate & 0xffu) * XO_KHZ) / 1000u;
+		if (cur_mhz + 50u >= top_khz / 1000u) {
+			break;
+		}
+	}
 	uint32_t now = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
-	uint32_t dstate = *(volatile uint32_t *)(base + EPSS_DOMAIN_STATE);
-	uint32_t cur_mhz = ((dstate & 0xffu) * XO_KHZ) / 1000u;
-	tell("cpufreq: group %u (%u of our cores): row %u (%u MHz) -> %u (%u MHz), readback row=%u dstate=%#x (%u MHz)\n",
-	    domain, cores, was, was_khz / 1000, top, top_khz / 1000, now, dstate, cur_mhz);
+	tell("cpufreq: group %u (%u of our cores): row %u (%u MHz) -> %u (%u MHz), readback row=%u hwrow=%u dstate=%#x (%u MHz)\n",
+	    domain, cores, was, was_khz / 1000, top, top_khz / 1000, now, (dstate >> 8) & 0xffu, dstate, cur_mhz);
 }
 
 /*

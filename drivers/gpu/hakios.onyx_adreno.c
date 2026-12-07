@@ -937,6 +937,15 @@ to_memory(vm_offset_t start, vm_size_t size)
 	settle();
 }
 
+static void
+clean_to_memory(vm_offset_t start, vm_size_t size)
+{
+	for (vm_offset_t line = start & ~(vm_offset_t)63; line < start + size; line += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (line));
+	}
+	settle();
+}
+
 #define SPACE_TABLES 1024
 
 struct gpu_space {
@@ -996,7 +1005,7 @@ space_commit(struct gpu_space *space)
 {
 	for (uint32_t i = 0; i < space->table_count; i++) {
 		if (space->tables[i].changed) {
-			to_memory((vm_offset_t)space->tables[i].table, 4096);
+			clean_to_memory((vm_offset_t)space->tables[i].table, 4096);
 			space->tables[i].changed = false;
 		}
 	}
@@ -2068,10 +2077,10 @@ static void
 ring_send(void)
 {
 	if (ring_at >= ring_sent) {
-		to_memory(core_ring.memory + 4 * ring_sent, 4 * (ring_at - ring_sent));
+		clean_to_memory(core_ring.memory + 4 * ring_sent, 4 * (ring_at - ring_sent));
 	} else {
-		to_memory(core_ring.memory + 4 * ring_sent, 4 * (RING_WORDS - ring_sent));
-		to_memory(core_ring.memory, 4 * ring_at);
+		clean_to_memory(core_ring.memory + 4 * ring_sent, 4 * (RING_WORDS - ring_sent));
+		clean_to_memory(core_ring.memory, 4 * ring_at);
 	}
 	ring_sent = ring_at;
 	wr(gpu.base + A8XX_CP_RB_WPTR, ring_at);
@@ -2627,12 +2636,15 @@ hakios_gpu_done(uint32_t fence)
 void
 hakios_gpu_wait_event(uint32_t fence, uint32_t poll_us)
 {
-	/* Brief 15 us micro-spin avoids full scheduler context-switch overhead on short GPU submits. */
-	for (unsigned spin = 0; spin < 15; spin++) {
+	/* Adaptive 40 us micro-spin avoids ~100 us scheduler+IRQ round-trip on short GPU submits. */
+	uint64_t spin_end;
+	clock_interval_to_deadline(40, NSEC_PER_USEC, &spin_end);
+	while (mach_absolute_time() < spin_end) {
 		if (hakios_gpu_done(fence)) {
 			return;
 		}
-		sleep_us(1);
+		__asm__ volatile ("yield");
+		sleep_us(2);
 	}
 	if (gpu_irq_attached) {
 		uint64_t deadline;
@@ -2909,10 +2921,20 @@ gpu_times(void)
 	volatile uint64_t *times = (volatile uint64_t *)(core_scratch.memory + GPU_TIMES_AT);
 	uint32_t done;
 
-	to_memory(core_scratch.memory, 4096);
+	to_memory(core_scratch.memory + GPU_FENCE_AT, 4);
 	done = *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
-	if (done - gpu_timed > GPU_TIMES) {
+	if (done == gpu_timed) {
+		return;
+	}
+	if (done - gpu_timed >= GPU_TIMES) {
 		gpu_timed = done - GPU_TIMES;
+		to_memory(core_scratch.memory + GPU_TIMES_AT, 16u * GPU_TIMES);
+	} else {
+		uint32_t cur = gpu_timed;
+		while (cur != done) {
+			uint32_t slot = ++cur % GPU_TIMES;
+			to_memory(core_scratch.memory + GPU_TIMES_AT + 16u * slot, 16);
+		}
 	}
 	while (gpu_timed != done) {
 		uint32_t slot = ++gpu_timed % GPU_TIMES;

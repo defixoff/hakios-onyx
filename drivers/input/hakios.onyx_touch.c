@@ -300,7 +300,9 @@ static uint8_t onyx_nvt_gpi_tx[ONYX_NVT_GPI_MAX];
 static uint8_t onyx_nvt_gpi_rx[ONYX_NVT_GPI_MAX];
 static struct {
 	bool down, seen;
+	uint8_t miss;
 	uint32_t x, y;
+	uint32_t fx, fy;
 } onyx_contact[ONYX_NVT_MAX_TOUCHES];
 
 static bool (*onyx_spi_transfer)(const uint8_t *tx, uint8_t *rx, uint32_t length);
@@ -1828,9 +1830,9 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 			wx = peak_x[i];
 			wy = peak_y[i];
 		}
-		/* Map cell centers (centroid + 0.5) / N across [0..65535] so touch coordinates align accurately with the display. */
-		int64_t sx = ((2 * wx + wsum) * 65535) / (2 * (int64_t)ONYX_NVT_THP_X * wsum);
-		int64_t sy = ((2 * wy + wsum) * 65535) / (2 * (int64_t)ONYX_NVT_THP_Y * wsum);
+		/* Map [0.25 .. N - 1.25] -> [0..65535] symmetrically (center exact, full edge reach for Back/Home/CC gestures). */
+		int64_t sx = ((4 * wx - wsum) * 65535) / ((4 * (int64_t)ONYX_NVT_THP_X - 6) * wsum);
+		int64_t sy = ((4 * wy - wsum) * 65535) / ((4 * (int64_t)ONYX_NVT_THP_Y - 6) * wsum);
 		new_x[i] = sx < 0 ? 0 : (sx > 65535 ? 65535U : (uint32_t)sx);
 		new_y[i] = sy < 0 ? 0 : (sy > 65535 ? 65535U : (uint32_t)sy);
 	}
@@ -1861,19 +1863,28 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 			unsigned bi = (unsigned)best;
 			used[bi] = true;
 			onyx_contact[id].seen = true;
-			int64_t mdx = (int64_t)new_x[bi] - (int64_t)onyx_contact[id].x;
-			int64_t mdy = (int64_t)new_y[bi] - (int64_t)onyx_contact[id].y;
+			onyx_contact[id].miss = 0;
+			/* Velocity-adaptive EMA filter: suppresses stationary mutual-cap jitter without step deadzone or swipe lag. */
+			int64_t rdx = (int64_t)new_x[bi] - (int64_t)onyx_contact[id].fx;
+			int64_t rdy = (int64_t)new_y[bi] - (int64_t)onyx_contact[id].fy;
+			int64_t dist = (rdx < 0 ? -rdx : rdx) + (rdy < 0 ? -rdy : rdy);
+			int64_t alpha_num = dist < 18 ? 1 : (dist < 80 ? 3 : (dist < 220 ? 5 : 8));
+			uint32_t fx = (uint32_t)((int64_t)onyx_contact[id].fx + (rdx * alpha_num) / 8);
+			uint32_t fy = (uint32_t)((int64_t)onyx_contact[id].fy + (rdy * alpha_num) / 8);
+			onyx_contact[id].fx = fx;
+			onyx_contact[id].fy = fy;
+			int64_t mdx = (int64_t)fx - (int64_t)onyx_contact[id].x;
+			int64_t mdy = (int64_t)fy - (int64_t)onyx_contact[id].y;
 			if (mdx < 0) mdx = -mdx;
 			if (mdy < 0) mdy = -mdy;
-			/* Small deadzone (~0.7 px) prevents stationary finger jitter from cancelling iOS taps. */
-			if (mdx + mdy >= 45) {
+			if (mdx + mdy >= 12) {
 				if (onyx_touch_dump && (*touches_seen < 24) && ((*touches_seen % 4) == 0)) {
 					printf("onyx-touch: thp MOVE id=%u cell=(%u,%u) val=%d norm=(%u,%u)\n",
-					    id, peak_x[bi], peak_y[bi], peak_val[bi], new_x[bi], new_y[bi]);
+					    id, peak_x[bi], peak_y[bi], peak_val[bi], fx, fy);
 				}
-				hakios_touch_post(HAKIOS_TOUCH_MOVE, id, new_x[bi], new_y[bi]);
-				onyx_contact[id].x = new_x[bi];
-				onyx_contact[id].y = new_y[bi];
+				hakios_touch_post(HAKIOS_TOUCH_MOVE, id, fx, fy);
+				onyx_contact[id].x = fx;
+				onyx_contact[id].y = fy;
 			}
 			(*touches_seen)++;
 		}
@@ -1887,8 +1898,11 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 			if (!onyx_contact[id].down && !onyx_contact[id].seen) {
 				onyx_contact[id].down = true;
 				onyx_contact[id].seen = true;
+				onyx_contact[id].miss = 0;
 				onyx_contact[id].x = new_x[i];
 				onyx_contact[id].y = new_y[i];
+				onyx_contact[id].fx = new_x[i];
+				onyx_contact[id].fy = new_y[i];
 				if (onyx_touch_dump && (*touches_seen < 24)) {
 					printf("onyx-touch: thp DOWN id=%u cell=(%u,%u) val=%d norm=(%u,%u)\n",
 					    id, peak_x[i], peak_y[i], peak_val[i], new_x[i], new_y[i]);
@@ -1901,7 +1915,13 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 	}
 	for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
 		if (onyx_contact[id].down && !onyx_contact[id].seen) {
+			/* 1-frame lift grace when grid still shows faint touch energy prevents edge-swipe soft cancels. */
+			if (onyx_contact[id].miss == 0 && max_v >= hold_thresh / 2) {
+				onyx_contact[id].miss = 1;
+				continue;
+			}
 			onyx_contact[id].down = false;
+			onyx_contact[id].miss = 0;
 			if (onyx_touch_dump && (*touches_seen < 24)) {
 				printf("onyx-touch: thp UP   id=%u norm=(%u,%u)\n",
 				    id, onyx_contact[id].x, onyx_contact[id].y);
@@ -1949,6 +1969,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 	printf("onyx-touch: polling THP(0x31500) + 0x31400 every %u us (thresh=%d, TE/GPIO78 preserved)\n",
 	    poll_us, thresh);
 	uint8_t thp_hdr[18];
+	uint64_t active_until = 0;
 	for (;;) {
 		uint64_t looked = onyx_micros_now();
 		/* GPIO78 is shared with MDP TE/vsync: read-only hint, never rely on edge alone. */
@@ -1996,7 +2017,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 			onyx_thp_max_v = 0;
 		}
 		{
-			/* Adaptive polling: 2000 us (up to 250 Hz lock) while touching, poll_us (4000 us) while idle. */
+			/* Adaptive polling: 2000 us while touching + 250 ms tail for instant double-taps/typing, poll_us while idle. */
 			bool any_down = false;
 			for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
 				if (onyx_contact[id].down) {
@@ -2004,9 +2025,18 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 					break;
 				}
 			}
-			uint32_t target_us = any_down ? (poll_us > 2000u ? 2000u : poll_us) : poll_us;
-			uint64_t elapsed = onyx_micros_now() - looked;
-			uint32_t sleep_us = elapsed < target_us ? (uint32_t)(target_us - elapsed) : 500u;
+			uint64_t now_us = onyx_micros_now();
+			if (any_down) {
+				active_until = now_us + 250000ULL;
+			}
+			bool hot = any_down || (now_us < active_until);
+			uint32_t target_us = hot ? (poll_us > 2000u ? 2000u : poll_us) : poll_us;
+			if (skip_full) {
+				/* Header-only skip took ~80 us; use shorter backoff to catch next NT38771 frame with lower phase jitter. */
+				target_us = hot ? 1000u : (target_us > 2500u ? 2500u : target_us);
+			}
+			uint64_t elapsed = now_us - looked;
+			uint32_t sleep_us = elapsed < target_us ? (uint32_t)(target_us - elapsed) : 300u;
 
 			delay_for_interval(sleep_us, NSEC_PER_USEC);
 		}

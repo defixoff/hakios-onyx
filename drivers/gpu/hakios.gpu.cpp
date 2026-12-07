@@ -193,7 +193,7 @@ struct hakios_show {
 /* Boot-arg gpu_surf_reflush_ms=N: periodic re-flush for unchanged-seed IOSurfaces (0 = seed-driven only). */
 static TUNABLE(uint32_t, gSurfaceReflushMs, "gpu_surf_reflush_ms", 0);
 /* Boot-arg gpu_surf_clean=1: use clean-only (dc cvac) for CPU->GPU IOSurface flushes when !b->seen (0 = dc civac). */
-static TUNABLE(uint32_t, gSurfaceCleanOnly, "gpu_surf_clean", 0);
+static TUNABLE(uint32_t, gSurfaceCleanOnly, "gpu_surf_clean", 1);
 
 static inline void
 gpuCleanInvalidateRange(const void * start, uint64_t size)
@@ -1565,26 +1565,37 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		 * 1-4 command-buffer BO entries needed for IB addresses, and walk the compact
 		 * fFlushBos list (~20-80 surface/client BOs) for cache maintenance and fences.
 		 */
-		uint32_t lastIdx = UINT32_MAX, lastHandle = 0;
+		uint32_t cacheIdx[8], cacheHandle[8], cacheLen = 0;
 		for (uint32_t i = 0; i < request->nr_cmds; i++) {
 			struct msm_gem_submit_bo cbo;
+			uint32_t sidx = cmds[i].submit_idx;
 
-			if (cmds[i].type != MSM_SUBMIT_CMD_BUF || cmds[i].submit_idx >= request->nr_bos) {
+			if (cmds[i].type != MSM_SUBMIT_CMD_BUF || sidx >= request->nr_bos) {
 				cmdHandles[i] = 0;
 				continue;
 			}
-			if (cmds[i].submit_idx == lastIdx) {
-				cmdHandles[i] = lastHandle;
+			uint32_t found = 0;
+			for (uint32_t c = 0; c < cacheLen; c++) {
+				if (cacheIdx[c] == sidx) {
+					found = cacheHandle[c];
+					break;
+				}
+			}
+			if (found != 0) {
+				cmdHandles[i] = found;
 				continue;
 			}
-			if (copyin((user_addr_t) request->bos + (user_addr_t) cmds[i].submit_idx * sizeof(cbo),
+			if (copyin((user_addr_t) request->bos + (user_addr_t) sidx * sizeof(cbo),
 			    &cbo, sizeof(cbo)) != 0) {
 				ret = kIOReturnVMError;
 				goto out;
 			}
-			lastIdx = cmds[i].submit_idx;
-			lastHandle = cbo.handle;
-			cmdHandles[i] = lastHandle;
+			if (cacheLen < 8) {
+				cacheIdx[cacheLen] = sidx;
+				cacheHandle[cacheLen] = cbo.handle;
+				cacheLen++;
+			}
+			cmdHandles[i] = cbo.handle;
 		}
 	} else {
 		if (request->nr_bos > fSubmitBosCap) {
