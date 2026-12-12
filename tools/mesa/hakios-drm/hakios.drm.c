@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <sys/time.h>
 #include <time.h>
 #include <stdlib.h>
@@ -150,8 +151,7 @@ int
 drmGetCap(int fd, uint64_t capability, uint64_t *value)
 {
 	(void)fd;
-	(void)capability;
-	*value = 0;
+	*value = (capability == DRM_CAP_SYNCOBJ || capability == DRM_CAP_SYNCOBJ_TIMELINE) ? 1 : 0;
 	return 0;
 }
 
@@ -252,6 +252,7 @@ struct syncobj {
 static struct syncobj syncobjs[SYNCOBJS];
 static pthread_mutex_t syncobj_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t syncobj_submitted = PTHREAD_COND_INITIALIZER;
+static unsigned syncobj_waiters = 0;
 
 static struct syncobj *
 syncobj_of(uint32_t handle)
@@ -259,15 +260,36 @@ syncobj_of(uint32_t handle)
 	return handle != 0 && handle < SYNCOBJS && syncobjs[handle].used ? &syncobjs[handle] : NULL;
 }
 
+/*
+ * All submissions go to one single hardware ring in monotonic fence order, so
+ * once fence F is observed complete, every fence <= F is already complete and
+ * needs zero kernel IOKit round-trips to poll.
+ */
+static _Atomic uint32_t last_completed_fence = 0;
+
 /* whether the kernel is done with submission FENCE: waited for until DEADLINE (absolute CLOCK_MONOTONIC ns; 0: not at all) */
 static bool
 fence_done(uint32_t fence, int64_t deadline)
 {
+	uint32_t done = atomic_load_explicit(&last_completed_fence, memory_order_acquire);
+	if (done != 0 && (int32_t)(fence - done) <= 0) {
+		return true;
+	}
+
 	struct drm_msm_wait_fence wait = { .fence = fence, .queueid = 0 };
 
 	wait.timeout.tv_sec = deadline / 1000000000;
 	wait.timeout.tv_nsec = deadline % 1000000000;
-	return call(DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE, &wait, sizeof(wait)) == 0;
+	if (call(DRM_COMMAND_BASE + DRM_MSM_WAIT_FENCE, &wait, sizeof(wait)) == 0) {
+		while (done == 0 || (int32_t)(fence - done) > 0) {
+			if (atomic_compare_exchange_weak_explicit(&last_completed_fence, &done, fence,
+			    memory_order_release, memory_order_relaxed)) {
+				break;
+			}
+		}
+		return true;
+	}
+	return false;
 }
 
 static int64_t
@@ -284,13 +306,22 @@ static void
 syncobj_poll(struct syncobj *s)
 {
 	unsigned kept = 0;
+	bool hit_pending = false;
+	uint32_t first_pending_fence = 0;
 
 	for (unsigned i = 0; i < s->pending; i++) {
-		if (fence_done(s->on_the_way[i].fence, 0)) {
-			if (s->on_the_way[i].point > s->reached) s->reached = s->on_the_way[i].point;
-		} else {
-			s->on_the_way[kept++] = s->on_the_way[i];
+		uint32_t f = s->on_the_way[i].fence;
+		if (!hit_pending || (int32_t)(f - first_pending_fence) < 0) {
+			if (fence_done(f, 0)) {
+				if (s->on_the_way[i].point > s->reached) s->reached = s->on_the_way[i].point;
+				continue;
+			}
+			if (!hit_pending) {
+				hit_pending = true;
+				first_pending_fence = f;
+			}
 		}
+		s->on_the_way[kept++] = s->on_the_way[i];
 	}
 	s->pending = kept;
 }
@@ -369,7 +400,7 @@ drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points, uint
 		uint64_t point = points != NULL && points[i] != 0 ? points[i] : 1;
 		if (s != NULL && point > s->reached) s->reached = point;
 	}
-	pthread_cond_broadcast(&syncobj_submitted);
+	if (syncobj_waiters > 0) pthread_cond_broadcast(&syncobj_submitted);
 	pthread_mutex_unlock(&syncobj_lock);
 	return 0;
 }
@@ -476,7 +507,9 @@ drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned cou
 			int64_t real = (int64_t)tv.tv_sec * 1000000000 + (int64_t)tv.tv_usec * 1000 + (step < deadline ? 1000000 : deadline - now_ns());
 			until.tv_sec = real / 1000000000;
 			until.tv_nsec = real % 1000000000;
+			syncobj_waiters++;
 			pthread_cond_timedwait(&syncobj_submitted, &syncobj_lock, &until);
+			syncobj_waiters--;
 		}
 	}
 	pthread_mutex_unlock(&syncobj_lock);
@@ -517,7 +550,7 @@ drmSyncobjTransfer(int fd, uint32_t dst, uint64_t dst_point, uint32_t src, uint6
 			}
 		}
 	}
-	pthread_cond_broadcast(&syncobj_submitted);
+	if (syncobj_waiters > 0) pthread_cond_broadcast(&syncobj_submitted);
 	pthread_mutex_unlock(&syncobj_lock);
 	return 0;
 }
@@ -527,23 +560,63 @@ static uint32_t last_fence;     /* the fence of the last submission the kernel t
 static int
 submit_with_syncobjs(struct drm_msm_gem_submit *submit, unsigned long size)
 {
-	const struct drm_msm_gem_submit_syncobj *in = (const void *)(uintptr_t)submit->in_syncobjs;
-	const struct drm_msm_gem_submit_syncobj *out = (const void *)(uintptr_t)submit->out_syncobjs;
+	const struct drm_msm_syncobj *in = (const void *)(uintptr_t)submit->in_syncobjs;
+	const struct drm_msm_syncobj *out = (const void *)(uintptr_t)submit->out_syncobjs;
 	const uint32_t stride = submit->syncobj_stride ? submit->syncobj_stride : sizeof(*in);
 	const uint32_t nin = (submit->flags & MSM_SUBMIT_SYNCOBJ_IN) ? submit->nr_in_syncobjs : 0;
 	const uint32_t nout = (submit->flags & MSM_SUBMIT_SYNCOBJ_OUT) ? submit->nr_out_syncobjs : 0;
 	int error;
 
 	/* what it waits for first (this queue's own submissions are in order on the one ring anyway) */
-	for (uint32_t i = 0; i < nin; i++) {
-		const struct drm_msm_gem_submit_syncobj *x = (const void *)((const uint8_t *)in + i * stride);
-		uint32_t h = x->handle;
-		uint64_t p = x->point;
-		int r = drmSyncobjTimelineWait(0, &h, &p, 1, now_ns() + 10000000000LL,
-		    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
-		    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, NULL);
-		if (r != 0) return r;
-		if (x->flags & MSM_SUBMIT_SYNCOBJ_RESET) drmSyncobjReset(0, &h, 1);
+	if (nin > 0) {
+		/* Fast path: check all in_syncobjs under a single lock without clock_gettime */
+		bool all_ready = true;
+		pthread_mutex_lock(&syncobj_lock);
+		for (uint32_t i = 0; i < nin; i++) {
+			const struct drm_msm_syncobj *x = (const void *)((const uint8_t *)in + i * stride);
+			struct syncobj *s = syncobj_of(x->handle);
+			uint64_t p = x->point != 0 ? x->point : 1;
+			if (s == NULL) {
+				pthread_mutex_unlock(&syncobj_lock);
+				return -EINVAL;
+			}
+			bool ok = (s->reached >= p);
+			if (!ok) {
+				for (unsigned k = 0; k < s->pending; k++) {
+					if (s->on_the_way[k].point >= p) {
+						ok = true;
+						break;
+					}
+				}
+			}
+			if (!ok) {
+				all_ready = false;
+				break;
+			}
+		}
+		if (all_ready) {
+			for (uint32_t i = 0; i < nin; i++) {
+				const struct drm_msm_syncobj *x = (const void *)((const uint8_t *)in + i * stride);
+				if (x->flags & MSM_SYNCOBJ_RESET) {
+					struct syncobj *s = syncobj_of(x->handle);
+					if (s != NULL) s->reached = 0, s->pending = 0;
+				}
+			}
+		}
+		pthread_mutex_unlock(&syncobj_lock);
+
+		if (!all_ready) {
+			for (uint32_t i = 0; i < nin; i++) {
+				const struct drm_msm_syncobj *x = (const void *)((const uint8_t *)in + i * stride);
+				uint32_t h = x->handle;
+				uint64_t p = x->point;
+				int r = drmSyncobjTimelineWait(0, &h, &p, 1, now_ns() + 10000000000LL,
+				    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
+				    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, NULL);
+				if (r != 0) return r;
+				if (x->flags & MSM_SYNCOBJ_RESET) drmSyncobjReset(0, &h, 1);
+			}
+		}
 	}
 	submit->flags &= ~(uint32_t)(MSM_SUBMIT_SYNCOBJ_IN | MSM_SUBMIT_SYNCOBJ_OUT);
 	submit->in_syncobjs = submit->out_syncobjs = 0;
@@ -561,13 +634,13 @@ submit_with_syncobjs(struct drm_msm_gem_submit *submit, unsigned long size)
 	}
 	pthread_mutex_lock(&syncobj_lock);
 	for (uint32_t i = 0; i < nout; i++) {
-		const struct drm_msm_gem_submit_syncobj *x = (const void *)((const uint8_t *)out + i * stride);
+		const struct drm_msm_syncobj *x = (const void *)((const uint8_t *)out + i * stride);
 		struct syncobj *s = syncobj_of(x->handle);
 		if (s == NULL) continue;
 		if (x->point == 0) s->reached = 0, s->pending = 0;   /* a binary one: what it holds now is this submission */
 		syncobj_add(s, x->point != 0 ? x->point : 1, submit->fence);
 	}
-	pthread_cond_broadcast(&syncobj_submitted);
+	if (syncobj_waiters > 0) pthread_cond_broadcast(&syncobj_submitted);
 	pthread_mutex_unlock(&syncobj_lock);
 	return 0;
 }
@@ -588,6 +661,7 @@ void drmFreeDevice(drmDevicePtr *device) { (void)device; }
 #define HOST_SURFACES 1024
 static struct { uintptr_t base; uint64_t size; uint32_t surface; } host_surfaces[HOST_SURFACES];
 static unsigned host_surfaces_next;
+static unsigned host_surfaces_hi;
 static pthread_mutex_t host_surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
 
 __attribute__((visibility("default")))     /* (called by AdrenoMetal's frontend, outside Turnip) */
@@ -597,7 +671,7 @@ hakios_drm_host_surface(const void *base, uint64_t size, uint32_t surface)
 	unsigned i, free_slot = HOST_SURFACES;
 
 	pthread_mutex_lock(&host_surfaces_lock);
-	for (i = 0; i < HOST_SURFACES; i++) {
+	for (i = 0; i < host_surfaces_hi; i++) {
 		if (host_surfaces[i].base == (uintptr_t)base) {
 			break;
 		}
@@ -605,8 +679,14 @@ hakios_drm_host_surface(const void *base, uint64_t size, uint32_t surface)
 			free_slot = i;
 		}
 	}
-	if (i == HOST_SURFACES) {
-		i = free_slot != HOST_SURFACES ? free_slot : host_surfaces_next++ % HOST_SURFACES;
+	if (i == host_surfaces_hi) {
+		if (free_slot != HOST_SURFACES) {
+			i = free_slot;
+		} else if (host_surfaces_hi < HOST_SURFACES) {
+			i = host_surfaces_hi++;
+		} else {
+			i = host_surfaces_next++ % HOST_SURFACES;
+		}
 	}
 	host_surfaces[i].base = (uintptr_t)base;
 	host_surfaces[i].size = size;
@@ -620,7 +700,7 @@ hakios_drm_host_surface_at(const void *base, uint64_t size)
 	uint32_t surface = 0;
 
 	pthread_mutex_lock(&host_surfaces_lock);
-	for (unsigned i = 0; i < HOST_SURFACES; i++) {
+	for (unsigned i = 0; i < host_surfaces_hi; i++) {
 		if (host_surfaces[i].base == (uintptr_t)base && host_surfaces[i].size >= size) {
 			surface = host_surfaces[i].surface;
 			break;

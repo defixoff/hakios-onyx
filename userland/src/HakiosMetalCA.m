@@ -2300,8 +2300,10 @@ hm_boot_arg_set(const char *what)
 				if ((at = strstr(args, "tu_debug=")) != NULL) {
 					strlcpy(value, at + 9, sizeof(value));
 					value[strcspn(value, " ")] = 0;
-					setenv("TU_DEBUG", value, 1);
-					hm_print("metal2vulkan: TU_DEBUG=%s\n", value);
+					if (value[0] != '\0' && strcmp(value, "none") != 0) {
+						setenv("TU_DEBUG", value, 1);
+						hm_print("metal2vulkan: TU_DEBUG=%s\n", value);
+					}
 				}
 				if ((at = strstr(args, "tu_autotune_algo=")) != NULL) {
 					strlcpy(value, at + 17, sizeof(value));

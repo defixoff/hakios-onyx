@@ -1,58 +1,473 @@
 diff --git a/meson.build b/meson.build
-index f055df1..457fe06 100644
+index 96695b5..afeaf3b 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -1716,7 +1716,7 @@ else
+@@ -823,7 +823,12 @@ else
    # dependencies (such as vk-runtime) linking to it
    dep_libdrm = null_dep
  endif
--if host_machine.system() == 'darwin' and with_gallium_freedreno
+-if dep_libdrm.found()
 +if host_machine.system() == 'darwin' and (with_gallium_freedreno or with_freedreno_vk)
-   # No DRM on this system: freedreno's requests go to the kernel's driver through a stand-in
-   # for libdrm (src/hakios-drm, put there by Darwin on redwood's tools/mk-mesa.sh; its one
-   # source file is built with freedreno's drm layer, src/freedreno/drm).
++  dep_libdrm = declare_dependency(
++    include_directories : include_directories('src/hakios-drm'),
++    link_args : ['-framework', 'IOKit', '-framework', 'CoreFoundation'],
++  )
++elif dep_libdrm.found()
+   pre_args += '-DHAVE_LIBDRM'
+   if with_dri_platform == 'drm' and with_dri
+     with_gallium_drisw_kms = true
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index 227c4e5..407554c 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1542,6 +1542,7 @@ add_gpus([
+ 
+ add_gpus([
+         GPUId(chip_id=0xffff44030000, name="Adreno (TM) 825"),
++        GPUId(chip_id=0x44030000, name="Adreno (TM) 825"),
+     ], A6xxGPUInfo(
+         CHIP.A8XX,
+         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_med],
 diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
-index d0a38c9..4f68424 100644
+index 2b5eafe..2faa83c 100644
 --- a/src/freedreno/vulkan/meson.build
 +++ b/src/freedreno/vulkan/meson.build
-@@ -101,6 +101,10 @@ if freedreno_kmds.contains('msm')
+@@ -136,6 +136,9 @@ if freedreno_kmds.contains('msm')
    tu_flags += '-DTU_HAS_MSM'
    libtu_files += files('tu_knl_drm_msm.cc', 'tu_knl_drm.cc')
    tu_deps += dep_libdrm
 +  if host_machine.system() == 'darwin'
-+    # the stand-in for libdrm (src/hakios-drm): msm's requests as calls of the kernel's IOKit user client
 +    libtu_files += files('../../hakios-drm/hakios.drm.c')
 +  endif
  endif
  
  if freedreno_kmds.contains('virtio')
-@@ -181,7 +185,10 @@ libvulkan_freedreno = shared_library(
-   c_args : [no_override_init_args, tu_flags],
-   cpp_args : [tu_cpp_args, tu_flags],
+@@ -226,7 +229,8 @@ libvulkan_freedreno = shared_library(
+   c_args : [no_override_init_args, tu_flags, soong_compat_c_args],
+   cpp_args : [tu_cpp_args, tu_flags, soong_compat_cpp_args],
    gnu_symbol_visibility : 'hidden',
 -  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
-+  # (Darwin: the entrypoint tables' weak references to what Turnip leaves to the common runtime are allowed
-+  # undefined, as ELF lets them be, and come out NULL; UniXNU's Turnip does the same)
 +  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id,
 +               host_machine.system() == 'darwin' ? ['-Wl,-undefined,dynamic_lookup'] : []],
    link_depends : vulkan_icd_link_depends,
    install : true,
  )
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index 830b130..54554ea 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1045,6 +1045,10 @@ struct tu_autotune::rp_history {
+ 
+          uint64_t total_draw_call_bandwidth = 0;
+          uint64_t mean_samples = mean_samples_passed.get();
++         if (mean_samples == 0 && rp_state->drawcall_count >= 5 && pass_pixel_count > 0) {
++            /* Cold-start estimate for multi-draw transition passes so new rp_keys do not default to SYSMEM. */
++            mean_samples = pass_pixel_count / 2;
++         }
+          if (rp_state->drawcall_count && mean_samples > 0.0) {
+             /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
+              * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
+@@ -1879,7 +1883,16 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    bool can_early_return = !config.test(mod_flag::PREEMPT_OPTIMIZE);
+    const char *early_return_reason = nullptr;
+    auto early_return_mode = [&]() -> std::optional<render_mode> {
+-      if (config.test(mod_flag::BIG_GMEM) && rp_state->drawcall_count >= 10) {
++      static uint32_t big_gmem_draws = []() {
++         const char *env = getenv("TU_BIG_GMEM_DRAWS");
++         if (env && env[0]) {
++            long v = strtol(env, nullptr, 10);
++            if (v >= 2 && v <= 100)
++               return static_cast<uint32_t>(v);
++         }
++         return 6u;
++      }();
++      if (config.test(mod_flag::BIG_GMEM) && rp_state->drawcall_count >= big_gmem_draws) {
+          early_return_reason = "TU_AUTOTUNE_FLAGS=big_gmem";
+          return render_mode::GMEM;
+       }
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 2474ad8..74d6f0c 100644
+index 905ca4d..5fff282 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
-@@ -7296,6 +7296,8 @@ tu_barrier(struct tu_cmd_buffer *cmd,
-        */
-       if ((srcStage & ~framebuffer_space_stages) ||
-           (dstStage & ~framebuffer_space_stages)) {
-+         perf_debug(cmd->device, "Disabling gmem due to a barrier in the render pass: stages %#llx -> %#llx",
-+                    (unsigned long long) srcStage, (unsigned long long) dstStage);
-          cmd->state.rp.disable_gmem = true;
+@@ -1434,6 +1434,24 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
+       return true;
+    }
+ 
++   if (!TU_DEBUG(FORCEBIN)) {
++      /* For tiny UI/compositor passes (0..2 draws, e.g. clears/blurs/single quads),
++       * a full BV visibility binning pass + VSC DRAM stream + per-tile WAIT_FOR_ME
++       * costs more than directly rasterizing the few triangles per tile in GMEM.
++       */
++      static uint32_t nobin_max_draws = []() {
++         const char *env = getenv("TU_NOBIN_MAX_DRAWS");
++         if (env && env[0]) {
++            long v = strtol(env, nullptr, 10);
++            if (v >= 0 && v <= 64)
++               return static_cast<uint32_t>(v);
++         }
++         return 0u;
++      }();
++      if (nobin_max_draws > 0 && cmd->state.rp.drawcall_count <= nobin_max_draws)
++         return false;
++   }
++
+    return vsc->binning_possible && vsc->binning_useful;
+ }
+ 
+@@ -1473,8 +1491,49 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+       return true;
+    }
+ 
++   static uint32_t rp_stat_total, rp_stat_gmem, rp_stat_auto, rp_stat_auto_small, rp_stat_fb, rp_stat_dis, rp_stat_other;
++   static uint64_t rp_stat_area, rp_stat_px, rp_stat_draws, rp_stat_full;
++   auto rp_stat_log = [&](bool is_sysmem, int kind, uint64_t area, uint32_t draws, bool full) {
++      uint32_t tot = __atomic_add_fetch(&rp_stat_total, 1, __ATOMIC_RELAXED);
++      __atomic_add_fetch(&rp_stat_area, area, __ATOMIC_RELAXED);
++      __atomic_add_fetch(&rp_stat_px, area * draws, __ATOMIC_RELAXED);
++      __atomic_add_fetch(&rp_stat_draws, draws, __ATOMIC_RELAXED);
++      if (full)
++         __atomic_add_fetch(&rp_stat_full, 1, __ATOMIC_RELAXED);
++      if (!is_sysmem) __atomic_add_fetch(&rp_stat_gmem, 1, __ATOMIC_RELAXED);
++      else if (kind == 1) __atomic_add_fetch(&rp_stat_fb, 1, __ATOMIC_RELAXED);
++      else if (kind == 2) __atomic_add_fetch(&rp_stat_dis, 1, __ATOMIC_RELAXED);
++      else if (kind == 3) {
++         __atomic_add_fetch(&rp_stat_auto, 1, __ATOMIC_RELAXED);
++         if (draws < 5)
++            __atomic_add_fetch(&rp_stat_auto_small, 1, __ATOMIC_RELAXED);
++      } else __atomic_add_fetch(&rp_stat_other, 1, __ATOMIC_RELAXED);
++      if ((tot % 2000u) == 0u) {
++         const uint64_t a = __atomic_load_n(&rp_stat_area, __ATOMIC_RELAXED);
++         const uint64_t px = __atomic_load_n(&rp_stat_px, __ATOMIC_RELAXED);
++         fprintf(stderr, "turnip: rp_mode total=%u gmem=%u sysmem_auto=%u(small=%u,bw=%u) sysmem_fb=%u sysmem_dis=%u sysmem_other=%u"
++                         " avg_area=%llu avg_draws=%.1f overdraw=%.2f fullscreen=%llu\n",
++                 tot, rp_stat_gmem, rp_stat_auto, rp_stat_auto_small, rp_stat_auto - rp_stat_auto_small,
++                 rp_stat_fb, rp_stat_dis, rp_stat_other,
++                 (unsigned long long)(a / tot),
++                 (double)__atomic_load_n(&rp_stat_draws, __ATOMIC_RELAXED) / tot,
++                 a ? (double)px / a : 0.0,
++                 (unsigned long long)__atomic_load_n(&rp_stat_full, __ATOMIC_RELAXED));
++      }
++   };
++   const uint64_t fb_px = (uint64_t)cmd->state.framebuffer->width *
++                          cmd->state.framebuffer->height;
++   const uint64_t area_px = cmd->state.per_layer_render_area ? 0 :
++      (uint64_t)cmd->state.render_areas[0].extent.width *
++      cmd->state.render_areas[0].extent.height;
++   const uint32_t draws = cmd->state.rp.drawcall_count;
++   const bool full = fb_px && area_px * 10 >= fb_px * 9;
++
+    if (cmd->state.rp.disable_gmem) {
+       /* force_render_mode_reason is set where disable_gmem is set. */
++      bool is_fb = cmd->state.rp.force_render_mode_reason &&
++                   strstr(cmd->state.rp.force_render_mode_reason, "FEEDBACK_LOOP") != NULL;
++      rp_stat_log(true, is_fb ? 1 : 2, area_px, draws, full);
+       return true;
+    }
+ 
+@@ -1513,7 +1572,9 @@ use_sysmem_rendering(struct tu_cmd_buffer *cmd,
+    tu_autotune::render_mode optimal_mode =
+       cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key);
+ 
+-   return optimal_mode == tu_autotune::render_mode::SYSMEM;
++   bool sysmem = optimal_mode == tu_autotune::render_mode::SYSMEM;
++   rp_stat_log(sysmem, 3, area_px, draws, full);
++   return sysmem;
+ }
+ 
+ /* Optimization: there is no reason to load gmem if there is no
+@@ -2483,12 +2544,226 @@ tu_init_hw_rp(struct tu_cs *cs)
+ }
+ TU_GENX(tu_init_hw_rp);
+ 
++template <chip CHIP>
++static void
++tu_emit_event_write_dev(struct tu_device *dev,
++                        struct tu_cs *cs,
++                        enum fd_gpu_event event)
++{
++   struct fd_gpu_event_info event_info = fd_gpu_events<CHIP>[event];
++   assert(event_info.raw_event);
++   if (CHIP == A6XX) {
++      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, event_info.needs_seqno ? 4 : 1);
++      tu_cs_emit(cs, CP_EVENT_WRITE_0_EVENT(event_info.raw_event));
++   } else {
++      tu_cs_emit_pkt7(cs, CP_EVENT_WRITE7, event_info.needs_seqno ? 4 : 1);
++      tu_cs_emit(cs,
++         CP_EVENT_WRITE7_0(.event = event_info.raw_event,
++                           .write_src = EV_WRITE_USER_32B,
++                           .write_dst = EV_DST_RAM,
++                           .write_enabled = event_info.needs_seqno).value);
++   }
++   if (event_info.needs_seqno) {
++      tu_cs_emit_qw(cs, dev->global_bo->iova + gb_offset(seqno_dummy));
++      tu_cs_emit(cs, 0);
++   }
++}
++
++template <chip CHIP>
++static void
++tu_emit_submit_preamble(struct tu_device *dev, struct tu_cs *cs)
++{
++   const struct tu_physical_device *phys_dev = dev->physical_device;
++
++   if (CHIP == A6XX) {
++      tu_emit_event_write_dev<CHIP>(dev, cs, FD_CACHE_INVALIDATE);
++   } else {
++      tu7_thread_control(cs, CP_SET_THREAD_BOTH);
++
++      tu_emit_event_write_dev<CHIP>(dev, cs, FD_CCU_INVALIDATE_COLOR);
++      tu_emit_event_write_dev<CHIP>(dev, cs, FD_CCU_INVALIDATE_DEPTH);
++      tu_emit_event_write_dev<CHIP>(dev, cs, FD_LRZ_INVALIDATE);
++      tu_emit_event_write_dev<CHIP>(dev, cs, FD_CACHE_INVALIDATE);
++      tu_cs_emit_wfi(cs);
++   }
++
++   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
++         .vs_state = true,
++         .hs_state = true,
++         .ds_state = true,
++         .gs_state = true,
++         .fs_state = true,
++         .cs_state = true,
++         .cs_uav = true,
++         .gfx_uav = true,
++         .cs_shared_const = true,
++         .gfx_shared_const = true,
++         .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
++         .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
++
++   tu_cs_emit_wfi(cs);
++
++   if (dev->dbg_cmdbuf_stomp_cs) {
++      tu_cs_emit_call(cs, dev->dbg_cmdbuf_stomp_cs);
++   }
++
++   tu6_init_static_regs<CHIP>(dev, cs);
++   tu_init_hw_rp<CHIP>(cs);
++
++   emit_rb_ccu_cntl<CHIP>(cs, dev, true);
++   emit_vpc_attr_buf<CHIP>(cs, dev, true);
++
++   if (FD_QUIRK(phys_dev->info, QCTDD09112208_cmdbuf_start_cs)) {
++      tu_cs_reserve(cs, 3 + 4);
++      tu_cs_emit_pkt7(cs, CP_COND_REG_EXEC, 2);
++      tu_cs_emit(cs, CP_COND_REG_EXEC_0_MODE(THREAD_MODE) |
++                     CP_COND_REG_EXEC_0_BR | CP_COND_REG_EXEC_0_LPAC);
++      tu_cs_emit(cs, RENDER_MODE_CP_COND_REG_EXEC_1_DWORDS(4));
++      tu_cs_emit_ib(cs, &dev->cmdbuf_QCTDD09112208_cmdbuf_start_cs_entry);
++   }
++
++   tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
++   tu_cs_emit_qw(cs, dev->bin_preamble_entry.bo->iova +
++                     dev->bin_preamble_entry.offset);
++   tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(dev->bin_preamble_entry.size /
++                                        sizeof(uint32_t)) |
++                  CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE));
++
++   if (CHIP >= A7XX) {
++      tu7_thread_control(cs, CP_SET_THREAD_BV);
++
++      tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
++      tu_cs_emit_qw(cs, dev->bin_preamble_bv_entry.bo->iova +
++                        dev->bin_preamble_bv_entry.offset);
++      tu_cs_emit(cs, CP_SET_AMBLE_2_DWORDS(dev->bin_preamble_bv_entry.size /
++                                           sizeof(uint32_t)) |
++                     CP_SET_AMBLE_2_TYPE(BIN_PREAMBLE_AMBLE_TYPE));
++
++      tu7_thread_control(cs, CP_SET_THREAD_BOTH);
++
++      tu7_set_pred_mask(cs, (1u << TU_PREDICATE_VTX_STATS_RUNNING) |
++                            (1u << TU_PREDICATE_VTX_STATS_NOT_RUNNING),
++                            (1u << TU_PREDICATE_VTX_STATS_NOT_RUNNING));
++   }
++
++   tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
++   tu_cs_emit_qw(cs, 0);
++   tu_cs_emit(cs, CP_SET_AMBLE_2_TYPE(PREAMBLE_AMBLE_TYPE));
++
++   tu_cs_emit_pkt7(cs, CP_SET_AMBLE, 3);
++   tu_cs_emit_qw(cs, 0);
++   tu_cs_emit(cs, CP_SET_AMBLE_2_TYPE(POSTAMBLE_AMBLE_TYPE));
++
++   tu_cs_sanity_check(cs);
++}
++TU_GENX(tu_emit_submit_preamble);
++
++template <chip CHIP>
++static void
++tu_emit_submit_postamble(struct tu_device *dev, struct tu_cs *cs)
++{
++
++   if (CHIP >= A7XX) {
++      tu7_thread_control(cs, CP_SET_THREAD_BR);
++   }
++   tu_emit_event_write_dev<CHIP>(dev, cs, FD_CCU_CLEAN_COLOR);
++   tu_emit_event_write_dev<CHIP>(dev, cs, FD_CCU_CLEAN_DEPTH);
++   tu_cs_emit_wfi(cs);
++   if (CHIP >= A7XX) {
++      tu7_thread_control(cs, CP_SET_THREAD_BOTH);
++   }
++   tu_cs_sanity_check(cs);
++}
++TU_GENX(tu_emit_submit_postamble);
++
++VkResult
++tu_init_submit_ambles(struct tu_device *device)
++{
++   const char *no_pre = getenv("TU_NO_SUBMIT_PREAMBLE");
++   if (no_pre && no_pre[0] == '1') {
++      device->submit_preamble_cs = NULL;
++      device->submit_postamble_cs = NULL;
++      return VK_SUCCESS;
++   }
++
++   struct tu_cs *pre = static_cast<struct tu_cs *>(calloc(1, sizeof(struct tu_cs)));
++   struct tu_cs *post = static_cast<struct tu_cs *>(calloc(1, sizeof(struct tu_cs)));
++   if (!pre || !post) {
++      free(pre);
++      free(post);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++
++   tu_cs_init_ib1(pre, device, TU_CS_MODE_GROW, 1024, "submit preamble cs");
++   tu_cs_begin(pre);
++   TU_CALLX(device, tu_emit_submit_preamble)(device, pre);
++   tu_cs_end(pre);
++
++   tu_cs_init_ib1(post, device, TU_CS_MODE_GROW, 64, "submit postamble cs");
++   tu_cs_begin(post);
++   TU_CALLX(device, tu_emit_submit_postamble)(device, post);
++   tu_cs_end(post);
++
++   if (tu_cs_get_status(pre) != VK_SUCCESS || tu_cs_get_status(post) != VK_SUCCESS) {
++      tu_cs_finish(pre);
++      tu_cs_finish(post);
++      free(pre);
++      free(post);
++      return VK_SUCCESS;
++   }
++
++   device->submit_preamble_cs = pre;
++   device->submit_postamble_cs = post;
++   return VK_SUCCESS;
++}
++
+ template <chip CHIP>
+ static void
+ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
+    struct tu_device *dev = cmd->device;
+    const struct tu_physical_device *phys_dev = dev->physical_device;
++   /* Fast path: heavy HW init (WFIs, cache invalidations, static regs, amble
++    * setup) is already emitted once per vkQueueSubmit via submit_preamble_cs.
++    * Here we only clear draw states and emit per-cmdbuf A7XX+ patchpoints.
++    */
++   if (dev->submit_preamble_cs) {
++      if (CHIP >= A7XX) {
++         /* Ensure both BV and BR see tu_disable_draw_states and PIPE_SET_BR_OFFSET
++          * even if an earlier CB in the same vkQueueSubmit left thread mode in BR.
++          */
++         tu7_thread_control(cs, CP_SET_THREAD_BOTH);
++      }
++
++      cmd->state.cache.pending_flush_bits &=
++         ~(TU_CMD_FLAG_WAIT_FOR_IDLE | TU_CMD_FLAG_CACHE_INVALIDATE);
++      cmd->state.ccu_state = TU_CMD_CCU_GMEM;
++
++      tu_disable_draw_states(cmd, cs);
++
++      if (CHIP >= A7XX) {
++         if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
++            tu_cs_set_writeable(cs, true);
++
++         tu_cs_emit_pkt7(cs, CP_BV_BR_COUNT_OPS, 2);
++         tu_cs_emit(cs, CP_BV_BR_COUNT_OPS_0_OP(PIPE_SET_BR_OFFSET));
++
++         struct tu_vis_stream_patchpoint *patchpoint =
++            &cmd->vis_stream_count_patchpoint;
++         patchpoint->data = cs->cur;
++         patchpoint->iova = tu_cs_get_cur_iova(cs);
++         tu_cs_emit(cs, 1);
++
++         if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
++            tu_cs_set_writeable(cs, false);
++
++         tu7_set_thread_br_patchpoint(cmd, cs, false);
++      }
++
++      tu_cs_sanity_check(cs);
++      return;
++   }
++
+ 
+    if (CHIP == A6XX) {
+       tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+@@ -4298,11 +4573,11 @@ tu_create_cmd_buffer(struct vk_command_pool *pool,
        }
     }
+ 
+-   tu_cs_init_ib1(&cmd_buffer->cs, device, TU_CS_MODE_GROW, 4096, "cmd cs");
+-   tu_cs_init(&cmd_buffer->draw_cs, device, TU_CS_MODE_GROW, 4096, "draw cs");
+-   tu_cs_init(&cmd_buffer->tile_store_cs, device, TU_CS_MODE_GROW, 2048, "tile store cs");
+-   tu_cs_init(&cmd_buffer->draw_epilogue_cs, device, TU_CS_MODE_GROW, 4096, "draw epilogue cs");
+-   tu_cs_init(&cmd_buffer->sub_cs, device, TU_CS_MODE_SUB_STREAM, 2048, "draw sub cs");
++   tu_cs_init_ib1(&cmd_buffer->cs, device, TU_CS_MODE_GROW, 32768, "cmd cs");
++   tu_cs_init(&cmd_buffer->draw_cs, device, TU_CS_MODE_GROW, 32768, "draw cs");
++   tu_cs_init(&cmd_buffer->tile_store_cs, device, TU_CS_MODE_GROW, 16384, "tile store cs");
++   tu_cs_init(&cmd_buffer->draw_epilogue_cs, device, TU_CS_MODE_GROW, 16384, "draw epilogue cs");
++   tu_cs_init(&cmd_buffer->sub_cs, device, TU_CS_MODE_SUB_STREAM, 16384, "draw sub cs");
+    tu_cs_init(&cmd_buffer->pre_chain.draw_cs, device, TU_CS_MODE_GROW, 4096, "prechain draw cs");
+    tu_cs_init(&cmd_buffer->pre_chain.draw_epilogue_cs, device, TU_CS_MODE_GROW, 4096, "prechain draw epiligoue cs");
+ 
+@@ -5500,10 +5775,17 @@ tu_EndCommandBuffer(VkCommandBuffer commandBuffer)
+        cmd_buffer->state.suspend_resume == SR_IN_CHAIN ||
+        cmd_buffer->state.suspend_resume == SR_IN_CHAIN_AFTER_PRE_CHAIN) {
+       tu_clean_all_pending(&cmd_buffer->state.cache);
+-      cmd_buffer->state.cache.flush_bits |=
+-         TU_CMD_FLAG_CCU_CLEAN_COLOR |
+-         TU_CMD_FLAG_CCU_CLEAN_DEPTH;
+-      tu_emit_cache_flush<CHIP>(cmd_buffer);
++      if (!cmd_buffer->device->submit_postamble_cs) {
++         cmd_buffer->state.cache.flush_bits |=
++            TU_CMD_FLAG_CCU_CLEAN_COLOR |
++            TU_CMD_FLAG_CCU_CLEAN_DEPTH;
++         tu_emit_cache_flush<CHIP>(cmd_buffer);
++      } else if (cmd_buffer->state.ccu_state == TU_CMD_CCU_SYSMEM) {
++         /* Restore GMEM CCU invariant for subsequent CBs in this submit. */
++         tu_emit_cache_flush_ccu<CHIP>(cmd_buffer, &cmd_buffer->cs, TU_CMD_CCU_GMEM);
++      } else if (cmd_buffer->state.cache.flush_bits) {
++         tu_emit_cache_flush<CHIP>(cmd_buffer);
++      }
+    }
+ 
+    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+@@ -5606,7 +5888,12 @@ tu_bind_fs(struct tu_cmd_buffer *cmd, struct tu_shader *fs)
+ static void
+ tu_pipeline_update_rp_state(struct tu_cmd_state *cmd_state)
+ {
++   bool subpass_has_feedback =
++      cmd_state->subpass &&
++      (cmd_state->subpass->feedback_loop_color ||
++       cmd_state->subpass->feedback_loop_ds);
+    if (cmd_state->pipeline_disable_gmem &&
++       subpass_has_feedback &&
+        !cmd_state->rp.disable_gmem) {
+       /* VK_EXT_attachment_feedback_loop_layout allows feedback loop to involve
+        * not only input attachments but also sampled images or image resources.
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index c38e3c0..547bf72 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -1024,6 +1024,7 @@ _tu_create_fdm_bin_patchpoint(struct tu_cmd_buffer *cmd,
+    _tu_create_fdm_bin_patchpoint(cmd, cs, size, flags, apply, &state, sizeof(state))
+ 
+ VkResult tu_init_bin_preamble(struct tu_device *device);
++VkResult tu_init_submit_ambles(struct tu_device *device);
+ 
+ template <chip CHIP>
+ void tu_init_hw_rp(struct tu_cs *cs);
 diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
-index 62ebfd0..adb4e9c 100644
+index 934a90d..77baf06 100644
 --- a/src/freedreno/vulkan/tu_device.cc
 +++ b/src/freedreno/vulkan/tu_device.cc
 @@ -8,6 +8,10 @@
@@ -60,26 +475,24 @@ index 62ebfd0..adb4e9c 100644
  
  #include "tu_device.h"
 +#if defined(__APPLE__) && defined(TU_HAS_MSM)
-+#include <xf86drm.h>   /* hakios_drm_host_surface_at (src/hakios-drm) */
-+extern thread_local const void *tu_darwin_host_pointer;
++#include <xf86drm.h>
++thread_local const void *tu_darwin_host_pointer;
 +#endif
  
- #include "drm-uapi/drm_fourcc.h"
- #include "fdl/freedreno_layout.h"
-@@ -269,6 +273,12 @@ get_device_extensions(const struct tu_physical_device *device,
+ #ifdef MAJOR_IN_MKDEV
+ #include <sys/mkdev.h>
+@@ -348,6 +352,10 @@ get_device_extensions(const struct tu_physical_device *device,
        .EXT_extended_dynamic_state2 = true,
        .EXT_extended_dynamic_state3 = true,
        .EXT_external_memory_dma_buf = true,
 +#if defined(__APPLE__) && defined(TU_HAS_MSM)
-+      /* the memory of IOSurfaces, by their address (src/hakios-drm: hakios_drm_host_surface) */
 +      .EXT_external_memory_host = true,
-+      /* linear images rendered in place, as the hardware does (metal2vulkan renders an IOSurface so, not through a copy) */
 +      .NV_linear_color_attachment = true,
 +#endif
-       .EXT_filter_cubic = device->info->a6xx.has_tex_filter_cubic,
+       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
        .EXT_fragment_density_map = true,
-       .EXT_global_priority = true,
-@@ -697,6 +707,9 @@ tu_get_features(struct tu_physical_device *pdevice,
+       .EXT_fragment_density_map_offset = true,
+@@ -862,6 +870,9 @@ tu_get_features(struct tu_physical_device *pdevice,
  
     /* VK_EXT_rasterization_order_attachment_access */
     features->rasterizationOrderColorAttachmentAccess = true;
@@ -89,25 +502,33 @@ index 62ebfd0..adb4e9c 100644
     features->rasterizationOrderDepthAttachmentAccess = true;
     features->rasterizationOrderStencilAttachmentAccess = true;
  
-@@ -1160,6 +1173,9 @@ tu_get_properties(struct tu_physical_device *pdevice,
+@@ -1418,6 +1429,9 @@ tu_get_properties(struct tu_physical_device *pdevice,
  
     /* VK_EXT_custom_border_color */
     props->maxCustomBorderColorSamplers = TU_BORDER_COLOR_COUNT;
 +#if defined(__APPLE__) && defined(TU_HAS_MSM)
-+   props->minImportedHostPointerAlignment = 16384;     /* a page of Darwin's */
++   props->minImportedHostPointerAlignment = 16384;
 +#endif
  
     /* VK_KHR_performance_query */
     props->allowCommandBufferQueryCopies = false;
-@@ -2709,6 +2725,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3262,6 +3276,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+    }
+ 
+    tu_init_dbg_reg_stomper(device);
++   tu_init_submit_ambles(device);
+ 
+    /* Initialize a condition variable for timeline semaphore */
+    pthread_condattr_t condattr;
+@@ -3271,6 +3286,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                   "pthread condattr init");
        goto fail_timeline_cond;
     }
-+#ifndef __APPLE__   /* (Darwin's condition variables have no clock to choose: timed waits go by the realtime one) */
++#ifndef __APPLE__
     if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
        pthread_condattr_destroy(&condattr);
        result = vk_startup_errorf(physical_device->instance,
-@@ -2716,6 +2733,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -3278,6 +3294,7 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
                                   "pthread condattr clock setup");
        goto fail_timeline_cond;
     }
@@ -115,13 +536,26 @@ index 62ebfd0..adb4e9c 100644
     if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
        pthread_condattr_destroy(&condattr);
        result = vk_startup_errorf(physical_device->instance,
-@@ -3015,6 +3033,16 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
+@@ -3445,6 +3462,14 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       tu_cs_finish(device->dbg_cmdbuf_stomp_cs);
+       free(device->dbg_cmdbuf_stomp_cs);
+    }
++   if (device->submit_preamble_cs) {
++      tu_cs_finish(device->submit_preamble_cs);
++      free(device->submit_preamble_cs);
++   }
++   if (device->submit_postamble_cs) {
++      tu_cs_finish(device->submit_postamble_cs);
++      free(device->submit_postamble_cs);
++   }
+ 
+    if (device->dbg_renderpass_stomp_cs) {
+       tu_cs_finish(device->dbg_renderpass_stomp_cs);
+@@ -3597,6 +3622,14 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName)
     return tu_GetInstanceProcAddr(instance, pName);
  }
  
 +#ifdef __APPLE__
-+/* No Vulkan loader on Darwin: the driver is the loader too, for what opens it by the loader's entry point
-+ * (metal2vulkan, through ash::Entry::load_from). */
 +extern "C" PUBLIC VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 +vkGetInstanceProcAddr(VkInstance instance, const char *pName)
 +{
@@ -129,32 +563,33 @@ index 62ebfd0..adb4e9c 100644
 +}
 +#endif
 +
- VKAPI_ATTR VkResult VKAPI_CALL
- tu_AllocateMemory(VkDevice _device,
-                   const VkMemoryAllocateInfo *pAllocateInfo,
-@@ -3064,6 +3092,17 @@ tu_AllocateMemory(VkDevice _device,
+ static VkResult
+ tu_add_to_heap(struct tu_device *dev, struct tu_bo *bo)
+ {
+@@ -3821,6 +3854,22 @@ tu_AllocateMemory(VkDevice _device,
           /* take ownership and close the fd */
           close(fd_info->fd);
        }
 +#if defined(__APPLE__) && defined(TU_HAS_MSM)
 +   } else if (const VkImportMemoryHostPointerInfoEXT *host_info =
 +                 vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT)) {
-+      /* an IOSurface's memory: the kernel makes a buffer of the surface (as of a dma-buf, whose fd is its ID here) */
-+      /* any other pages (or stale/wrapped surface fallback): the kernel wires them (its userptr; "fd" -1) */
 +      uint32_t surface = hakios_drm_host_surface_at(host_info->pHostPointer, pAllocateInfo->allocationSize);
 +      result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-+      if (surface != 0)
-+         result = tu_bo_init_dmabuf(device, &mem->bo, pAllocateInfo->allocationSize, (int) surface);
++      if (surface != 0) {
++         result = tu_bo_init_dmabuf(device, &mem->bo, pAllocateInfo->allocationSize, alignment, alloc_flags, (int) surface);
++      }
 +      if (result != VK_SUCCESS) {
++         /* Fall back to HakiosGPU::userBuffer() if host pointer is not a live kernel-backed IOSurface
++          * (stale host_surfaces entry, WrapClientImage IOSurface, or regular heap/mmap no-copy buffer). */
 +         tu_darwin_host_pointer = host_info->pHostPointer;
-+         result = tu_bo_init_dmabuf(device, &mem->bo, pAllocateInfo->allocationSize, -1);
++         result = tu_bo_init_dmabuf(device, &mem->bo, pAllocateInfo->allocationSize, alignment, alloc_flags, -1);
 +         tu_darwin_host_pointer = NULL;
 +      }
 +#endif
     } else if (mem->vk.ahardware_buffer) {
- #if DETECT_OS_ANDROID
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
        const native_handle_t *handle = AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer);
-@@ -3402,6 +3441,21 @@ tu_GetMemoryFdPropertiesKHR(VkDevice _device,
+@@ -4552,6 +4601,20 @@ tu_GetMemoryFdPropertiesKHR(VkDevice _device,
     return VK_SUCCESS;
  }
  
@@ -166,9 +601,8 @@ index 62ebfd0..adb4e9c 100644
 +                                     VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
 +{
 +   VK_FROM_HANDLE(tu_device, device, _device);
-+   /* an IOSurface's memory, or pages of this process's own (whole ones): any type */
 +   pMemoryHostPointerProperties->memoryTypeBits =
-+      ((uintptr_t) pHostPointer & 16383) == 0 ? (1 << device->physical_device->memory.type_count) - 1 : 0;
++      ((uintptr_t) pHostPointer & 16383) == 0 ? (1 << device->physical_device->memory.non_lazy_type_count) - 1 : 0;
 +   return VK_SUCCESS;
 +}
 +#endif
@@ -176,11 +610,24 @@ index 62ebfd0..adb4e9c 100644
  VKAPI_ATTR void VKAPI_CALL
  tu_GetPhysicalDeviceMultisamplePropertiesEXT(
     VkPhysicalDevice                            physicalDevice,
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index ad04ff6..ded32b4 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -463,6 +463,8 @@ struct tu_device
+ 
+    struct tu_cs *dbg_cmdbuf_stomp_cs;
+    struct tu_cs *dbg_renderpass_stomp_cs;
++   struct tu_cs *submit_preamble_cs;
++   struct tu_cs *submit_postamble_cs;
+ 
+ #ifdef TU_HAS_VIRTIO
+    struct tu_virtio_device *vdev;
 diff --git a/src/freedreno/vulkan/tu_formats.cc b/src/freedreno/vulkan/tu_formats.cc
-index cb134a9..3ac1bf9 100644
+index d750f10..51b9356 100644
 --- a/src/freedreno/vulkan/tu_formats.cc
 +++ b/src/freedreno/vulkan/tu_formats.cc
-@@ -236,6 +236,10 @@ tu_physical_device_get_format_properties(
+@@ -333,6 +333,10 @@ tu_physical_device_get_format_properties(
      * DEPTH_STENCIL_ATTACHMENT_BIT for the optimal features.
      */
     linear = optimal;
@@ -191,21 +638,42 @@ index cb134a9..3ac1bf9 100644
     if (tu6_pipe2depth(vk_format) != DEPTH6_NONE)
        optimal |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
  
+diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+index 5babdee..b0d8801 100644
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -505,8 +505,25 @@ format_list_ubwc_possible(struct tu_device *dev,
+     * UBWC-incompatible format may be used.
+     * TODO: limit based on compatiblity class
+     */
+-   if (!fmt_list || !fmt_list->viewFormatCount)
++   if (!fmt_list || !fmt_list->viewFormatCount) {
++#if defined(__APPLE__) && defined(TU_HAS_MSM)
++      /* On a7xx_gen3+ / a8xx (ubwc_all_formats_compatible), mutable color
++       * images created without an explicit format list (e.g. metal2vulkan
++       * offscreen render targets) can safely use UBWC when the base format
++       * supports it (can still be disabled via TU_DEBUG=noubwc).
++       */
++      if (dev->physical_device->info->props.ubwc_all_formats_compatible &&
++          !vk_format_is_compressed(create_info->format) &&
++          !vk_format_is_depth_or_stencil(create_info->format) &&
++          ubwc_possible(dev, create_info->format, create_info->imageType,
++                        create_info->flags, create_info->usage,
++                        create_info->usage, dev->physical_device->info,
++                        create_info->samples, create_info->mipLevels,
++                        dev->use_z24uint_s8uint))
++         return true;
++#endif
+       return false;
++   }
+ 
+    for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+       if (!ubwc_possible(dev, fmt_list->pViewFormats[i],
 diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
-index 80e3900..3f00525 100644
+index efe6924..bc4871d 100644
 --- a/src/freedreno/vulkan/tu_knl.cc
 +++ b/src/freedreno/vulkan/tu_knl.cc
-@@ -24,6 +24,9 @@
- 
- #include "tu_device.h"
- #include "tu_knl.h"
-+#ifdef __APPLE__
-+#include <sys/sysctl.h>
-+#endif
- #include "tu_queue.h"
- #include "tu_rmv.h"
- 
-@@ -124,7 +127,11 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
+@@ -160,7 +160,11 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
           return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
                            "Failed to replace mapping with reserved memory");
     } else {
@@ -217,29 +685,11 @@ index 80e3900..3f00525 100644
     }
  
     bo->map = NULL;
-@@ -194,7 +201,14 @@ tu_get_l1_dcache_size()
- if (!(DETECT_ARCH_AARCH64 || DETECT_ARCH_X86 || DETECT_ARCH_X86_64))
-    return 0;
- 
--#if DETECT_ARCH_AARCH64 &&                                                   \
-+#if defined(__APPLE__)
-+   /* CTR_EL0 is not readable from user space on Darwin: */
-+   int64_t line = 0;
-+   size_t size = sizeof(line);
-+   if (sysctlbyname("hw.cachelinesize", &line, &size, NULL, 0) != 0)
-+      return 64;
-+   return line;
-+#elif DETECT_ARCH_AARCH64 &&                                                   \
-    (!defined(_SC_LEVEL1_DCACHE_LINESIZE) || DETECT_OS_ANDROID)
-    /* Bionic does not implement _SC_LEVEL1_DCACHE_LINESIZE properly: */
-    uint64_t ctr_el0;
-@@ -352,6 +366,41 @@ tu_enumerate_devices(struct vk_instance *vk_instance)
+@@ -386,6 +390,39 @@ tu_enumerate_devices(struct vk_instance *vk_instance)
        mesa_logi("Found compatible device '%s'.", path);
  
     return result;
 +#elif defined(__APPLE__) && defined(TU_HAS_MSM)
-+   /* Darwin: no DRM nodes to list. The one GPU is the kernel's service HakiosGPU, which speaks msm's requests through
-+    * the stand-in for libdrm (src/hakios-drm); its file descriptor means nothing but "the connection". */
 +   struct tu_instance *instance =
 +      container_of(vk_instance, struct tu_instance, vk);
 +   struct tu_physical_device *device = NULL;
@@ -275,11 +725,99 @@ index 80e3900..3f00525 100644
  #else
     return VK_ERROR_INCOMPATIBLE_DRIVER;
  #endif
-diff --git a/src/freedreno/vulkan/tu_knl_drm.cc b/src/freedreno/vulkan/tu_knl_drm.cc
-index 27916d0..569b1d6 100644
---- a/src/freedreno/vulkan/tu_knl_drm.cc
-+++ b/src/freedreno/vulkan/tu_knl_drm.cc
-@@ -72,7 +72,11 @@ tu_drm_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+index 83af77f..c69f54c 100644
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -11,6 +11,9 @@
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <xf86drm.h>
++#ifdef __APPLE__
++extern thread_local const void *tu_darwin_host_pointer;
++#endif
+ 
+ #include "util/hash_table.h"
+ #include "util/libsync.h"
+@@ -64,7 +67,11 @@ tu_drm_set_debuginfo(int fd)
+ static VkResult
+ msm_device_init(struct tu_device *dev)
+ {
++#ifdef __APPLE__
++   int fd = drmOpenWithType("msm", NULL, DRM_NODE_RENDER);
++#else
+    int fd = open(dev->physical_device->fd_path, O_RDWR | O_CLOEXEC);
++#endif
+    if (fd < 0) {
+       return vk_startup_errorf(
+             dev->physical_device->instance, VK_ERROR_INITIALIZATION_FAILED,
+@@ -745,9 +752,15 @@ msm_bo_init_dmabuf(struct tu_device *dev,
+ {
+    flags = static_cast<enum tu_bo_alloc_flags>(flags | TU_BO_ALLOC_DMABUF);
+ 
++#ifdef __APPLE__
++   struct hakios_drm_surface described = { .surface = (uint32_t) prime_fd };
++   off_t real_size = prime_fd < 0 ? (off_t) size
++                   : hakios_drm_surface(dev->fd, &described) == 0 ? (off_t) described.size : -1;
++#else
+    /* lseek() to get the real size */
+    off_t real_size = lseek(prime_fd, 0, SEEK_END);
+    lseek(prime_fd, 0, SEEK_SET);
++#endif
+    if (real_size < 0 || static_cast<uint64_t>(real_size) < size)
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+ 
+@@ -763,12 +776,27 @@ msm_bo_init_dmabuf(struct tu_device *dev,
+    u_rwlock_wrlock(&dev->dma_bo_lock);
+ 
+    uint32_t gem_handle;
++#ifdef __APPLE__
++   int ret = prime_fd < 0 ? hakios_drm_user_memory(dev->fd, tu_darwin_host_pointer, size, &gem_handle)
++                          : drmPrimeFDToHandle(dev->fd, prime_fd, &gem_handle);
++   if (ret) {
++      int err = errno;
++      static int said;
++      if (said++ < 8)
++         mesa_loge("import of %s %p (%llu bytes) refused: %s", prime_fd < 0 ? "host pages" : "IOSurface",
++                   prime_fd < 0 ? tu_darwin_host_pointer : (const void *)(uintptr_t) prime_fd,
++                   (unsigned long long) size, strerror(err));
++      u_rwlock_wrunlock(&dev->dma_bo_lock);
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   }
++#else
+    int ret = drmPrimeFDToHandle(dev->fd, prime_fd,
+                                 &gem_handle);
+    if (ret) {
+       u_rwlock_wrunlock(&dev->dma_bo_lock);
+       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+    }
++#endif
+ 
+    uint64_t iova;
+ 
+@@ -808,6 +836,13 @@ out_unlock:
+ static VkResult
+ msm_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+ {
++#ifdef __APPLE__
++   if (placed_addr != NULL)
++      return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
++   void *map = hakios_drm_map(dev->fd, bo->gem_handle, bo->size);
++   if (map == NULL)
++      return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
++#else
+    uint64_t offset = tu_gem_info(dev, bo->gem_handle, MSM_INFO_GET_OFFSET);
+    if (!offset)
+       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+@@ -818,6 +853,7 @@ msm_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+                     dev->fd, offset);
+    if (map == MAP_FAILED)
+       return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
++#endif
+ 
+    bo->map = map;
+    TU_RMV(bo_map, dev, bo);
+@@ -883,7 +919,11 @@ msm_bo_finish(struct tu_device *dev, struct tu_bo *bo)
  
     if (bo->map) {
        TU_RMV(bo_unmap, dev, bo);
@@ -291,138 +829,206 @@ index 27916d0..569b1d6 100644
     }
  
     TU_RMV(bo_destroy, dev, bo);
-diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
-index 08831e7..d2a7d07 100644
---- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
-+++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
-@@ -191,7 +191,12 @@ tu_drm_is_memory_type_supported(int fd, uint32_t flags)
- static VkResult
- msm_device_init(struct tu_device *dev)
- {
-+#ifdef __APPLE__
-+   /* no device node: a descriptor of the one connection to HakiosGPU (src/hakios-drm) */
-+   int fd = drmOpenWithType("msm", NULL, DRM_NODE_RENDER);
-+#else
-    int fd = open(dev->physical_device->fd_path, O_RDWR | O_CLOEXEC);
-+#endif
-    if (fd < 0) {
-       return vk_startup_errorf(
-             dev->physical_device->instance, VK_ERROR_INITIALIZATION_FAILED,
-@@ -674,15 +679,28 @@ msm_bo_init(struct tu_device *dev,
+@@ -1001,26 +1041,39 @@ msm_queue_submit(struct tu_queue *queue, void *_submit,
+    uint32_t extra_signal_count =
+       (queue->type == TU_QUEUE_GFX && has_vm_bind) ? 1 : 0;
+ 
++   struct drm_msm_syncobj in_syncobjs_stack[16];
++   struct drm_msm_syncobj out_syncobjs_stack[16];
++   uint32_t total_in = wait_count + extra_wait_count;
++   uint32_t total_out = signal_count + extra_signal_count;
++
+    /* Allocate without wait timeline semaphores */
+-   in_syncobjs = static_cast<struct drm_msm_syncobj *>(vk_zalloc(
+-      &queue->device->vk.alloc,
+-      (wait_count + extra_wait_count) * sizeof(*in_syncobjs), 8,
+-      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+-
+-   if (in_syncobjs == NULL) {
+-      result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+-      goto fail_in_syncobjs;
++   if (total_in <= ARRAY_SIZE(in_syncobjs_stack)) {
++      memset(in_syncobjs_stack, 0, total_in * sizeof(*in_syncobjs));
++      in_syncobjs = in_syncobjs_stack;
++   } else {
++      in_syncobjs = static_cast<struct drm_msm_syncobj *>(vk_zalloc(
++         &queue->device->vk.alloc,
++         total_in * sizeof(*in_syncobjs), 8,
++         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
++      if (in_syncobjs == NULL) {
++         result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++         goto fail_in_syncobjs;
++      }
+    }
+ 
+    /* Allocate with signal timeline semaphores considered */
+-   out_syncobjs = static_cast<struct drm_msm_syncobj *>(vk_zalloc(
+-      &queue->device->vk.alloc,
+-      (signal_count + extra_signal_count) * sizeof(*out_syncobjs), 8,
+-      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
+-
+-   if (out_syncobjs == NULL) {
+-      result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+-      goto fail_out_syncobjs;
++   if (total_out <= ARRAY_SIZE(out_syncobjs_stack)) {
++      memset(out_syncobjs_stack, 0, total_out * sizeof(*out_syncobjs));
++      out_syncobjs = out_syncobjs_stack;
++   } else {
++      out_syncobjs = static_cast<struct drm_msm_syncobj *>(vk_zalloc(
++         &queue->device->vk.alloc,
++         total_out * sizeof(*out_syncobjs), 8,
++         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
++      if (out_syncobjs == NULL) {
++         result = vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++         goto fail_out_syncobjs;
++      }
+    }
+ 
+    for (uint32_t i = 0; i < wait_count; i++) {
+@@ -1296,9 +1349,11 @@ msm_queue_submit(struct tu_queue *queue, void *_submit,
+    }
+ 
+ fail_submit:
+-   vk_free(&queue->device->vk.alloc, out_syncobjs);
++   if (out_syncobjs != out_syncobjs_stack)
++      vk_free(&queue->device->vk.alloc, out_syncobjs);
+ fail_out_syncobjs:
+-   vk_free(&queue->device->vk.alloc, in_syncobjs);
++   if (in_syncobjs != in_syncobjs_stack)
++      vk_free(&queue->device->vk.alloc, in_syncobjs);
+ fail_in_syncobjs:
     return result;
  }
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+index 225ef8b..c3a01e1 100644
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -477,6 +477,12 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+          device, cmd_buffers, cmdbuf_count, &u_trace_submission_data);
+    }
  
-+#ifdef __APPLE__
-+/* the host pointer an import of "fd" -1 is of (tu_AllocateMemory, VK_EXT_external_memory_host) */
-+thread_local const void *tu_darwin_host_pointer;
-+#endif
-+
- static VkResult
- msm_bo_init_dmabuf(struct tu_device *dev,
-                    struct tu_bo **out_bo,
-                    uint64_t size,
-                    int prime_fd)
- {
-+#ifdef __APPLE__
-+   /* the "fd" is an IOSurface's ID (src/hakios-drm): its size is the kernel's answer; -1, the pages at
-+    * tu_darwin_host_pointer (VK_EXT_external_memory_host) */
-+   struct hakios_drm_surface described = { .surface = (uint32_t) prime_fd };
-+   off_t real_size = prime_fd < 0 ? (off_t) size
-+                   : hakios_drm_surface(dev->fd, &described) == 0 ? (off_t) described.size : -1;
-+#else
-    /* lseek() to get the real size */
-    off_t real_size = lseek(prime_fd, 0, SEEK_END);
-    lseek(prime_fd, 0, SEEK_SET);
-+#endif
-    if (real_size < 0 || (uint64_t) real_size < size)
-       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
- 
-@@ -699,8 +717,20 @@ msm_bo_init_dmabuf(struct tu_device *dev,
-    msm_vma_lock(dev);
- 
-    uint32_t gem_handle;
-+#ifdef __APPLE__
-+   int ret = prime_fd < 0 ? hakios_drm_user_memory(dev->fd, tu_darwin_host_pointer, size, &gem_handle)
-+                          : drmPrimeFDToHandle(dev->fd, prime_fd, &gem_handle);
-+   if (ret) {
-+      static int said;
-+      if (said++ < 8)
-+         mesa_loge("import of %s %p (%llu bytes) refused: %s", prime_fd < 0 ? "host pages" : "IOSurface",
-+                   prime_fd < 0 ? tu_darwin_host_pointer : (const void *) (uintptr_t) prime_fd,
-+                   (unsigned long long) size, strerror(errno));
++   if (cmdbuf_count > 0 && device->submit_preamble_cs) {
++      submit_add_entries(device, submit, &dump_cmds,
++                         device->submit_preamble_cs->entries,
++                         device->submit_preamble_cs->entry_count);
 +   }
-+#else
-    int ret = drmPrimeFDToHandle(dev->fd, prime_fd,
-                                 &gem_handle);
-+#endif
-    if (ret) {
-       msm_vma_unlock(dev);
-       u_rwlock_wrunlock(&dev->dma_bo_lock);
-@@ -735,6 +765,12 @@ msm_bo_init_dmabuf(struct tu_device *dev,
- static VkResult
- msm_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
- {
-+#ifdef __APPLE__
-+   /* no mmap() on a device here: the kernel's driver maps the buffer (src/hakios-drm) */
-+   if (placed_addr != NULL)
-+      return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
-+   void *map = hakios_drm_map(dev->fd, bo->gem_handle, bo->size);
-+#else
-    uint64_t offset = tu_gem_info(dev, bo->gem_handle, MSM_INFO_GET_OFFSET);
-    if (!offset)
-       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-@@ -743,6 +779,7 @@ msm_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
-    void *map = mmap(placed_addr, bo->size, PROT_READ | PROT_WRITE,
-                     MAP_SHARED | (placed_addr != NULL ? MAP_FIXED : 0),
-                     dev->fd, offset);
-+#endif
-    if (map == MAP_FAILED)
-       return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
++
+    for (uint32_t i = 0; i < cmdbuf_count; i++) {
+       struct tu_cmd_buffer *cmd_buffer = cmd_buffers[i];
+       struct tu_cs *cs = &cmd_buffer->cs;
+@@ -499,6 +505,12 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+       }
+    }
  
++   if (cmdbuf_count > 0 && device->submit_postamble_cs) {
++      submit_add_entries(device, submit, &dump_cmds,
++                         device->submit_postamble_cs->entries,
++                         device->submit_postamble_cs->entry_count);
++   }
++
+    autotune_cs = device->autotune->on_submit(cmd_buffers, cmdbuf_count);
+    if (autotune_cs) {
+       submit_add_entries(device, submit, &dump_cmds, autotune_cs->entries,
 diff --git a/src/freedreno/vulkan/tu_wsi.cc b/src/freedreno/vulkan/tu_wsi.cc
-index 57cf904..3e0a1b1 100644
+index 4db6d5e..cb7a0fe 100644
 --- a/src/freedreno/vulkan/tu_wsi.cc
 +++ b/src/freedreno/vulkan/tu_wsi.cc
-@@ -9,7 +9,9 @@
- #include "tu_wsi.h"
- 
- #include "vk_util.h"
-+#ifndef __APPLE__   /* (no DRM devices on Darwin: src/hakios-drm) */
- #include "wsi_common_drm.h"
-+#endif
+@@ -11,7 +11,9 @@
  #include "drm-uapi/drm_fourcc.h"
  
- #include "tu_device.h"
-@@ -26,7 +28,13 @@ tu_wsi_can_present_on_device(VkPhysicalDevice physicalDevice, int fd)
- {
- #ifdef HAVE_LIBDRM
-    VK_FROM_HANDLE(tu_physical_device, pdevice, physicalDevice);
-+#ifdef __APPLE__
-+   (void)fd;
-+   (void)pdevice;
-+   return true;   /* one GPU */
-+#else
-    return wsi_common_drm_devices_equal(fd, pdevice->local_fd);
+ #include "vk_util.h"
++#ifndef __APPLE__
+ #include "wsi_common_drm.h"
 +#endif
- #else
-    return true;
- #endif
+ 
+ #include "tu_device.h"
+ 
+diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+index d56ab8a..5cf6f63 100644
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -25,7 +25,11 @@
+ 
+ #include "util/macros.h"
+ #include "util/u_atomic.h"
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++#endif
+ 
++#ifndef __APPLE__
+ static uint32_t
+ get_ctr_el0(void)
+ {
+@@ -33,12 +37,15 @@ get_ctr_el0(void)
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
+ }
++#endif
+ 
++#ifndef __APPLE__
+ static uint32_t
+ get_ctr_cwg(void)
+ {
+    return (get_ctr_el0() >> 24) & 0xf;
+ }
++#endif
+ 
+ size_t
+ util_cache_granularity(void)
+@@ -60,7 +67,13 @@ util_cache_granularity(void)
+     * maximum across all CPU cores so this should really be the maximum that
+     * drivers and clients can assume.
+     */
++#ifdef __APPLE__
++   int64_t line = 0;
++   size_t lsize = sizeof(line);
++   size = (sysctlbyname("hw.cachelinesize", &line, &lsize, NULL, 0) == 0 && line > 0) ? (uint32_t)line : 64;
++#else
+    size = 4 << ((get_ctr_el0() >> 24) & 0xf);
++#endif
+ 
+    p_atomic_set(&cached_size, size);
+    return size;
+@@ -86,7 +99,11 @@ get_dmin_line(void)
+     * minimum across all CPU cores so this should be safe no matter what core
+     * we happen to be living on.
+     */
++#ifdef __APPLE__
++   size = util_cache_granularity();
++#else
+    size = 4 << ((get_ctr_el0() >> 16) & 0xf);
++#endif
+ 
+    p_atomic_set(&cached_size, size);
+    return size;
 diff --git a/src/util/libdrm.h b/src/util/libdrm.h
-index 4bfe1d2..0062655 100644
+index 8876ebe..3719c30 100644
 --- a/src/util/libdrm.h
 +++ b/src/util/libdrm.h
-@@ -27,7 +27,8 @@
-  * the proliferation of #ifdef'ery to support environments without libdrm.
-  */
+@@ -30,7 +30,7 @@
+ #ifndef LIBDRM_H
+ #define LIBDRM_H
  
 -#ifdef HAVE_LIBDRM
 +#if defined(HAVE_LIBDRM) || (defined(__APPLE__) && __has_include(<xf86drm.h>))
-+/* (Darwin: the stand-in for libdrm, src/hakios-drm, where a target has it on its include path) */
  #include <xf86drm.h>
  #else
  
+diff --git a/src/util/u_sync_provider.h b/src/util/u_sync_provider.h
+index 1b556be..afc0f69 100644
+--- a/src/util/u_sync_provider.h
++++ b/src/util/u_sync_provider.h
+@@ -37,7 +37,7 @@ struct util_sync_provider {
+    struct util_sync_provider * (*clone)(struct util_sync_provider *p);
+ };
+ 
+-#if HAVE_LIBDRM
++#if HAVE_LIBDRM || defined(__APPLE__)
+ struct util_sync_provider * util_sync_provider_drm(int drm_fd);
+ #else
+ static inline struct util_sync_provider *
 diff --git a/src/vulkan/wsi/meson.build b/src/vulkan/wsi/meson.build
-index 6933eb7..b7ea38d 100644
+index 403da70..16d2d2a 100644
 --- a/src/vulkan/wsi/meson.build
 +++ b/src/vulkan/wsi/meson.build
 @@ -5,7 +5,7 @@ files_vulkan_wsi = files('wsi_common.c')
@@ -434,34 +1040,3 @@ index 6933eb7..b7ea38d 100644
    files_vulkan_wsi += files('wsi_common_drm.c')
  endif
  
-diff --git a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
-index 5babdee..b0d8801 100644
---- a/src/freedreno/vulkan/tu_image.cc
-+++ b/src/freedreno/vulkan/tu_image.cc
-@@ -505,8 +505,25 @@ format_list_ubwc_possible(struct tu_device *dev,
-     * UBWC-incompatible format may be used.
-     * TODO: limit based on compatiblity class
-     */
--   if (!fmt_list || !fmt_list->viewFormatCount)
-+   if (!fmt_list || !fmt_list->viewFormatCount) {
-+#if defined(__APPLE__) && defined(TU_HAS_MSM)
-+      /* On a7xx_gen3+ / a8xx (ubwc_all_formats_compatible), mutable color
-+       * images created without an explicit format list (e.g. metal2vulkan
-+       * offscreen render targets) can safely use UBWC when the base format
-+       * supports it (can still be disabled via TU_DEBUG=noubwc).
-+       */
-+      if (dev->physical_device->info->props.ubwc_all_formats_compatible &&
-+          !vk_format_is_compressed(create_info->format) &&
-+          !vk_format_is_depth_or_stencil(create_info->format) &&
-+          ubwc_possible(dev, create_info->format, create_info->imageType,
-+                        create_info->flags, create_info->usage,
-+                        create_info->usage, dev->physical_device->info,
-+                        create_info->samples, create_info->mipLevels,
-+                        dev->use_z24uint_s8uint))
-+         return true;
-+#endif
-       return false;
-+   }
- 
-    for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
-       if (!ubwc_possible(dev, fmt_list->pViewFormats[i],
