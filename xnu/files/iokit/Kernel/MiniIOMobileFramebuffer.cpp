@@ -272,6 +272,7 @@ static TUNABLE(uint32_t, gDirectDram, "fb_direct_dram", 0);
 /* Boot-arg fb_direct_vsync=1: synchronize direct-scanout flips with DPU CTL_FLUSH/VSYNC + IOSurface useCount to eliminate flicker. */
 static TUNABLE(uint32_t, gDirectVsync, "fb_direct_vsync", 1);
 static TUNABLE(uint32_t, gDirectGpuSync, "fb_direct_gpu_sync", 0);
+static TUNABLE(uint32_t, gDirectDoubleRetire, "fb_direct_double_retire", 1);
 #define DIRECT_SLOT_COUNT 3
 static IOLock * gDirectLock;
 static bool gDirectReady;
@@ -605,9 +606,11 @@ public:
 	MiniIOSurface * fDirectCur;             /* surface currently scanned out by DPU (retained) */
 	MiniIOSurface * fDirectPending;         /* surface armed in CTL_FLUSH, awaiting next VSYNC latch (retained) */
 	MiniIOSurface * fDirectPrev;            /* previous surface kept until next flip completes (when !gDirectVsync) */
+	MiniIOSurface * fDirectRetiring;        /* previous fDirectCur held 1 extra VSYNC to prevent bottom-Dock flicker */
 	thread_call_t   fDirectRetireCall;      /* one-shot VSYNC-aligned callout to retire fDirectCur after latch */
 	unsigned        fDirectRetireRetries;
 	uint32_t        fDirectFlipFrame;
+	uint32_t        fDirectRetireFrame;
 	uint32_t        fDirectInFlight;        /* direct swaps queued or pending VSYNC latch */
 	uint32_t        fStatDirect;            /* frames presented via zero-copy direct scanout */
 	char            fFlipDiag[256];         /* diagnostic summary re-logged at t=60s */
@@ -659,6 +662,7 @@ public:
 	static void directRetireFired(thread_call_param_t self, thread_call_param_t unused);
 	void retireDirectPending(void);
 	void retireDirectPendingLocked(bool force);
+	void releaseDirectRetiringLocked(bool force);
 	void scheduleDirectRetireLocked(void);
 	void waitDirectFlipDone(void);
 	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
@@ -1750,10 +1754,11 @@ IOMobileFramebuffer::flipBegin(void)
 		}
 		/* Prefer a cont_splash slot not owned by any direct-scanout IOSurface, and never overwrite fDirectCur. */
 		uint32_t curPhys = fDirectCur != NULL ? fDirectCur->scanoutPhys : 0;
+		uint32_t retPhys = fDirectRetiring != NULL ? fDirectRetiring->scanoutPhys : 0;
 		unsigned chosen = 0;
 		bool found = false;
 		for (unsigned i = 0; i < fFlipCount; i++) {
-			if (!directSlotIsUsed(fFlipPhys[i]) && fFlipPhys[i] != curPhys) {
+			if (!directSlotIsUsed(fFlipPhys[i]) && fFlipPhys[i] != curPhys && fFlipPhys[i] != retPhys) {
 				chosen = i;
 				found = true;
 				break;
@@ -1761,7 +1766,7 @@ IOMobileFramebuffer::flipBegin(void)
 		}
 		if (!found) {
 			for (unsigned i = 0; i < fFlipCount; i++) {
-				if (fFlipPhys[i] != curPhys) {
+				if (fFlipPhys[i] != curPhys && fFlipPhys[i] != retPhys) {
 					chosen = i;
 					break;
 				}
@@ -1812,10 +1817,29 @@ IOMobileFramebuffer::flipCommit(void)
 	fFlipPending = (int) fFlipBack;
 }
 
-/* Under fLock: if DPU has latched fDirectPending at VSYNC, promote it to fDirectCur and release the old surface. */
+/* Under fLock: release fDirectRetiring once one additional full VSYNC has elapsed after latch. */
+void
+IOMobileFramebuffer::releaseDirectRetiringLocked(bool force)
+{
+	if (fDirectRetiring == NULL) {
+		return;
+	}
+	if (!force && fFlipEnabled && fBeamIntf != 0 &&
+	    *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT) == fDirectRetireFrame) {
+		return;
+	}
+	if (gDirectVsync) {
+		MiniIOSurfaceUseCount(fDirectRetiring, -1);
+	}
+	fDirectRetiring->release();
+	fDirectRetiring = NULL;
+}
+
+/* Under fLock: if DPU has latched fDirectPending at VSYNC, promote it to fDirectCur and retire the old surface. */
 void
 IOMobileFramebuffer::retireDirectPendingLocked(bool force)
 {
+	releaseDirectRetiringLocked(force);
 	if (fDirectPending == NULL) {
 		return;
 	}
@@ -1826,10 +1850,17 @@ IOMobileFramebuffer::retireDirectPendingLocked(bool force)
 		return;
 	}
 	if (fDirectCur != NULL) {
-		if (gDirectVsync) {
-			MiniIOSurfaceUseCount(fDirectCur, -1);
+		if (gDirectDoubleRetire && gDirectVsync && fBeamIntf != 0 && !force) {
+			/* Hold old fDirectCur for 1 extra VSYNC so bottom scanlines (Dock) never tear/flicker. */
+			releaseDirectRetiringLocked(true);
+			fDirectRetiring = fDirectCur;
+			fDirectRetireFrame = *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT);
+		} else {
+			if (gDirectVsync) {
+				MiniIOSurfaceUseCount(fDirectCur, -1);
+			}
+			fDirectCur->release();
 		}
-		fDirectCur->release();
 	}
 	fDirectCur = fDirectPending;
 	fDirectPending = NULL;
@@ -1838,6 +1869,9 @@ IOMobileFramebuffer::retireDirectPendingLocked(bool force)
 		__atomic_sub_fetch(&fDirectInFlight, 1, __ATOMIC_RELEASE);
 	}
 	IOLockWakeup(fLock, &fDirectInFlight, false);
+	if (fDirectRetiring != NULL) {
+		scheduleDirectRetireLocked();
+	}
 }
 
 /* Under fLock: arm a one-shot callout right after the upcoming hardware VSYNC so fDirectCur is retired promptly. */
@@ -1870,7 +1904,7 @@ IOMobileFramebuffer::retireDirectPending(void)
 	}
 	IOLockLock(fLock);
 	retireDirectPendingLocked(false);
-	if (fDirectPending != NULL && fDirectRetireCall != NULL && fDirectRetireRetries < 6) {
+	if ((fDirectPending != NULL || fDirectRetiring != NULL) && fDirectRetireCall != NULL && fDirectRetireRetries < 12) {
 		fDirectRetireRetries++;
 		uint64_t margin;
 		nanoseconds_to_absolutetime(500 * NSEC_PER_USEC, &margin);
@@ -2650,6 +2684,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 				delay_for_interval(50, NSEC_PER_USEC);
 			}
 			IOLockLock(fLock);
+			releaseDirectRetiringLocked(true);
 			if (fDirectCur != NULL) {
 				MiniIOSurfaceUseCount(fDirectCur, -1);
 				fDirectCur->release();

@@ -3350,6 +3350,23 @@ link_wait(void)
 }
 
 /* Everything the DSP says once it runs: its SMP2P item, its queue, and from that the datagrams, handed on from here. */
+extern int ml_get_max_cpu_number(void);
+extern processor_t processor_array[];
+extern processor_t thread_bind(processor_t processor);
+extern wait_result_t thread_block(thread_continue_t continuation);
+
+static void
+wifi_pin_to_cpu(void)
+{
+	int wifi_cpu = 0;
+	PE_parse_boot_argn("wifi_cpu", &wifi_cpu, sizeof(wifi_cpu));
+	if (wifi_cpu >= 0 && wifi_cpu <= ml_get_max_cpu_number() &&
+	    processor_array[wifi_cpu] != PROCESSOR_NULL) {
+		thread_bind(processor_array[wifi_cpu]);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+}
+
 static void
 link_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -3357,6 +3374,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct glink_packet *packet;
 	bool gave_up = false;
 
+	wifi_pin_to_cpu();
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
 	while (link_wanted) {
@@ -4554,6 +4572,8 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	static const uint8_t needed[] = { 1, 2, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
 	uint64_t began = now_us();
 	uint32_t done = 0, failed = 0;
+
+	wifi_pin_to_cpu();
 
 	/* the memory the radio is shown is one piece: taken now, while that is easy to find */
 	if (hakios_lx_prepare() != 0) {

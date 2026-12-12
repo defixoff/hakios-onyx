@@ -2333,7 +2333,7 @@ hm_boot_arg_set(const char *what)
 						hm_print("metal2vulkan: TU_AUTOTUNE_FLAGS=%s\n", value);
 					}
 				} else {
-					/* v17 default: route CoreAnimation passes to on-chip GMEM SRAM on Adreno 825. */
+					/* v19.5 default: route CoreAnimation passes to on-chip GMEM SRAM on Adreno 825. */
 					setenv("TU_AUTOTUNE_FLAGS", "big_gmem,tune_small", 0);
 				}
 			} else {
@@ -2390,9 +2390,15 @@ hm_boot_arg_set(const char *what)
 		if (&native_bridge_metal_variant_hook != NULL) {
 			native_bridge_metal_variant_hook = hm_m2v_variant;
 		}
-		char m2v_cache[64], mesa_cache[96];
+		char m2v_cache[256], mesa_cache[288];
 		snprintf(m2v_cache, sizeof(m2v_cache), "/private/var/tmp/m2v-u%u", (unsigned)geteuid());
-		mkdir(m2v_cache, 0700);
+		if (mkdir(m2v_cache, 0700) != 0 && errno != EEXIST) {
+			const char *tmp = getenv("TMPDIR");
+			if (tmp != NULL && tmp[0] != '\0') {
+				snprintf(m2v_cache, sizeof(m2v_cache), "%s/m2v-u%u", tmp, (unsigned)geteuid());
+				mkdir(m2v_cache, 0700);
+			}
+		}
 		snprintf(mesa_cache, sizeof(mesa_cache), "%s/mesa", m2v_cache);
 		mkdir(mesa_cache, 0700);
 		setenv("MESA_SHADER_CACHE_DIR", mesa_cache, 1);

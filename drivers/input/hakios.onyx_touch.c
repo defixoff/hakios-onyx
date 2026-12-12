@@ -783,13 +783,17 @@ onyx_gpi_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 	rx_data = (uint8_t *)(state->pool + ONYX_GPI_RX_DATA_OFF);
 	memcpy(tx_data, tx, length);
 	memset(rx_data, 0, length);
-	/* The active Novatek node in the recovery FDT caps SPI at 19.2 MHz. */
-	PE_parse_boot_argn("onyx_touch_spi_hz", &spi_hz, sizeof(spi_hz));
-	if (spi_hz < 100000 || spi_hz > ONYX_NVT_SPI_HZ || onyx_se_source_hz == 0) {
-		printf("onyx-touch: invalid SPI clock request %u source %u\n", spi_hz, onyx_se_source_hz);
-		return false;
+	/* Cache SPI clock divider once (Novatek FDT caps SPI at 19.2 MHz). */
+	static uint32_t cached_divider = 0;
+	if (cached_divider == 0) {
+		PE_parse_boot_argn("onyx_touch_spi_hz", &spi_hz, sizeof(spi_hz));
+		if (spi_hz < 100000 || spi_hz > ONYX_NVT_SPI_HZ || onyx_se_source_hz == 0) {
+			printf("onyx-touch: invalid SPI clock request %u source %u\n", spi_hz, onyx_se_source_hz);
+			return false;
+		}
+		cached_divider = (onyx_se_source_hz + spi_hz - 1) / spi_hz;
 	}
-	divider = (onyx_se_source_hz + spi_hz - 1) / spi_hz;
+	divider = cached_divider;
 	if (divider > 4095) {
 		printf("onyx-touch: SPI divider %u exceeds hardware field\n", divider);
 		return false;
@@ -843,6 +847,7 @@ onyx_gpi_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 		}
 	}
 	clock_interval_to_deadline(200, NSEC_PER_MSEC, &deadline);
+	unsigned spin = 0;
 	while (mach_absolute_time() < deadline) {
 		uint32_t fault = onyx_touch_rd(state->context + SMMU_CB_FSR);
 		if (fault & SMMU_FSR_ALL) {
@@ -864,7 +869,11 @@ onyx_gpi_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 			printf("onyx-touch: transport disabled after invalid completion; no retry\n");
 			return false;
 		}
-		delay_for_interval(100, NSEC_PER_USEC);
+		if (spin++ < 64) {
+			__asm__ volatile ("yield");
+		} else {
+			delay_for_interval(20, NSEC_PER_USEC);
+		}
 	}
 	printf("onyx-touch: GPI SPI transfer timed out (events %u/%u, tx-rp %#x rx-rp %#x err %#x)\n",
 	    events, required, onyx_touch_rd(onyx_gpi + GPI_CH_CONTEXT(0) + 0x10),
@@ -2107,14 +2116,25 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 				}
 			}
 		}
+		if (onyx_spi_transfer == onyx_gpi_transfer && onyx_gpi_state.transfer_failed) {
+			printf("onyx-touch: GPI SPI failed during polling; switching live to bitbang SPI\n");
+			onyx_bitbang_init();
+			onyx_spi_transfer = onyx_bitbang_transfer;
+			onyx_nvt_invalidate_page_cache();
+		}
 		if (!skip_full) {
 			bool got_thp = used_stream || onyx_nvt_read(ONYX_NVT_THP_BUF, thp_pkt, ONYX_NVT_THP_FRAME_BYTES + 1);
+			if (got_thp && !used_stream) {
+				spi_full_us_sum += onyx_micros_now() - looked;
+				spi_full_cnt++;
+			}
 			if (got_thp &&
 			    onyx_thp_process(thp_pkt + 1, thresh, &last_seq, &seq_init, &touches)) {
 				reads++;
 				if (!thp_announced) {
 					thp_announced = true;
-					printf("onyx-touch: live THP 18x39 tracking active (seq=%#x, stream-spi=1)\n", last_seq);
+					printf("onyx-touch: live THP 18x39 tracking active (seq=%#x, %s)\n",
+					    last_seq, onyx_spi_transfer == onyx_gpi_transfer ? "gpi-spi=19.2MHz" : "stream-spi=1");
 				}
 			} else if (onyx_nvt_read(ONYX_NVT_EVENT, report, sizeof(report))) {
 				uint64_t read_at = onyx_micros_now();

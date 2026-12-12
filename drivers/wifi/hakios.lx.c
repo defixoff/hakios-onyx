@@ -33,6 +33,10 @@
 
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
+extern int ml_get_max_cpu_number(void);
+extern processor_t processor_array[];
+extern processor_t thread_bind(processor_t processor);
+extern wait_result_t thread_block(thread_continue_t continuation);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void thread_set_thread_name(thread_t thread, const char *name);
 
@@ -140,8 +144,15 @@ static void
 lx_thread_runs(void *parameter, __unused wait_result_t result)
 {
 	struct lx_thread start = *(struct lx_thread *)parameter;
+	int wifi_cpu = 0;
 
 	kfree_type(struct lx_thread, parameter);
+	PE_parse_boot_argn("wifi_cpu", &wifi_cpu, sizeof(wifi_cpu));
+	if (wifi_cpu >= 0 && wifi_cpu <= ml_get_max_cpu_number() &&
+	    processor_array[wifi_cpu] != PROCESSOR_NULL) {
+		thread_bind(processor_array[wifi_cpu]);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
 	start.function(start.argument);
 	thread_terminate(current_thread());
 }

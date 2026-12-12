@@ -194,6 +194,7 @@ fi
 rm -rf root/share/m2v-cache-a825
 if [ -d m2v-cache-a825 ] && [ -n "$(ls m2v-cache-a825 2>/dev/null)" ]; then
 	cp -r m2v-cache-a825 root/share/
+	chmod -R a+rX root/share/m2v-cache-a825
 	echo "build.sh: $(find m2v-cache-a825 -type f | wc -l | tr -d ' ') m2v/Turnip cache files seeded into /redwood/share/m2v-cache-a825"
 fi
 if [ -d $DARWIN/rootfs/usr/lib ]; then

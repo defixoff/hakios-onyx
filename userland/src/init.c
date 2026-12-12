@@ -860,6 +860,38 @@ mount_data_volume(void)
 	return 1;
 }
 
+/*
+ * The Metal plug-in and Turnip, out of the boot image: with them in it boot_b came to 42.8 MB, past
+ * the ~40.4 MB the bootloader of these phones takes (Load Error).  They are on the data volume
+ * instead, in /private/var/hakios-big -- the tree userland/build.sh moves out of the small image
+ * into big/ (lib/HakiosMetal.bundle, lib/libvulkan_freedreno.dylib).  The links the small image has
+ * in their place lead to /usr/local/redwood, a name the Darwin volume does not have: one is made on
+ * it (a synthetic directory, kern.apfs_synthetic) and the tree is bound there.  Metal opens the
+ * plug-in by absolute path (src/HakiosMetal.m), so the bundle is bound at
+ * /System/Library/Extensions/HakiosMetal.bundle too.  Without the tree nothing changes and the boot
+ * goes on: this is what the image says it would load, not a condition of starting.
+ */
+static void
+metal_from_data_volume(void)
+{
+	const char *lib = "/private/var/hakios-big/lib";
+	const char *bundle = "/private/var/hakios-big/lib/HakiosMetal.bundle";
+	struct stat st;
+
+	if (stat(lib, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
+		printf("  no %s: the Metal plug-in and Turnip are not on this boot's data volume\n", lib);
+		return;
+	}
+	if (stat("/usr/local", &st) != 0) {
+		check(synthetic_dir("/usr/local"), "a synthetic /usr/local, a mount point for the libraries of the data volume");
+	}
+	check(synthetic_dir("/usr/local/redwood") && bind_dir("/private/var/hakios-big", "/usr/local/redwood"),
+	    "the Metal plug-in and Turnip of the data volume at /usr/local/redwood");
+	check(synthetic_dir("/System/Library/Extensions/HakiosMetal.bundle") &&
+	    bind_dir(bundle, "/System/Library/Extensions/HakiosMetal.bundle"),
+	    "our Metal plug-in in /System/Library/Extensions");
+}
+
 /* What is under PATH, gone; PATH itself stays (a kept volume's tmp, run and vm are each boot's own) */
 static void
 empty_tree(const char *path, int depth)
@@ -1067,6 +1099,11 @@ mount_writable(void)
 		printf("  /var/jb from %s, in %s: %d directories, %d files and links%s\n", jb, to, dirs, entries,
 		    users ? ", users resolvable" : "");
 		check(grafted, "graft the package manager's prefix onto the data volume");
+	}
+
+	/* the libraries the boot image leaves out, from the volume that is now mounted (flash root only) */
+	if (flash_root_mode && var_kept) {
+		metal_from_data_volume();
 	}
 }
 
@@ -1319,12 +1356,23 @@ run_command(char *line)
 		 * kernel's log; the daemons it starts keep their own standard error on the console
 		 * (mkjobs.py sets it), and so does everything the job runner runs.
 		 */
-		if (stat(in_image("/etc/quiet"), &st) == 0) {
-			int null = open("/dev/null", O_WRONLY, 0);
-
-			if (null >= 0) {
-				dup2(null, 2);
-				close(null);
+		{
+			char bargs[1024];
+			size_t blen = sizeof(bargs) - 1;
+			int want_quiet = (stat(in_image("/etc/quiet"), &st) == 0);
+			if (sysctlbyname("kern.bootargs", bargs, &blen, NULL, 0) == 0) {
+				bargs[blen < sizeof(bargs) ? blen : sizeof(bargs) - 1] = 0;
+				for (char *p = bargs; *p; p++) {
+					if (strncmp(p, "launchd_quiet=1", 15) == 0) want_quiet = 1;
+					else if (strncmp(p, "launchd_quiet=0", 15) == 0) want_quiet = 0;
+				}
+			}
+			if (want_quiet) {
+				int null = open("/dev/null", O_WRONLY, 0);
+				if (null >= 0) {
+					dup2(null, 2);
+					close(null);
+				}
 			}
 		}
 		if (flash_root_mode && strcmp(argv[1], "/sbin/launchd.darwin") == 0) {

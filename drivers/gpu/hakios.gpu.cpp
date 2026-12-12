@@ -194,6 +194,8 @@ struct hakios_show {
 static TUNABLE(uint32_t, gSurfaceReflushMs, "gpu_surf_reflush_ms", 0);
 /* Boot-arg gpu_surf_clean=1: use clean-only (dc cvac) for CPU->GPU IOSurface flushes when !b->seen (0 = dc civac). */
 static TUNABLE(uint32_t, gSurfaceCleanOnly, "gpu_surf_clean", 1);
+/* Boot-arg gpu_client_clean=1: clean-only (dc cvac) for small <=64KB dynamic staging/uniform client BOs. */
+static TUNABLE(uint32_t, gClientCleanOnly, "gpu_client_clean", 1);
 
 static inline void
 gpuCleanInvalidateRange(const void * start, uint64_t size)
@@ -1500,7 +1502,8 @@ HakiosGPUUserClient::flushOneBo(struct gpu_buffer * b, uint64_t began, uint64_t 
 			return;
 		}
 		if (b->kernel != NULL) {
-			if (b->flags & MSM_BO_GPU_READONLY) {
+			if ((b->flags & MSM_BO_GPU_READONLY) ||
+			    (gClientCleanOnly != 0 && b->size <= GPU_CLIENT_FAST_BYTES)) {
 				gpuCleanRange(b->kernel, b->size);
 			} else {
 				gpuCleanInvalidateRange(b->kernel, b->size);
@@ -1800,7 +1803,7 @@ HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options, IO
 			trackFlushBo(b);
 		}
 		*memory = b->memory;
-		*options = 0;
+		*options = (!gGPUCached && b->surface == NULL && !b->client) ? kIOMapWriteCombineCache : 0;
 		ret = kIOReturnSuccess;
 	}
 	IOLockUnlock(gGPULock);
