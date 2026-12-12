@@ -2270,16 +2270,24 @@ hm_boot_arg_set(const char *what)
 	 * through SiriUICore, mediaserverd, ...) finds pipeline libraries made for Apple's GPUs with no default.metallib
 	 * beside them and aborts, while without a device it takes the road it takes today. Boot-arg metal_all=1: all. */
 	{
-		static int all = -1;
+		static int all = -1, apps = -1;
 		char args[1024] = "";
 		size_t size = sizeof(args) - 1;
 		const char *name = getprogname();
 
 		if (all < 0) {
-			all = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_all=1") != NULL;
+			bool got = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0;
+			all = got && strstr(args, "metal_all=1") != NULL;
+			apps = got && strstr(args, "metal_apps=1") != NULL;
 		}
-		if (!all && (name == NULL || strcmp(name, "backboardd") != 0)) {
-			HM_ONCE("%s is not shown the device: the window server alone is (metal_all=1: every process)\n", name ? name : "?");
+		bool allowed = all || (name != NULL && (
+		    strcmp(name, "backboardd") == 0 ||
+		    (apps && (
+		        strcmp(name, "com.apple.WebKit.GPU") == 0 ||
+		        strcmp(name, "MobileSafari") == 0 ||
+		        strcmp(name, "Preferences") == 0))));
+		if (!allowed) {
+			HM_ONCE("%s is not shown the device (metal_apps=1: Safari/WebKit/Preferences; metal_all=1: all)\n", name ? name : "?");
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
 		}
 	}

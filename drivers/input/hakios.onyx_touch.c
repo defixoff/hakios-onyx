@@ -19,6 +19,17 @@
 #include <vm/vm_kern.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern processor_t thread_bind(processor_t processor);
+extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter, integer_t priority, thread_t *new_thread);
+extern processor_t processor_array[];
+extern unsigned int real_ncpus;
+#ifndef VM_WIMG_POSTED
+#define VM_WIMG_POSTED 0x27u /* Device-nGnRE: non-gathering, non-reordering, early write ack */
+#endif
+#ifndef MAXPRI_KERNEL
+#define MAXPRI_KERNEL 95
+#endif
 extern void loader_log_putc(char c);
 extern uint64_t kvtophys(vm_offset_t va);
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
@@ -280,6 +291,8 @@ struct onyx_touch_bridge {
 } __attribute__((aligned(128)));
 
 static vm_offset_t onyx_tlmm, onyx_gcc, onyx_se, onyx_gpi;
+static vm_offset_t onyx_tlmm_fast;
+static bool onyx_posted_active;
 static uint32_t onyx_fifo_depth, onyx_se_source_hz, onyx_se_clock_select;
 struct onyx_gpi_state {
 	vm_offset_t smmu, global1, context, tables, pool;
@@ -975,6 +988,15 @@ onyx_gpio_get(unsigned pin)
 static void
 onyx_bitbang_init(void)
 {
+	int posted = 1;
+	PE_parse_boot_argn("onyx_touch_posted", &posted, sizeof(posted));
+	if (posted != 0 && onyx_tlmm_fast == 0) {
+		onyx_tlmm_fast = ml_io_map_unmappable(ONYX_TLMM_PHYS, ONYX_TLMM_SIZE, VM_WIMG_POSTED);
+		if (onyx_tlmm_fast != 0) {
+			onyx_posted_active = true;
+			printf("onyx-touch: TLMM posted (Device-nGnRE) fast SPI active\n");
+		}
+	}
 	PE_parse_boot_argn("onyx_touch_bb_delay_us", &onyx_bb_delay_us, sizeof(onyx_bb_delay_us));
 	if (onyx_bb_delay_us > 10) {
 		onyx_bb_delay_us = 10;
@@ -1323,9 +1345,10 @@ onyx_bitbang_thp_read(uint32_t address, uint8_t *out, uint32_t frame_bytes,
 	if (!onyx_nvt_set_page(address)) {
 		return false;
 	}
-	volatile uint32_t *clk_reg = (volatile uint32_t *)GPIO_IO(onyx_tlmm, ONYX_PIN_CLK);
-	volatile uint32_t *miso_reg = (volatile uint32_t *)GPIO_IO(onyx_tlmm, ONYX_PIN_MISO);
-	volatile uint32_t *mosi_reg = (volatile uint32_t *)GPIO_IO(onyx_tlmm, ONYX_PIN_MOSI);
+	vm_offset_t io_base = (onyx_posted_active && onyx_tlmm_fast != 0) ? onyx_tlmm_fast : onyx_tlmm;
+	volatile uint32_t *clk_reg = (volatile uint32_t *)GPIO_IO(io_base, ONYX_PIN_CLK);
+	volatile uint32_t *miso_reg = (volatile uint32_t *)GPIO_IO(io_base, ONYX_PIN_MISO);
+	volatile uint32_t *mosi_reg = (volatile uint32_t *)GPIO_IO(io_base, ONYX_PIN_MOSI);
 
 	onyx_gpio_set(ONYX_PIN_CS, false);
 	(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CS));
@@ -2075,8 +2098,14 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 	if (onyx_max_x < 2) onyx_max_x = 1280;
 	if (onyx_max_y < 2) onyx_max_y = 2772;
 	PE_parse_boot_argn("touch_dump", &onyx_touch_dump, sizeof(onyx_touch_dump));
-	printf("onyx-touch: polling THP(0x31500) + 0x31400 every %u us (thresh=%d, TE/GPIO78 preserved)\n",
-	    poll_us, thresh);
+	int touch_cpu = -1;
+	PE_parse_boot_argn("touch_cpu", &touch_cpu, sizeof(touch_cpu));
+	if (touch_cpu >= 0 && (unsigned)touch_cpu < real_ncpus && processor_array[touch_cpu] != NULL) {
+		thread_bind(processor_array[touch_cpu]);
+		printf("onyx-touch: bound poll thread to CPU %d\n", touch_cpu);
+	}
+	printf("onyx-touch: polling THP(0x31500) + 0x31400 every %u us (thresh=%d, posted=%u, TE/GPIO78 preserved)\n",
+	    poll_us, thresh, onyx_posted_active ? 1u : 0u);
 	uint8_t thp_hdr[18];
 	uint64_t active_until = 0;
 	uint64_t spi_full_us_sum = 0;
@@ -2115,6 +2144,10 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 					skip_full = true;
 				}
 			}
+		}
+		if (onyx_posted_active && onyx_thp_hdr_bad >= 16 && onyx_thp_ok < 4) {
+			printf("onyx-touch: posted SPI hdr_bad=%u, falling back to Device-nGnRnE\n", onyx_thp_hdr_bad);
+			onyx_posted_active = false;
 		}
 		if (onyx_spi_transfer == onyx_gpi_transfer && onyx_gpi_state.transfer_failed) {
 			printf("onyx-touch: GPI SPI failed during polling; switching live to bitbang SPI\n");
@@ -2173,8 +2206,8 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 			bool hot = any_down || (now_us < active_until);
 			uint32_t target_us = hot ? (poll_us > 1000u ? 1000u : poll_us) : poll_us;
 			if (skip_full) {
-				/* Header-only skip took ~40 us; short backoff catches next NT38771 frame with <=0.4 ms phase jitter. */
-				target_us = hot ? 400u : (target_us > 2000u ? 2000u : target_us);
+				/* Header-only skip took ~20-40 us; short backoff catches next NT38771 frame with <=0.3 ms phase jitter. */
+				target_us = hot ? 300u : (target_us > 2000u ? 2000u : target_us);
 			}
 			uint64_t elapsed = now_us - looked;
 			uint32_t sleep_us = elapsed < target_us ? (uint32_t)(target_us - elapsed) : (hot ? 50u : 250u);
@@ -2362,7 +2395,12 @@ hakios_onyx_touch_init(void)
 	if (ts != 1 && probe != 1) {
 		return;
 	}
-	if (kernel_thread_start(onyx_touch_probe_thread, NULL, &thread) == KERN_SUCCESS) {
+	int prio = MAXPRI_KERNEL;
+	PE_parse_boot_argn("touch_prio", &prio, sizeof(prio));
+	if (prio < 80 || prio > 97) {
+		prio = MAXPRI_KERNEL;
+	}
+	if (kernel_thread_start_priority(onyx_touch_probe_thread, NULL, prio, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }

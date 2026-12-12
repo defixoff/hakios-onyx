@@ -273,6 +273,19 @@ static TUNABLE(uint32_t, gDirectDram, "fb_direct_dram", 0);
 static TUNABLE(uint32_t, gDirectVsync, "fb_direct_vsync", 1);
 static TUNABLE(uint32_t, gDirectGpuSync, "fb_direct_gpu_sync", 0);
 static TUNABLE(uint32_t, gDirectDoubleRetire, "fb_direct_double_retire", 1);
+/* Boot-arg fb_dirty=1: skip WC writes for unchanged 8-row bands in fb_direct=0 mode (0 flicker). */
+static TUNABLE(uint32_t, gDirtyRect, "fb_dirty", 0);
+#define FB_DIRTY_BAND_ROWS      8
+#define FB_DIRTY_MAX_BANDS      512
+static uint64_t gBandHash[3][FB_DIRTY_MAX_BANDS][2];
+static uint8_t  gBandValid[3][FB_DIRTY_MAX_BANDS];
+static uint32_t gFrameDirtySkip;
+static uint32_t gFrameDirtyTotal;
+static uint32_t gDirtyBypass;
+static uint32_t gDirtyLowStreak;
+static uint32_t gDirtyWarmup;
+static uint64_t gProbeHash[3][2];
+static bool     gProbeValid;
 #define DIRECT_SLOT_COUNT 3
 static IOLock * gDirectLock;
 static bool gDirectReady;
@@ -613,6 +626,9 @@ public:
 	uint32_t        fDirectRetireFrame;
 	uint32_t        fDirectInFlight;        /* direct swaps queued or pending VSYNC latch */
 	uint32_t        fStatDirect;            /* frames presented via zero-copy direct scanout */
+
+	uint64_t        fStatDirtySkip;
+	uint64_t        fStatDirtyTotal;
 	char            fFlipDiag[256];         /* diagnostic summary re-logged at t=60s */
 	uint32_t        fStatScans, fStatScansMissed;   /* ... frames in time for the next scan, and those that were not */
 	/* ... for each thread's share of the rows: how many, their time, begun after the scan reached them or not done before it left them, and done after it reached them */
@@ -1065,7 +1081,8 @@ struct RowJob {
 	uint32_t        stride;
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
 	int32_t         ry0, ry1;       /* the rows of the rectangle that are on the panel: all that is looked at, whatever its size */
-	bool            filter, unscaled, invalidate;
+	bool            filter, unscaled, invalidate, dirtyBand;
+	unsigned        flipSlot;
 	uint64_t        scan;           /* fb_beam: when the scan that is to show the frame begins (0: write at once) */
 };
 
@@ -1173,6 +1190,58 @@ fbCopyRowWC(void * dst, const void * src, size_t bytes)
 	memcpy(dst, src, bytes);
 }
 
+static inline void
+fbHashBand(const uint8_t * pixels, uint32_t stride, int32_t sy, int32_t sx,
+    int32_t y0, int32_t y1, size_t rowBytes, uint64_t * outH0, uint64_t * outH1)
+{
+	uint64_t h0 = 0x243f6a8885a308d3ULL ^ ((uint64_t) y0 << 32) ^ (uint64_t) y1;
+	uint64_t h1 = 0x13198a2e03707344ULL ^ (uint64_t) rowBytes;
+
+	for (int32_t y = y0; y < y1; y++) {
+		const uint8_t * s = pixels + (size_t) (sy + y) * stride + (size_t) sx * 4;
+		size_t n = rowBytes;
+		while (n >= 64) {
+			uint64_t a0, a1, a2, a3, a4, a5, a6, a7;
+#if defined(__aarch64__)
+			__asm__ volatile (
+			    "prfm pldl1keep, [%8, #256]\n\t"
+			    "ldp %0, %1, [%8]\n\t"
+			    "ldp %2, %3, [%8, #16]\n\t"
+			    "ldp %4, %5, [%8, #32]\n\t"
+			    "ldp %6, %7, [%8, #48]"
+			    : "=&r"(a0), "=&r"(a1), "=&r"(a2), "=&r"(a3),
+			      "=&r"(a4), "=&r"(a5), "=&r"(a6), "=&r"(a7)
+			    : "r"(s)
+			    : "memory");
+#else
+			const uint64_t * q = (const uint64_t *) s;
+			a0 = q[0]; a1 = q[1]; a2 = q[2]; a3 = q[3];
+			a4 = q[4]; a5 = q[5]; a6 = q[6]; a7 = q[7];
+#endif
+			h0 = ((h0 ^ a0) * 0x9e3779b97f4a7c15ULL) + a2 + (a4 ^ (a6 >> 17));
+			h1 = ((h1 + a1) * 0xbf58476d1ce4e5b9ULL) ^ (a3 + a5) ^ (a7 << 13);
+			s += 64;
+			n -= 64;
+		}
+		while (n >= 8) {
+			uint64_t v;
+			memcpy(&v, s, 8);
+			h0 = (h0 ^ v) * 0x9e3779b97f4a7c15ULL;
+			h1 = (h1 + v) * 0xbf58476d1ce4e5b9ULL;
+			s += 8;
+			n -= 8;
+		}
+		if (n >= 4) {
+			uint32_t v;
+			memcpy(&v, s, 4);
+			h0 ^= (uint64_t) v;
+			h1 += (uint64_t) v * 0x9e3779b97f4a7c15ULL;
+		}
+	}
+	*outH0 = h0;
+	*outH1 = h1;
+}
+
 void
 IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow)
 {
@@ -1182,6 +1251,46 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
 	uint32_t targetH = fHwScaleEnabled ? fHeight : fPanelHeight;
+
+	if (job->dirtyBand && y0 < y1) {
+		int32_t cy0 = y0 < 0 ? 0 : y0;
+		int32_t cy1 = y1 > (int32_t) targetH ? (int32_t) targetH : y1;
+		size_t rowBytes = (size_t) sw * 4;
+		unsigned slot = job->flipSlot;
+		uint64_t skipped = 0, total = 0;
+
+		for (int32_t by = cy0; by < cy1; by += FB_DIRTY_BAND_ROWS) {
+			int32_t byEnd = by + FB_DIRTY_BAND_ROWS;
+			if (byEnd > cy1) {
+				byEnd = cy1;
+			}
+			unsigned band = (unsigned) (by / FB_DIRTY_BAND_ROWS);
+			if (job->invalidate) {
+				fbInvalidateRange(pixels + (size_t) (sy + by) * stride, (size_t) (byEnd - by) * stride);
+			}
+			uint64_t h0, h1;
+			fbHashBand(pixels, stride, sy, sx, by, byEnd, rowBytes, &h0, &h1);
+			total++;
+			if (gBandValid[slot][band] != 0 &&
+			    gBandHash[slot][band][0] == h0 && gBandHash[slot][band][1] == h1) {
+				skipped++;
+				continue;
+			}
+			for (int32_t y = by; y < byEnd; y++) {
+				uint32_t * to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
+				const uint8_t * srcRow = pixels + (size_t) (sy + y) * stride + (size_t) sx * 4;
+				fbCopyRowWC(to, srcRow, rowBytes);
+			}
+			gBandHash[slot][band][0] = h0;
+			gBandHash[slot][band][1] = h1;
+			gBandValid[slot][band] = 1;
+		}
+		__atomic_add_fetch(&fStatDirtySkip, skipped, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&fStatDirtyTotal, total, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&gFrameDirtySkip, (uint32_t) skipped, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&gFrameDirtyTotal, (uint32_t) total, __ATOMIC_RELAXED);
+		return;
+	}
 
 	if (job->invalidate && y0 < y1) {
 		int32_t cy0 = y0 < 0 ? 0 : y0;
@@ -1361,8 +1470,16 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		IOLockUnlock(fb->fHelperLock);
 		/* share index + 1 of fThreads (the presenter takes share 0) */
 		rows = job->ry1 - job->ry0;
-		y0 = job->ry0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
-		y1 = job->ry0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
+		if (job->dirtyBand) {
+			int32_t bands = (rows + FB_DIRTY_BAND_ROWS - 1) / FB_DIRTY_BAND_ROWS;
+			y0 = job->ry0 + (int32_t) ((int64_t) bands * (index + 1) / fb->fThreads) * FB_DIRTY_BAND_ROWS;
+			y1 = job->ry0 + (int32_t) ((int64_t) bands * (index + 2) / fb->fThreads) * FB_DIRTY_BAND_ROWS;
+			if (y0 > job->ry1) y0 = job->ry1;
+			if (y1 > job->ry1) y1 = job->ry1;
+		} else {
+			y0 = job->ry0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
+			y1 = job->ry0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
+		}
 		blend = fb->fHelperBlend[index];
 		fb->beamWait(job, y0, y1);
 		{
@@ -1850,8 +1967,8 @@ IOMobileFramebuffer::retireDirectPendingLocked(bool force)
 		return;
 	}
 	if (fDirectCur != NULL) {
-		if (gDirectDoubleRetire && gDirectVsync && fBeamIntf != 0 && !force) {
-			/* Hold old fDirectCur for 1 extra VSYNC so bottom scanlines (Dock) never tear/flicker. */
+		if (gDirectDoubleRetire && gDirectVsync && fBeamIntf != 0) {
+			/* Always hold old fDirectCur for 1 extra VSYNC (even after VSYNC-wait promote) so bottom scanlines (Dock) never flicker. */
 			releaseDirectRetiringLocked(true);
 			fDirectRetiring = fDirectCur;
 			fDirectRetireFrame = *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT);
@@ -2181,9 +2298,66 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.filter = filter;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= targetW;
 	job.invalidate = (s->drawn != 0 && !fSettling);
+	job.flipSlot = fFlipEnabled ? fFlipBack : 0;
+	bool canDirty = (gDirtyRect != 0 && fFlipEnabled && fFlipCount <= 3 && job.flipSlot < 3 &&
+	    !fDiff && !fSettling && job.unscaled && px0 == 0 && py0 == 0 &&
+	    sw == (int32_t) targetW && sh == (int32_t) targetH &&
+	    targetH <= FB_DIRTY_MAX_BANDS * FB_DIRTY_BAND_ROWS);
+	bool useDirty = canDirty;
+	if (canDirty && gDirtyBypass > 0) {
+		/* Fast 3-row probe (<1 us): stay in pure fbCopyRowWC while fullscreen is moving. */
+		int32_t py[3] = { (int32_t)(targetH / 4), (int32_t)(targetH / 2), (int32_t)(targetH * 3 / 4) };
+		size_t rb = (size_t) sw * 4;
+		unsigned changed = 0;
+		for (unsigned k = 0; k < 3; k++) {
+			if (job.invalidate) {
+				fbInvalidateRange(job.pixels + (size_t)(sy + py[k]) * job.stride, job.stride);
+			}
+			uint64_t ph0, ph1;
+			fbHashBand(job.pixels, job.stride, sy, sx, py[k], py[k] + 1, rb, &ph0, &ph1);
+			if (!gProbeValid || gProbeHash[k][0] != ph0 || gProbeHash[k][1] != ph1) {
+				changed++;
+			}
+			gProbeHash[k][0] = ph0;
+			gProbeHash[k][1] = ph1;
+		}
+		gProbeValid = true;
+		if (changed >= 2) {
+			gDirtyBypass = 6;
+			useDirty = false;
+		} else {
+			gDirtyBypass--;
+			if (gDirtyBypass > 0) {
+				useDirty = false;
+			} else {
+				gDirtyWarmup = fFlipCount;
+				gDirtyLowStreak = 0;
+			}
+		}
+	}
+	job.dirtyBand = useDirty;
+	if (useDirty) {
+		gFrameDirtySkip = 0;
+		gFrameDirtyTotal = 0;
+	} else if (fFlipBack < 3) {
+		bzero(gBandValid[fFlipBack], sizeof(gBandValid[0]));
+	}
 	job.scan = (fSettling || fFlipEnabled) ? 0 : fBeamScan;
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
 		drawRows(&job, job.ry0, job.ry1, fBlendRow);
+		if (useDirty && gFrameDirtyTotal > 0) {
+			if (gDirtyWarmup > 0) {
+				gDirtyWarmup--;
+			} else if (gFrameDirtySkip * 100 < gFrameDirtyTotal * 15) {
+				if (++gDirtyLowStreak >= 2) {
+					gDirtyBypass = 6;
+					gDirtyLowStreak = 0;
+					gProbeValid = false;
+				}
+			} else {
+				gDirtyLowStreak = 0;
+			}
+		}
 		return;
 	}
 	/* shared out: the helpers take their rows, this thread the first share, then waits for them */
@@ -2194,7 +2368,14 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	IOLockWakeup(fHelperLock, &fHelperGeneration, false);
 	IOLockUnlock(fHelperLock);
 	{
-		int32_t last = job.ry0 + (int32_t) ((int64_t) (job.ry1 - job.ry0) / fThreads);
+		int32_t last;
+		if (job.dirtyBand) {
+			int32_t bands = (job.ry1 - job.ry0 + FB_DIRTY_BAND_ROWS - 1) / FB_DIRTY_BAND_ROWS;
+			last = job.ry0 + (int32_t) ((int64_t) bands / fThreads) * FB_DIRTY_BAND_ROWS;
+			if (last > job.ry1) last = job.ry1;
+		} else {
+			last = job.ry0 + (int32_t) ((int64_t) (job.ry1 - job.ry0) / fThreads);
+		}
 		uint64_t wrote;
 
 		beamWait(&job, job.ry0, last);
@@ -2210,6 +2391,19 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		IOLockSleep(fHelperLock, &fHelpersBusy, THREAD_UNINT);
 	}
 	IOLockUnlock(fHelperLock);
+	if (useDirty && gFrameDirtyTotal > 0) {
+		if (gDirtyWarmup > 0) {
+			gDirtyWarmup--;
+		} else if (gFrameDirtySkip * 100 < gFrameDirtyTotal * 15) {
+			if (++gDirtyLowStreak >= 2) {
+				gDirtyBypass = 6;
+				gDirtyLowStreak = 0;
+				gProbeValid = false;
+			}
+		} else {
+			gDirtyLowStreak = 0;
+		}
+	}
 }
 
 /*
@@ -2646,6 +2840,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 				for (uint32_t y = 0; y < fPanelHeight; y++) {
 					bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
 				}
+				if (fFlipBack < 3) {
+					bzero(gBandValid[fFlipBack], sizeof(gBandValid[0]));
+				}
 			}
 			continue;
 		}
@@ -2668,6 +2865,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 				/* the first picture: the kernel's text console must stop drawing over it */
 				fGraphics = true;
 				PE_initialize_console(NULL, kPEGraphicsMode);
+			}
+			if (layer > 0 && fFlipBack < 3) {
+				bzero(gBandValid[fFlipBack], sizeof(gBandValid[0]));
 			}
 			drawLayer(s, src, dst);
 			if (layer == 0) {
@@ -2730,13 +2930,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 		absolutetime_to_nanoseconds(fStatDrawing, &drawing);
 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
-		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver (direct=%u), after %llu us "
+		uint64_t dskip = fStatDirtyTotal ? (fStatDirtySkip * 100 / fStatDirtyTotal) : 0;
+		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver (direct=%u, dirty_skip=%llu%%), after %llu us "
 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
 		    "%u gave up; %u swaps came a refresh late themselves; %u frames drawn again filtered; %u of %u too late for the next scan\n", fStatFrames, nanos / NSEC_PER_MSEC,
-		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC, fStatDirect,
+		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC, fStatDirect, dskip,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
 		fStatDirect = 0;
+		fStatDirtySkip = fStatDirtyTotal = 0;
 		fStatScans = fStatScansMissed = 0;
 		if (fBeamIntf != 0) {
 			char shares[8 * 24] = "";

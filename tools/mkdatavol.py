@@ -2,7 +2,11 @@
 """The data volume of Darwin for the phone: an empty HFS Plus volume in darwin past the Darwin volume and the cryptexes,
 as an Android sparse image of the whole of darwin that writes that volume and nothing else.
 
-usage: mkdatavol.py OUT.simg [MKFS]      (MKFS: mkfs.hfsplus, default the one in $PATH)
+usage: mkdatavol.py OUT.simg [MKFS] [--from IMAGE] [--darwin-blocks N]
+
+    (MKFS: mkfs.hfsplus, default the one in $PATH; --from packs IMAGE, an HFS Plus
+     volume of the region's size made elsewhere, as it is; --darwin-blocks: the
+     phone's darwin partition in 4096-byte blocks, 5242875 unless said)
 
     fastboot flash darwin OUT.simg
 
@@ -56,18 +60,41 @@ def used_blocks(img):
 
 
 def main():
-    if len(sys.argv) not in (2, 3):
+    args = sys.argv[1:]
+    if not args:
         sys.exit(__doc__)
-    out = sys.argv[1]
-    mkfs = sys.argv[2] if len(sys.argv) > 2 else 'mkfs.hfsplus'
-    blocks = DARWIN_BLOCKS - DATA_FIRST
+    out = args.pop(0)
+    mkfs = 'mkfs.hfsplus'
+    src = None
+    darwin_blocks = DARWIN_BLOCKS
+    while args:
+        a = args.pop(0)
+        if a == '--from':
+            if not args:
+                sys.exit(__doc__)
+            src = args.pop(0)
+        elif a == '--darwin-blocks':
+            if not args:
+                sys.exit(__doc__)
+            darwin_blocks = int(args.pop(0))
+        elif a.startswith('-'):
+            sys.exit(__doc__)
+        else:
+            mkfs = a
+    blocks = darwin_blocks - DATA_FIRST
     with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, 'data.hfs')
-        with open(path, 'wb') as f:
-            f.truncate(blocks * BS)
-        # its root is /private/var: root's, 0755, as on an iPhone
-        subprocess.run([mkfs, '-s', '-J', '-b', str(BS), '-U', '0', '-G', '0', '-M', '755', '-v', 'Data', path],
-                       check=True)
+        if src is None:
+            path = os.path.join(tmp, 'data.hfs')
+            with open(path, 'wb') as f:
+                f.truncate(blocks * BS)
+            # its root is /private/var: root's, 0755, as on an iPhone
+            subprocess.run([mkfs, '-s', '-J', '-b', str(BS), '-U', '0', '-G', '0', '-M', '755', '-v', 'Data', path],
+                           check=True)
+        else:
+            path = src
+            if os.path.getsize(path) != blocks * BS:
+                sys.exit(f'mkdatavol.py: {src} is {os.path.getsize(path)} bytes, '
+                         f'darwin has {blocks * BS} for it')
         with open(path, 'rb') as img:
             total, used = used_blocks(img)
             if total != blocks:
@@ -100,7 +127,7 @@ def main():
                     written += end - at
                     at = end
     with open(out, 'wb') as f:
-        f.write(struct.pack('<IHHHHIIII', MAGIC, 1, 0, 28, 12, BS, DARWIN_BLOCKS, len(chunks), 0))
+        f.write(struct.pack('<IHHHHIIII', MAGIC, 1, 0, 28, 12, BS, darwin_blocks, len(chunks), 0))
         for c in chunks:
             f.write(c)
     print(f'{out}: {os.path.getsize(out)} bytes; the volume: {blocks} blocks ({blocks * BS >> 20} MB) from darwin '
