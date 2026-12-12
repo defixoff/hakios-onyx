@@ -653,7 +653,10 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	}
 
 	uint64_t slotPhys = 0;
+	char procname[32] = "";
+	proc_selfname(procname, sizeof(procname));
 	if (wrapped == NULL && planeCount == 0 && bpe == 4 && format == 0x42475241u &&
+	    strcmp(procname, "backboardd") == 0 &&
 	    MiniFBCanDirectDram(width, height, bpe, format)) {
 		IOBufferMemoryDescriptor * dbuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
@@ -690,8 +693,6 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			MiniFBFreeDirectDram();
 		}
 	}
-	char procname[32] = "";
-	proc_selfname(procname, sizeof(procname));
 	if (s->memory == NULL && wrapped == NULL && planeCount == 0 && bpe == 4 && format == 0x42475241u &&
 	    strcmp(procname, "backboardd") == 0 &&
 	    MiniFBAllocScanoutSlot(width, height, bpe, format, (uint64_t) PAGE_SIZE + alloc, &slotPhys)) {

@@ -86,7 +86,7 @@ index 830b130..54554ea 100644
           return render_mode::GMEM;
        }
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
-index 905ca4d..5fff282 100644
+index 905ca4d..670b83f 100644
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
 +++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
 @@ -1434,6 +1434,24 @@ use_hw_binning(struct tu_cmd_buffer *cmd)
@@ -411,8 +411,8 @@ index 905ca4d..5fff282 100644
 -   tu_cs_init(&cmd_buffer->tile_store_cs, device, TU_CS_MODE_GROW, 2048, "tile store cs");
 -   tu_cs_init(&cmd_buffer->draw_epilogue_cs, device, TU_CS_MODE_GROW, 4096, "draw epilogue cs");
 -   tu_cs_init(&cmd_buffer->sub_cs, device, TU_CS_MODE_SUB_STREAM, 2048, "draw sub cs");
-+   tu_cs_init_ib1(&cmd_buffer->cs, device, TU_CS_MODE_GROW, 32768, "cmd cs");
-+   tu_cs_init(&cmd_buffer->draw_cs, device, TU_CS_MODE_GROW, 32768, "draw cs");
++   tu_cs_init_ib1(&cmd_buffer->cs, device, TU_CS_MODE_GROW, 65536, "cmd cs");
++   tu_cs_init(&cmd_buffer->draw_cs, device, TU_CS_MODE_GROW, 65536, "draw cs");
 +   tu_cs_init(&cmd_buffer->tile_store_cs, device, TU_CS_MODE_GROW, 16384, "tile store cs");
 +   tu_cs_init(&cmd_buffer->draw_epilogue_cs, device, TU_CS_MODE_GROW, 16384, "draw epilogue cs");
 +   tu_cs_init(&cmd_buffer->sub_cs, device, TU_CS_MODE_SUB_STREAM, 16384, "draw sub cs");

@@ -272,10 +272,11 @@ static TUNABLE(uint32_t, gDirectDram, "fb_direct_dram", 0);
 /* Boot-arg fb_direct_vsync=1: synchronize direct-scanout flips with DPU CTL_FLUSH/VSYNC + IOSurface useCount to eliminate flicker. */
 static TUNABLE(uint32_t, gDirectVsync, "fb_direct_vsync", 1);
 static TUNABLE(uint32_t, gDirectGpuSync, "fb_direct_gpu_sync", 0);
-#define DIRECT_SLOT_COUNT 2
+#define DIRECT_SLOT_COUNT 3
 static IOLock * gDirectLock;
 static bool gDirectReady;
 static uint32_t gDirectWidth, gDirectHeight;
+static uint32_t gDirectSlotCount;
 static uint64_t gDirectSlotSize;
 static uint64_t gDirectSlotPhys[DIRECT_SLOT_COUNT];
 static bool gDirectSlotUsed[DIRECT_SLOT_COUNT];
@@ -291,7 +292,7 @@ directSlotIsUsed(uint64_t phys)
 	}
 	bool used = false;
 	IOLockLock(gDirectLock);
-	for (unsigned i = 0; i < DIRECT_SLOT_COUNT; i++) {
+	for (unsigned i = 0; i < gDirectSlotCount; i++) {
 		if (gDirectSlotPhys[i] == phys) {
 			used = gDirectSlotUsed[i];
 			break;
@@ -340,7 +341,7 @@ MiniFBAllocScanoutSlot(uint32_t width, uint32_t height, uint32_t bpe, uint32_t f
 	}
 	bool got = false;
 	IOLockLock(gDirectLock);
-	for (unsigned i = 0; i < DIRECT_SLOT_COUNT; i++) {
+	for (unsigned i = 0; i < gDirectSlotCount; i++) {
 		if (!gDirectSlotUsed[i] && gDirectSlotPhys[i] != 0) {
 			gDirectSlotUsed[i] = true;
 			*physOut = gDirectSlotPhys[i];
@@ -359,7 +360,7 @@ MiniFBFreeScanoutSlot(uint64_t phys)
 		return;
 	}
 	IOLockLock(gDirectLock);
-	for (unsigned i = 0; i < DIRECT_SLOT_COUNT; i++) {
+	for (unsigned i = 0; i < gDirectSlotCount; i++) {
 		if (gDirectSlotPhys[i] == phys) {
 			gDirectSlotUsed[i] = false;
 			break;
@@ -1090,6 +1091,50 @@ fbCopyRowWC(void * dst, const void * src, size_t bytes)
 
 	if (((uintptr_t) d & 15) == 0 && bytes >= 64) {
 		size_t n = bytes;
+		while (n >= 128) {
+			uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+			__asm__ volatile (
+			    "prfm pldl1strm, [%8, #256]\n\t"
+			    "ldp %0, %1, [%8]\n\t"
+			    "ldp %2, %3, [%8, #16]\n\t"
+			    "ldp %4, %5, [%8, #32]\n\t"
+			    "ldp %6, %7, [%8, #48]"
+			    : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+			      "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7)
+			    : "r"(s)
+			    : "memory");
+			__asm__ volatile (
+			    "stnp %0, %1, [%8]\n\t"
+			    "stnp %2, %3, [%8, #16]\n\t"
+			    "stnp %4, %5, [%8, #32]\n\t"
+			    "stnp %6, %7, [%8, #48]"
+			    :
+			    : "r"(r0), "r"(r1), "r"(r2), "r"(r3),
+			      "r"(r4), "r"(r5), "r"(r6), "r"(r7), "r"(d)
+			    : "memory");
+			__asm__ volatile (
+			    "prfm pldl1strm, [%8, #320]\n\t"
+			    "ldp %0, %1, [%8, #64]\n\t"
+			    "ldp %2, %3, [%8, #80]\n\t"
+			    "ldp %4, %5, [%8, #96]\n\t"
+			    "ldp %6, %7, [%8, #112]"
+			    : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+			      "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7)
+			    : "r"(s)
+			    : "memory");
+			__asm__ volatile (
+			    "stnp %0, %1, [%8, #64]\n\t"
+			    "stnp %2, %3, [%8, #80]\n\t"
+			    "stnp %4, %5, [%8, #96]\n\t"
+			    "stnp %6, %7, [%8, #112]"
+			    :
+			    : "r"(r0), "r"(r1), "r"(r2), "r"(r3),
+			      "r"(r4), "r"(r5), "r"(r6), "r"(r7), "r"(d)
+			    : "memory");
+			s += 128;
+			d += 128;
+			n -= 128;
+		}
 		while (n >= 64) {
 			uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
 
@@ -1614,9 +1659,12 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 			gDirectLock = IOLockAlloc();
 		}
 		if (gDirectLock != NULL) {
-			/* Ensure DPU is scanning slot 0 before handing out slots 1, 2, then 0 to the direct-scanout IOSurface pool. */
-			if (fFlipFront != 0) {
-				memcpy(fFlipBuf[0], fFlipBuf[fFlipFront], (size_t) fbBytes);
+			/* Ensure DPU is scanning slot 0 before handing out packed direct-scanout slots (including warm restarts). */
+			uint32_t curSsppAddr = *(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR);
+			if (fFlipFront != 0 || curSsppAddr != fFlipPhys[0]) {
+				if (fFlipFront != 0) {
+					memcpy(fFlipBuf[0], fFlipBuf[fFlipFront], (size_t) fbBytes);
+				}
 				__asm__ volatile ("dsb sy" ::: "memory");
 				*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR) = fFlipPhys[0];
 				*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
@@ -1630,12 +1678,34 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 			}
 			gDirectWidth = fWidth;
 			gDirectHeight = fHeight;
-			gDirectSlotSize = DPU_FLIP_STRIDE_BYTES;
-			/* Hand slots 1 & 2 to backboardd swapchain; keep slot 0 (0xfc800000) dedicated to fallback frames. */
-			gDirectSlotPhys[0] = fFlipPhys[1];
-			gDirectSlotPhys[1] = fFlipPhys[2];
-			gDirectSlotUsed[0] = false;
-			gDirectSlotUsed[1] = false;
+			/* Pack 4 non-overlapping slots inside 43 MB cont_splash (4 x 0x00ac0000 = 0x02b00000):
+			 * account for 256-byte IOSurface row alignment (e.g. 1125*4 -> 4608 B/row * 2436 + 4KB = 0xab6000 <= 0xac0000).
+			 * Slot 0 (0xfc800000) stays dedicated to fallback/console, slots 1..3 serve triple-buffered backboardd. */
+			uint64_t alignedRow = ((uint64_t) fWidth * 4ULL + 255ULL) & ~255ULL;
+			uint64_t directBytes = alignedRow * (uint64_t) fHeight + 2ULL * PAGE_SIZE;
+			uint64_t directStride = (directBytes + 0xffffULL) & ~0xffffULL;
+			if (directStride < 0x00ac0000ULL && fbPhys + 4ULL * 0x00ac0000ULL <= DPU_CONT_SPLASH_BASE + DPU_CONT_SPLASH_SIZE) {
+				directStride = 0x00ac0000ULL;
+			}
+			if (fbPhys + 4ULL * directStride <= DPU_CONT_SPLASH_BASE + DPU_CONT_SPLASH_SIZE) {
+				gDirectSlotSize = directStride;
+				gDirectSlotCount = 3;
+				gDirectSlotPhys[0] = fbPhys + 1ULL * directStride;
+				gDirectSlotPhys[1] = fbPhys + 2ULL * directStride;
+				gDirectSlotPhys[2] = fbPhys + 3ULL * directStride;
+				gDirectSlotUsed[0] = false;
+				gDirectSlotUsed[1] = false;
+				gDirectSlotUsed[2] = false;
+			} else {
+				gDirectSlotSize = DPU_FLIP_STRIDE_BYTES;
+				gDirectSlotCount = 2;
+				gDirectSlotPhys[0] = fFlipPhys[1];
+				gDirectSlotPhys[1] = fFlipPhys[2];
+				gDirectSlotPhys[2] = 0;
+				gDirectSlotUsed[0] = false;
+				gDirectSlotUsed[1] = false;
+				gDirectSlotUsed[2] = false;
+			}
 			__atomic_store_n(&gDirectFB, this, __ATOMIC_RELEASE);
 			gDirectReady = true;
 		}
@@ -1672,6 +1742,12 @@ IOMobileFramebuffer::flipBegin(void)
 		return;
 	}
 	if (gDirectReady) {
+		if (gDirectSlotCount >= 3) {
+			/* Slot 0 (0xfc800000) is strictly disjoint from the 3 packed direct slots. */
+			fFlipBack = 0;
+			fBase = fFlipBuf[0];
+			return;
+		}
 		/* Prefer a cont_splash slot not owned by any direct-scanout IOSurface, and never overwrite fDirectCur. */
 		uint32_t curPhys = fDirectCur != NULL ? fDirectCur->scanoutPhys : 0;
 		unsigned chosen = 0;
@@ -1777,7 +1853,7 @@ IOMobileFramebuffer::scheduleDirectRetireLocked(void)
 		uint32_t line = *(volatile uint32_t *)(fBeamIntf + INTF_LINE_COUNT);
 		uint64_t rem = fBeamPeriod * (line < fBeamLines ? (fBeamLines - line) : 1) / fBeamLines;
 		uint64_t margin;
-		nanoseconds_to_absolutetime(250 * NSEC_PER_USEC, &margin);
+		nanoseconds_to_absolutetime(600 * NSEC_PER_USEC, &margin);
 		delayTicks = rem + margin;
 	} else {
 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &delayTicks);

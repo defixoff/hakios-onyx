@@ -667,14 +667,18 @@ llcc_setup_gpu(void)
 	bool gpu_ok = llcc_activate_slice(LLCC_SCID_GPU);
 	bool htw_ok = llcc_activate_slice(LLCC_SCID_GPUHTW);
 	if (gpu_ok) {
-		uint32_t scid = LLCC_SCID_GPU;
-		uint32_t cntl1 = (scid << 0) | (scid << 5) | (scid << 10) |
-		    (scid << 15) | (scid << 20) | (scid << 25);
-		uint32_t cntl0 = (scid << 10) | (1u << 8);
+		/* A8XX (gen8) GBIF SCACHE_CNTL uses 6-bit SCID fields (Linux a8xx_llc_activate):
+		 * CNTL1: [5:0], [11:6], [17:12], [23:18], [29:24]
+		 * CNTL0: [15:10], [21:16], [27:22] | BIT(8)
+		 */
+		uint32_t scid = LLCC_SCID_GPU & 0x3fu;
+		uint32_t cntl1 = (scid << 0) | (scid << 6) | (scid << 12) |
+		    (scid << 18) | (scid << 24);
+		uint32_t cntl0 = (scid << 10) | (scid << 16) | (scid << 22) | (1u << 8);
 		put(&gbif, "scache_cntl1", GBIF_SCACHE_CNTL1, cntl1);
 		put(&gbif, "scache_cntl0", GBIF_SCACHE_CNTL0, cntl0);
 		llcc_active = true;
-		printf("adreno: LLCC activated (gpu=%u htw=%u scache_cntl0=%#x scache_cntl1=%#x)\n",
+		printf("adreno: LLCC activated (a8xx 6-bit SCID, gpu=%u htw=%u scache_cntl0=%#x scache_cntl1=%#x)\n",
 		    gpu_ok ? 1 : 0, htw_ok ? 1 : 0, cntl0, cntl1);
 	} else {
 		printf("adreno: LLCC slice activation failed (gpu=%u htw=%u); leaving GBIF scache off\n",
@@ -1979,7 +1983,7 @@ step_core_power(void)
 	bw.cnoc_wait = 1;
 	bw.cnoc_address[0] = rpmh_resource("CN0", NULL, NULL);
 	bw.cnoc_data[0][0] = 0x40000000;
-	bw.cnoc_data[1][0] = 0x60000001;
+	bw.cnoc_data[1][0] = 0x60000005; /* CN0 max level from cmd_db (levels: 8928 2 4 5) */
 	if (!bw.ddr_address[0] || !bw.ddr_address[1] || !bw.ddr_address[2] || !bw.cnoc_address[0]) {
 		return false;
 	}

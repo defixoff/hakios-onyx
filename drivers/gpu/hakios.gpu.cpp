@@ -1305,7 +1305,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	if (b != NULL) {
 		memory->release();
 		MiniIOSurfaceDrop(s);
-	} else if ((b = newBuffer(s->memory, pixelOff, size, 0, &request->handle)) != NULL) {
+	} else if ((b = newBuffer(s->memory, pixelOff, size, s->scanoutPhys != 0 ? MSM_BO_SCANOUT_UNCACHED : 0, &request->handle)) != NULL) {
 		if (s->scanoutPhys != 0) {
 			fHasScanoutSurface = true;
 		}
