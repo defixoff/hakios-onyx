@@ -338,6 +338,15 @@ MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t * freed, uint64_t
 	gSurfaceMaking = gSurfaceFreeing = 0;
 }
 
+/* Flush Write-Combine store buffer when shared state page lives in WC direct-scanout memory. */
+static inline void
+surfaceSharedBarrier(const MiniIOSurface * s)
+{
+	if (s != NULL && s->scanoutPhys != 0) {
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+}
+
 /* The values changed: a new seed, and how much room a client needs to fetch them. */
 void
 MiniIOSurface::updateValuesState(void)
@@ -356,6 +365,7 @@ MiniIOSurface::updateValuesState(void)
 	}
 	sh->valuesSeed = (sh->valuesSeed + 2) | 1;
 	sh->valuesSize = size;
+	surfaceSharedBarrier(this);
 }
 
 static uint32_t
@@ -691,6 +701,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		} else {
 			OSSafeReleaseNULL(dbuf);
 			MiniFBFreeDirectDram();
+			MiniFBMarkDirectDramFailed();
 		}
 	}
 	if (s->memory == NULL && wrapped == NULL && planeCount == 0 && bpe == 4 && format == 0x42475241u &&
@@ -714,7 +725,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 				zp[zi] = 0;
 			}
 			__asm__ volatile ("dsb sy" ::: "memory");
-			IOLog("MiniIOSurface: direct-scanout surface (%ux%u 'BGRA', stride %u) at cont_splash %#llx (pixels %#x, 2M-aligned)\n",
+			IOLog("MiniIOSurface: direct-scanout surface (%ux%u 'BGRA', stride %u) at cont_splash %#llx (pixels %#x)\n",
 			    width, height, bpr, slotPhys, s->scanoutPhys);
 		} else {
 			OSSafeReleaseNULL(kmap);
@@ -828,6 +839,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	sh->pixelSizeCasting = (uint8_t) dictNumber(props, "IOSurfacePixelSizeCastingAllowed", 1);
 	sh->displayable = 1;
 	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
+	surfaceSharedBarrier(s);
 	IOLockUnlock(gSurfaceLock);
 
 	*error = kIOReturnSuccess;
@@ -1179,6 +1191,7 @@ IOSurfaceRootUserClient::dropRef(struct minisurf_client_ref * ref)
 		s->useCount[c] -= ref->use[c];
 	}
 	s->shared()->useCount = (uint64_t) s->useCount[1] << 32 | s->useCount[0];
+	surfaceSharedBarrier(s);
 	OSSafeReleaseNULL(ref->map);
 	OSSafeReleaseNULL(ref->pixelMap);
 	*ref = fRefs[--fRefCount];
@@ -1970,6 +1983,7 @@ IOSurfaceRootUserClient::useCountCommon(uint32_t sid, uint32_t category, int del
 			ref->use[category] += delta;
 			s->useCount[category] += delta;
 			s->shared()->useCount = (uint64_t) s->useCount[1] << 32 | s->useCount[0];
+			surfaceSharedBarrier(s);
 		}
 		ret = kIOReturnSuccess;
 	}
@@ -2006,6 +2020,7 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 
 		if (!(options & kSurfaceLockReadOnly)) {
 			sh->seed++;
+			surfaceSharedBarrier(ref->surface);
 		}
 		seed = sh->seed;
 	}

@@ -293,6 +293,8 @@ struct onyx_touch_bridge {
 static vm_offset_t onyx_tlmm, onyx_gcc, onyx_se, onyx_gpi;
 static vm_offset_t onyx_tlmm_fast;
 static bool onyx_posted_active;
+static bool onyx_coord_enabled = false;
+static bool onyx_coord_live = false;
 static uint32_t onyx_fifo_depth, onyx_se_source_hz, onyx_se_clock_select;
 struct onyx_gpi_state {
 	vm_offset_t smmu, global1, context, tables, pool;
@@ -1703,10 +1705,12 @@ onyx_nvt_probe(bool allow_reset)
 		printf("onyx-touch: passive chip-trim(0x3f004) %02x %02x %02x %02x %02x %02x\n",
 		    trim[1], trim[2], trim[3], trim[4], trim[5], trim[6]);
 	}
+	coord = 1; /* P0-6: try fast 64B 0x31400 coordinate event mode by default (auto-fallback to THP 0x31500) */
 	PE_parse_boot_argn("onyx_touch_coord", &coord, sizeof(coord));
 	if (fw_alive && coord != 0) {
-		printf("onyx-touch: enabling report_coordinate (0x15=1): %s\n",
-		    onyx_nvt_set_extend_cmd(0x15, 1) ? "ok" : "failed");
+		bool ok15 = onyx_nvt_set_extend_cmd(0x15, 1);
+		onyx_coord_enabled = ok15;
+		printf("onyx-touch: enabling report_coordinate (0x15=1): %s\n", ok15 ? "ok" : "failed");
 	}
 	if (onyx_nvt_read(ONYX_NVT_EVENT, ev, sizeof(ev))) {
 		printf("onyx-touch: event(0x31400) %02x %02x %02x %02x %02x %02x %02x\n",
@@ -2110,6 +2114,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 	uint64_t active_until = 0;
 	uint64_t spi_full_us_sum = 0;
 	uint32_t spi_full_cnt = 0;
+	uint32_t coord_silent_while_thp = 0;
 	onyx_nvt_invalidate_page_cache();
 	for (;;) {
 		uint64_t looked = onyx_micros_now();
@@ -2119,8 +2124,37 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 		bool used_stream = false;
 
 		polls++;
-		/* Fast path: single-CS streaming THP read (16B header check + in-place payload stream if new seq). */
-		if (onyx_spi_transfer == onyx_bitbang_transfer && onyx_bb_delay_us == 0) {
+		/* P0-6 fast path: 61-byte 0x31400 coordinate event mode (~0.28 ms over bitbang SPI = 240-500+ Hz). */
+		if (onyx_coord_enabled) {
+			if (onyx_nvt_read(ONYX_NVT_EVENT, report, sizeof(report))) {
+				uint64_t read_at = onyx_micros_now();
+				bool has_evt = (report[1] != 0 && report[1] != 0xff);
+				if (has_evt) {
+					uint32_t prev_t = touches;
+					onyx_touch_report(report, before, looked, read_at, &touches);
+					if (touches != prev_t) {
+						if (!onyx_coord_live) {
+							onyx_coord_live = true;
+							printf("onyx-touch: 0x31400 fast coord mode ACTIVE (~%llu us/read, THP bypassed)\n",
+							    read_at - looked);
+						}
+						spi_full_us_sum += (read_at - looked);
+						spi_full_cnt++;
+						reads++;
+						skip_full = true;
+					}
+				} else if (onyx_coord_live) {
+					/* Live coord mode: empty snapshot means no fingers down (release any active contacts). */
+					onyx_touch_report(report, before, looked, read_at, &touches);
+					spi_full_us_sum += (read_at - looked);
+					spi_full_cnt++;
+					reads++;
+					skip_full = true;
+				}
+			}
+		}
+		/* Streaming THP fallback path (16B header check + in-place payload stream if new seq). */
+		if (!skip_full && onyx_spi_transfer == onyx_bitbang_transfer && onyx_bb_delay_us == 0) {
 			bool same_seq = false;
 			if (onyx_bitbang_thp_read(ONYX_NVT_THP_BUF, thp_pkt, ONYX_NVT_THP_FRAME_BYTES,
 			    seq_init, last_seq, &same_seq)) {
@@ -2134,7 +2168,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 					spi_full_cnt++;
 				}
 			}
-		} else if (seq_init && onyx_nvt_read(ONYX_NVT_THP_BUF, thp_hdr, 17)) {
+		} else if (!skip_full && seq_init && onyx_nvt_read(ONYX_NVT_THP_BUF, thp_hdr, 17)) {
 			const uint8_t *h = thp_hdr + 1;
 			if (h[0] == 0xa5 && h[1] == 0x5c) {
 				uint16_t hdr_seq = (uint16_t)(h[2] | ((uint16_t)h[3] << 8));
@@ -2168,6 +2202,16 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 					thp_announced = true;
 					printf("onyx-touch: live THP 18x39 tracking active (seq=%#x, %s)\n",
 					    last_seq, onyx_spi_transfer == onyx_gpi_transfer ? "gpi-spi=19.2MHz" : "stream-spi=1");
+				}
+				if (onyx_coord_enabled && !onyx_coord_live) {
+					bool thp_down = false;
+					for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
+						if (onyx_contact[id].down) { thp_down = true; break; }
+					}
+					if (thp_down && ++coord_silent_while_thp >= 4) {
+						onyx_coord_enabled = false;
+						printf("onyx-touch: 0x31400 silent during touch; auto-fallback to THP 0x31500\n");
+					}
 				}
 			} else if (onyx_nvt_read(ONYX_NVT_EVENT, report, sizeof(report))) {
 				uint64_t read_at = onyx_micros_now();

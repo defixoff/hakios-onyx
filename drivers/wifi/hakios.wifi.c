@@ -1800,7 +1800,8 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
 	hold(true);
-	for (int i = 0; i < 100; i++) {
+	uint64_t started_us = now_us();
+	for (int i = 0; i < 100000; i++) {
 		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
 		register uint64_t x1 __asm__("x1") = arguments;
 		register uint64_t x2 __asm__("x2") = first;
@@ -1814,12 +1815,21 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 		    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 		session = x6;
 		if (x0 != SCM_INTERRUPTED) {
-			printf("wifi: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)x0, x1);
+			if (i > 0) {
+				printf("wifi: %u: TrustZone returns %d, answer %#llx (after %d interrupted retries, %llu ms)\n",
+				    step, (int32_t)x0, x1, i, (unsigned long long)((now_us() - started_us) / 1000));
+			} else {
+				printf("wifi: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)x0, x1);
+			}
 			*answer = x1;
 			return (int32_t)x0;
 		}
+		if ((i & 0xff) == 0xff && (now_us() - started_us) > 10000000ULL) {
+			break;
+		}
 	}
-	printf("wifi: %u: TrustZone keeps saying the call was interrupted\n", step);
+	printf("wifi: %u: TrustZone keeps saying the call was interrupted (%llu ms)\n",
+	    step, (unsigned long long)((now_us() - started_us) / 1000));
 	return -1;
 }
 

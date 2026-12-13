@@ -224,7 +224,7 @@ DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'loca
         # waits for; it now runs through a session.)
         'homed', 'routined', 'duetexpertd', 'com.apple.dmd', 'syncdefaultsd', 'photoanalysisd', 'avconferenced',
         # P0 (FPS): background CPU hogs not needed for desktop/widgets/wallpapers (vmd up to 82% CPU, profiled 22%, etc.)
-        'voicemail.vmd', 'profiled', 'searchd', 'com.apple.assetsd', 'healthd', 'healthappd', 'healthrecordsd',
+        'voicemail.vmd', 'profiled', 'searchd', 'healthd', 'healthappd', 'healthrecordsd',
         'contextstored', 'biomed')
 
 # ALLOW="word ..." in the environment lets jobs through that DENY would stop: for trying one out

@@ -11,6 +11,7 @@
 #include <dispatch/dispatch.h>
 #include <spawn.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <execinfo.h>
@@ -332,6 +333,73 @@ watch(const char *name, const char *selector, IMP ours, void *theirs)
 	}
 }
 
+static double app_backdrop_scale_cap = 0.5;
+static void (*app_orig_backdrop_set_scale)(id self, SEL sel, double scale);
+static id (*app_orig_backdrop_init)(id self, SEL sel);
+
+static void
+app_backdrop_set_scale(id self, SEL sel, double scale)
+{
+	if (app_backdrop_scale_cap > 0.0 && scale > app_backdrop_scale_cap) {
+		scale = app_backdrop_scale_cap;
+	}
+	if (app_orig_backdrop_set_scale) {
+		app_orig_backdrop_set_scale(self, sel, scale);
+	}
+}
+
+static id
+app_backdrop_init(id self, SEL sel)
+{
+	if (app_orig_backdrop_init) {
+		self = app_orig_backdrop_init(self, sel);
+	}
+	if (self != NULL && app_backdrop_scale_cap > 0.0) {
+		((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setScale:"), app_backdrop_scale_cap);
+	}
+	return self;
+}
+
+static void
+app_backdrop_blur_scale(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	int pct = 50;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		const char *at = strstr(arguments, "blur_scale=");
+		if (at != NULL && (at == arguments || at[-1] == ' ')) {
+			pct = atoi(at + 11);
+		}
+	}
+	if (pct <= 0 || pct >= 100) {
+		app_backdrop_scale_cap = 0.0;
+		return;
+	}
+	if (pct < 10) pct = 10;
+	app_backdrop_scale_cap = (double)pct / 100.0;
+	Class cls = objc_getClass("CABackdropLayer");
+	if (cls == NULL) return;
+	Class sup = class_getSuperclass(cls);
+	Method m_set = class_getInstanceMethod(cls, sel_registerName("setScale:"));
+	Method m_super = sup ? class_getInstanceMethod(sup, sel_registerName("setScale:")) : NULL;
+	if (m_set != NULL && m_set != m_super) {
+		app_orig_backdrop_set_scale = (void (*)(id, SEL, double))method_setImplementation(m_set, (IMP)app_backdrop_set_scale);
+	}
+	SEL init_sel = sel_registerName("init");
+	Method m_init = class_getInstanceMethod(cls, init_sel);
+	Method m_super_init = sup ? class_getInstanceMethod(sup, init_sel) : NULL;
+	if (m_init != NULL) {
+		if (m_init == m_super_init) {
+			app_orig_backdrop_init = (id (*)(id, SEL))method_getImplementation(m_init);
+			class_addMethod(cls, init_sel, (IMP)app_backdrop_init, method_getTypeEncoding(m_init));
+		} else {
+			app_orig_backdrop_init = (id (*)(id, SEL))method_setImplementation(m_init, (IMP)app_backdrop_init);
+		}
+	}
+}
+
 __attribute__((constructor))
 static void
 hakios_app_init(void)
@@ -362,19 +430,16 @@ hakios_app_init(void)
 	for (unsigned i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
 		sigaction(signals[i], &action, NULL);
 	}
+	app_backdrop_blur_scale();
 	if (strcmp(name, "Sileo") == 0) {
 		dispatch_async(dispatch_get_main_queue(), ^{ keep_to_the_repositories(); });
+		watch("UIApplication", "beginBackgroundTaskWithExpirationHandler:", (IMP)watched_begin_task, &begin_task);
+		watch("NSURLSessionTask", "resume", (IMP)watched_resume_task, &resume_task);
+		watch("NSFileManager", "moveItemAtURL:toURL:error:", (IMP)watched_move_url, &move_url);
+		watch("NSFileManager", "copyItemAtURL:toURL:error:", (IMP)watched_copy_url, &copy_url);
+		watch("NSFileManager", "moveItemAtPath:toPath:error:", (IMP)watched_move_path, &move_path);
+		watch("NSFileManager", "copyItemAtPath:toPath:error:", (IMP)watched_copy_path, &copy_path);
 	}
-	watch("UIApplication", "beginBackgroundTaskWithExpirationHandler:", (IMP)watched_begin_task, &begin_task);
-	/*
-	 * NSURLSessionTask alone: its subclasses inherit the very same method, and watching it twice
-	 * would leave ours as the "original" of itself -- a call that never returns.
-	 */
-	watch("NSURLSessionTask", "resume", (IMP)watched_resume_task, &resume_task);
-	watch("NSFileManager", "moveItemAtURL:toURL:error:", (IMP)watched_move_url, &move_url);
-	watch("NSFileManager", "copyItemAtURL:toURL:error:", (IMP)watched_copy_url, &copy_url);
-	watch("NSFileManager", "moveItemAtPath:toPath:error:", (IMP)watched_move_path, &move_path);
-	watch("NSFileManager", "copyItemAtPath:toPath:error:", (IMP)watched_copy_path, &copy_path);
 	n = snprintf(line, sizeof(line), "hakios: %s: started as uid %d (effective %d), watching for what kills it\n",
 	    name, (int)getuid(), (int)geteuid());
 	say(line, (size_t)(n > 0 ? n : 0));

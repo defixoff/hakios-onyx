@@ -46,6 +46,7 @@
 #include <signal.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
+#include <poll.h>
 
 #include "hakios.gl.h"
 #include "hakios.input.h"
@@ -922,6 +923,18 @@ input_thread(__unused void *arg)
 		}
 		mach_timebase_info(&timebase);
 	}
+	bool touch_vsync_align = true;
+	{
+		char arguments[1024] = "";
+		size_t size = sizeof(arguments) - 1;
+		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 &&
+		    strstr(arguments, "touch_vsync=0") != NULL) {
+			touch_vsync_align = false;
+		}
+	}
+	uint64_t vsync_last_us = 0;
+	uint32_t vsync_period_us = 8333;
+	uint32_t vsync_refresh_cnt = 0;
 	device = open(HAKIOS_TOUCH_DEVICE, O_RDONLY);
 	if (device < 0) {
 		say("hakios: input: %s: %s\n", HAKIOS_TOUCH_DEVICE, strerror(errno));
@@ -985,6 +998,46 @@ input_thread(__unused void *arg)
 				waking &= ~(1u << (t.finger & 31));
 			}
 		} else {
+			/* P0-6: align HAKIOS_TOUCH_MOVE 1.5 ms before hardware VSYNC for smooth 1:1 120 Hz scroll. */
+			if (touch_vsync_align && t.type == HAKIOS_TOUCH_MOVE) {
+				if ((vsync_refresh_cnt++ & 31u) == 0) {
+					uint64_t v_last = 0;
+					uint32_t v_per = 0;
+					size_t sz64 = sizeof(v_last), sz32 = sizeof(v_per);
+					if (sysctlbyname("kern.hakios.fb_vsync_last_us", &v_last, &sz64, NULL, 0) == 0 && v_last > 0) {
+						vsync_last_us = v_last;
+					}
+					if (sysctlbyname("kern.hakios.fb_vsync_period_us", &v_per, &sz32, NULL, 0) == 0 && v_per >= 4000 && v_per <= 33333) {
+						vsync_period_us = v_per;
+					}
+				}
+				if (vsync_last_us > 0) {
+					uint64_t now_us = micros(read_at);
+					if (now_us >= vsync_last_us) {
+						uint64_t phase = (now_us - vsync_last_us) % vsync_period_us;
+						uint64_t rem = vsync_period_us - phase;
+						if (rem > 2000 && rem < (uint64_t)vsync_period_us - 400) {
+							uint64_t wait_us = rem - 1500;
+							if (wait_us > 2500) {
+								wait_us = 2500;
+							}
+							struct pollfd pfd = { .fd = device, .events = POLLIN };
+							/* Wait up to wait_us for a fresher sample; if one arrives, coalesce MOVE. */
+							if (poll(&pfd, 1, (int)((wait_us + 999) / 1000)) > 0 && (pfd.revents & POLLIN)) {
+								struct hakios_touch newer;
+								if (read(device, &newer, sizeof(newer)) == (ssize_t)sizeof(newer)) {
+									if (newer.type == HAKIOS_TOUCH_MOVE && newer.finger == t.finger) {
+										t = newer;
+									} else {
+										send_touch(screen, &t);
+										t = newer;
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 			send_touch(screen, &t);
 			if (touch_latency) {
 				say("tl: i %u posted %llu read %llu sent %llu\n", t.type, micros(t.time), micros(read_at),

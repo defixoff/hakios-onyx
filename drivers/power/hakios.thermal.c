@@ -56,12 +56,16 @@
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include "hakios.drivers.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_putc(char c);
 extern void loader_return(void);
 extern void hakios_var_save_on_return(void);
 extern void hakios_adreno_stop(void);
+extern void hakios_adreno_set_thermal_cap(uint32_t max_opp) __attribute__((weak));
+extern uint32_t hakios_adreno_cur_opp(void) __attribute__((weak));
+extern void hakios_cpufreq_set_thermal_cap(int zone) __attribute__((weak));
 extern void hakios_wifi_stop(void);
 extern void hakios_adsp_stop(void);
 
@@ -72,7 +76,7 @@ static int say(const char *format, ...) __printflike(1, 2);
 static int
 say(const char *format, ...)
 {
-	char line[700];                                 /* the line of all the sensors is the long one */
+	char line[1200];                                 /* the line of all the sensors is the long one */
 	va_list list;
 
 	va_start(list, format);
@@ -126,23 +130,83 @@ static const struct sensor_info {
 	{ "mdmss-3", 0xc265000, 10, 95000, 125000 },
 	{ "camera-0", 0xc265000, 11, 100000, 125000 },
 };
-#define NSENSORS        ((unsigned)(sizeof(sensors) / sizeof(sensors[0])))
+/* SM8735 (onyx) 4 TSENS blocks (0xc228000..0xc22b000), 39 sensors from onyx-live.dtb */
+static const struct sensor_info onyx_sensors[] = {
+	{ "aoss-0",    0xc228000,  0, 115000, 125000 },
+	{ "cpu-2-0-0", 0xc228000,  1, 108000, 125000 },
+	{ "cpu-2-0-1", 0xc228000,  2, 108000, 125000 },
+	{ "cpu-2-0-2", 0xc228000,  3, 108000, 125000 },
+	{ "cpu-1-0-0", 0xc228000,  4, 110000, 125000 },
+	{ "cpu-1-0-1", 0xc228000,  5, 110000, 125000 },
+	{ "cpu-1-1-0", 0xc228000,  6, 110000, 125000 },
+	{ "cpu-1-1-1", 0xc228000,  7, 110000, 125000 },
+	{ "aoss-1",    0xc229000,  0, 115000, 125000 },
+	{ "cpuss-0-0", 0xc229000,  1, 115000, 125000 },
+	{ "cpuss-0-1", 0xc229000,  2, 115000, 125000 },
+	{ "cpu-1-2-0", 0xc229000,  3, 110000, 125000 },
+	{ "cpu-1-2-1", 0xc229000,  4, 110000, 125000 },
+	{ "cpu-1-3-0", 0xc229000,  5, 110000, 125000 },
+	{ "cpu-1-3-1", 0xc229000,  6, 110000, 125000 },
+	{ "cpu-1-4-0", 0xc229000,  7, 110000, 125000 },
+	{ "cpu-1-4-1", 0xc229000,  8, 110000, 125000 },
+	{ "cpu-0-0-0", 0xc229000,  9, 110000, 125000 },
+	{ "cpu-0-1-0", 0xc229000, 10, 110000, 125000 },
+	{ "aoss-2",    0xc22a000,  0, 115000, 125000 },
+	{ "camera-0",  0xc22a000,  1, 100000, 125000 },
+	{ "camera-1",  0xc22a000,  2, 100000, 125000 },
+	{ "video",     0xc22a000,  3, 100000, 125000 },
+	{ "ddr-0",     0xc22a000,  4, 115000, 125000 },
+	{ "gpu-0",     0xc22a000,  5,  95000, 125000 },
+	{ "gpu-1",     0xc22a000,  6,  95000, 125000 },
+	{ "gpu-2",     0xc22a000,  7,  95000, 125000 },
+	{ "gpu-3",     0xc22a000,  8,  95000, 125000 },
+	{ "gpu-4",     0xc22a000,  9,  95000, 125000 },
+	{ "gpu-5",     0xc22a000, 10,  95000, 125000 },
+	{ "nsphvx-0",  0xc22a000, 11, 100000, 125000 },
+	{ "nsphvx-1",  0xc22a000, 12, 100000, 125000 },
+	{ "nsphmx-0",  0xc22a000, 13, 100000, 125000 },
+	{ "nsphmx-1",  0xc22a000, 14, 100000, 125000 },
+	{ "aoss-3",    0xc22b000,  0, 115000, 125000 },
+	{ "mdmss-0",   0xc22b000,  1,  95000, 125000 },
+	{ "mdmss-1",   0xc22b000,  2,  95000, 125000 },
+	{ "mdmss-2",   0xc22b000,  3,  95000, 125000 },
+	{ "mdmss-3",   0xc22b000,  4,  95000, 125000 },
+};
+
+#define NSENSORS_MAX    64u
+#define TM_MAX_BLOCKS   4u
 #define REFERENCE_TM0   0xc263000u
 #define REFERENCE_TM1   0xc265000u
 
-static vm_offset_t tm_va[2];
-static uint32_t tm_pa[2] = { REFERENCE_TM0, REFERENCE_TM1 };
-static int32_t tenths[NSENSORS];                /* the last good reading; INT32_MIN: none yet */
+static const struct sensor_info *active_sensors = sensors;
+static unsigned active_nsensors = (unsigned)(sizeof(sensors) / sizeof(sensors[0]));
+static unsigned active_nblocks = 2;
+static vm_offset_t tm_va[TM_MAX_BLOCKS];
+static uint32_t tm_pa[TM_MAX_BLOCKS] = { REFERENCE_TM0, REFERENCE_TM1, 0, 0 };
+static uint32_t tm_ref[TM_MAX_BLOCKS] = { REFERENCE_TM0, REFERENCE_TM1, 0, 0 };
+static int32_t tenths[NSENSORS_MAX];            /* the last good reading; INT32_MIN: none yet */
 static uint32_t poll_ms = 2000, log_seconds = 60, stop_celsius = 105;
 static uint64_t last_log, reads;
 static int strikes, last_step;
 static bool stopping;
 
 static int thermal_max_mc = -273000;
-static char thermal_hottest[16] = "";
-static char thermal_list[NSENSORS * 16 + 8];
+static char thermal_hottest[24] = "";
+static char thermal_list[NSENSORS_MAX * 18 + 16];
 static int thermal_reads_value;
+static int thermal_zone_value = 0;
+static int thermal_gpu_cap_opp = 11;
+static int thermal_cpu_cap_pct = 100;
+static int thermal_gpu_zone = 0;
+static int thermal_cpu_zone = 0;
+static uint32_t thermal_dvfs = 1;
 
+SYSCTL_INT(_kern_hakios, OID_AUTO, thermal_zone, CTLFLAG_RD | CTLFLAG_LOCKED, &thermal_zone_value, 0,
+    "active thermal DVFS zone (0=normal, 1=warm, 2=hot)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, gpu_cap_opp, CTLFLAG_RD | CTLFLAG_LOCKED, &thermal_gpu_cap_opp, 0,
+    "active GPU thermal OPP cap (1..11)");
+SYSCTL_INT(_kern_hakios, OID_AUTO, cpu_cap_pct, CTLFLAG_RD | CTLFLAG_LOCKED, &thermal_cpu_cap_pct, 0,
+    "active CPU thermal cap percent (70..100)");
 SYSCTL_INT(_kern_hakios, OID_AUTO, thermal_max_mc, CTLFLAG_RD | CTLFLAG_LOCKED, &thermal_max_mc, 0,
     "the hottest valid temperature sensor of the SoC, in millidegrees (-273000: none read)");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, thermal_hottest, CTLFLAG_RD | CTLFLAG_LOCKED, thermal_hottest, 0, "the name of that sensor");
@@ -170,13 +234,20 @@ text_of(char *out, size_t size, int32_t tenth)
 static void
 look(void)
 {
-	int32_t hottest = INT32_MIN;
+	int32_t hottest = INT32_MIN, gpu_hot = INT32_MIN, cpu_hot = INT32_MIN;
 	unsigned hot = 0, good = 0;
 	char list[sizeof(thermal_list)], one[16];
 
 	list[0] = 0;
-	for (unsigned i = 0; i < NSENSORS; i++) {
-		uint32_t status = *(volatile uint32_t *)(tm_va[sensors[i].tm == REFERENCE_TM0 ? 0 : 1] + TM_STATUS(sensors[i].number));
+	for (unsigned i = 0; i < active_nsensors; i++) {
+		unsigned blk = 0;
+		for (unsigned b = 0; b < active_nblocks; b++) {
+			if (active_sensors[i].tm == tm_ref[b]) {
+				blk = b;
+				break;
+			}
+		}
+		uint32_t status = *(volatile uint32_t *)(tm_va[blk] + TM_STATUS(active_sensors[i].number));
 		int32_t value = (int32_t)(status << 20) >> 20;
 
 		if (!(status & TM_VALID) || value < TEMP_MIN_TENTHS || value > TEMP_MAX_TENTHS) {
@@ -188,9 +259,15 @@ look(void)
 			hottest = value;
 			hot = i;
 		}
+		if (strncmp(active_sensors[i].name, "gpu", 3) == 0 && value > gpu_hot) {
+			gpu_hot = value;
+		}
+		if (strncmp(active_sensors[i].name, "cpu", 3) == 0 && value > cpu_hot) {
+			cpu_hot = value;
+		}
 		text_of(one, sizeof(one), value);
-		if (strlen(list) + strlen(sensors[i].name) + strlen(one) + 3 < sizeof(list)) {
-			strlcat(list, sensors[i].name, sizeof(list));
+		if (strlen(list) + strlen(active_sensors[i].name) + strlen(one) + 3 < sizeof(list)) {
+			strlcat(list, active_sensors[i].name, sizeof(list));
 			strlcat(list, "=", sizeof(list));
 			strlcat(list, one, sizeof(list));
 			strlcat(list, " ", sizeof(list));
@@ -202,7 +279,7 @@ look(void)
 		return;
 	}
 	strlcpy(thermal_list, list, sizeof(thermal_list));
-	strlcpy(thermal_hottest, sensors[hot].name, sizeof(thermal_hottest));
+	strlcpy(thermal_hottest, active_sensors[hot].name, sizeof(thermal_hottest));
 	thermal_max_mc = hottest * 100;
 
 	uint64_t now = mach_absolute_time(), seconds;
@@ -212,10 +289,59 @@ look(void)
 	seconds /= NSEC_PER_SEC;
 	if (step > last_step || last_log == 0 || (log_seconds != 0 && seconds >= log_seconds)) {
 		text_of(one, sizeof(one), hottest);
-		say("thermal: %u of %u sensors read; hottest %s at %s C; %s\n", good, NSENSORS, sensors[hot].name, one, thermal_list);
+		say("thermal: %u of %u sensors read; hottest %s at %s C; %s\n", good, active_nsensors, active_sensors[hot].name, one, thermal_list);
 		last_log = now;
 	}
 	last_step = step;
+
+	if (thermal_dvfs != 0) {
+		int new_gpu_z = thermal_gpu_zone;
+		if (gpu_hot != INT32_MIN) {
+			if (thermal_gpu_zone == 0) {
+				if (gpu_hot >= 880) new_gpu_z = 2;
+				else if (gpu_hot >= 800) new_gpu_z = 1;
+			} else if (thermal_gpu_zone == 1) {
+				if (gpu_hot >= 880) new_gpu_z = 2;
+				else if (gpu_hot < 760) new_gpu_z = 0;
+			} else {
+				if (gpu_hot < 760) new_gpu_z = 0;
+				else if (gpu_hot < 830) new_gpu_z = 1;
+			}
+		}
+		if (new_gpu_z != thermal_gpu_zone) {
+			thermal_gpu_zone = new_gpu_z;
+			uint32_t cap = (new_gpu_z == 0) ? 11u : (new_gpu_z == 1) ? 8u : 6u;
+			thermal_gpu_cap_opp = (int)cap;
+			if (hakios_adreno_set_thermal_cap != NULL) {
+				hakios_adreno_set_thermal_cap(cap);
+			}
+			text_of(one, sizeof(one), gpu_hot);
+			say("thermal: GPU zone -> %d (gpu_max=%s C, gpu_cap_opp=%u)\n", new_gpu_z, one, cap);
+		}
+		int new_cpu_z = thermal_cpu_zone;
+		if (cpu_hot != INT32_MIN) {
+			if (thermal_cpu_zone == 0) {
+				if (cpu_hot >= 900) new_cpu_z = 2;
+				else if (cpu_hot >= 820) new_cpu_z = 1;
+			} else if (thermal_cpu_zone == 1) {
+				if (cpu_hot >= 900) new_cpu_z = 2;
+				else if (cpu_hot < 780) new_cpu_z = 0;
+			} else {
+				if (cpu_hot < 780) new_cpu_z = 0;
+				else if (cpu_hot < 850) new_cpu_z = 1;
+			}
+		}
+		if (new_cpu_z != thermal_cpu_zone) {
+			thermal_cpu_zone = new_cpu_z;
+			thermal_cpu_cap_pct = (new_cpu_z == 0) ? 100 : (new_cpu_z == 1) ? 85 : 70;
+			if (hakios_cpufreq_set_thermal_cap != NULL) {
+				hakios_cpufreq_set_thermal_cap(new_cpu_z);
+			}
+			text_of(one, sizeof(one), cpu_hot);
+			say("thermal: CPU zone -> %d (cpu_max=%s C, cpu_cap=%d%%)\n", new_cpu_z, one, thermal_cpu_cap_pct);
+		}
+		thermal_zone_value = thermal_gpu_zone > thermal_cpu_zone ? thermal_gpu_zone : thermal_cpu_zone;
+	}
 
 	if (stop_celsius != 0 && hottest >= (int32_t)stop_celsius * 10) {
 		strikes++;
@@ -226,7 +352,7 @@ look(void)
 		stopping = true;
 		text_of(one, sizeof(one), hottest);
 		say("\n--- thermal: %s reads %s C, at or above thermal_stop=%u three times in a row: back to the loader ---\n",
-		    sensors[hot].name, one, stop_celsius);
+		    active_sensors[hot].name, one, stop_celsius);
 		hakios_var_save_on_return();
 		hakios_adreno_stop();
 		hakios_wifi_stop();
@@ -254,28 +380,52 @@ thermal_init(void)
 	if (!PE_parse_boot_argn("thermal", &enabled, sizeof(enabled)) || !enabled) {
 		return;
 	}
-	for (unsigned i = 0; i < NSENSORS; i++) {
+	{
+		char board[16] = "";
+		bool is_onyx = strnstr(HAKIOS_DRIVERS_LIST, "onyx_", sizeof(HAKIOS_DRIVERS_LIST)) != NULL ||
+		    (PE_parse_boot_argn("thermal_board", board, sizeof(board)) && strcmp(board, "onyx") == 0) ||
+		    (PE_parse_boot_argn("buttons_board", board, sizeof(board)) && strcmp(board, "onyx") == 0);
+		if (PE_parse_boot_argn("thermal_board", board, sizeof(board)) && strcmp(board, "redwood") == 0) {
+			is_onyx = false;
+		}
+		if (is_onyx) {
+			active_sensors = onyx_sensors;
+			active_nsensors = (unsigned)(sizeof(onyx_sensors) / sizeof(onyx_sensors[0]));
+			active_nblocks = 4;
+			tm_pa[0] = tm_ref[0] = 0xc228000u;
+			tm_pa[1] = tm_ref[1] = 0xc229000u;
+			tm_pa[2] = tm_ref[2] = 0xc22a000u;
+			tm_pa[3] = tm_ref[3] = 0xc22b000u;
+		}
+	}
+	for (unsigned i = 0; i < active_nsensors && i < NSENSORS_MAX; i++) {
 		tenths[i] = INT32_MIN;
 	}
 	(void)PE_parse_boot_argn("thermal_tm0", &tm_pa[0], sizeof(tm_pa[0]));
 	(void)PE_parse_boot_argn("thermal_tm1", &tm_pa[1], sizeof(tm_pa[1]));
+	(void)PE_parse_boot_argn("thermal_tm2", &tm_pa[2], sizeof(tm_pa[2]));
+	(void)PE_parse_boot_argn("thermal_tm3", &tm_pa[3], sizeof(tm_pa[3]));
 	if (PE_parse_boot_argn("thermal_poll", &value, sizeof(value)) && value >= 200 && value <= 60000) {
 		poll_ms = value;
 	}
 	if (PE_parse_boot_argn("thermal_log", &value, sizeof(value)) && value <= 86400) {
 		log_seconds = value;
 	}
+	if (PE_parse_boot_argn("thermal_dvfs", &value, sizeof(value))) {
+		thermal_dvfs = value != 0 ? 1u : 0u;
+	}
 	if (PE_parse_boot_argn("thermal_stop", &value, sizeof(value)) && value <= 160) {
 		stop_celsius = value;
 	}
-	for (unsigned b = 0; b < 2; b++) {
+	for (unsigned b = 0; b < active_nblocks; b++) {
 		tm_va[b] = ml_io_map(tm_pa[b], TM_SIZE);
 		if (tm_va[b] == 0) {
-			say("thermal: could not map the sensors' block at %#x; off\n", tm_pa[b]);
+			say("thermal: could not map the sensors' block %u at %#x; off\n", b, tm_pa[b]);
 			return;
 		}
 	}
-	say("thermal: %u sensors in two blocks (%#x, %#x), every %u ms; stop at %u C%s\n", NSENSORS, tm_pa[0], tm_pa[1], poll_ms,
+	say("thermal: %u sensors in %u blocks (%#x..%#x), every %u ms; stop at %u C%s\n",
+	    active_nsensors, active_nblocks, tm_pa[0], tm_pa[active_nblocks - 1], poll_ms,
 	    stop_celsius, stop_celsius ? "" : " (off)");
 	call = thread_call_allocate(tick, NULL);
 	tick(NULL, NULL);

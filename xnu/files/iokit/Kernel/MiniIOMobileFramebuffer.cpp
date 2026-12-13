@@ -267,12 +267,27 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
 static TUNABLE(uint32_t, gHwScale, "fb_hwscale", 1);
 /* Boot-arg fb_direct=1: zero-copy 3-slot direct scanout of fullscreen BGRA IOSurfaces from cont_splash_region via DPU VIG0. */
 static TUNABLE(uint32_t, gDirectScanout, "fb_direct", 0);
-/* Boot-arg fb_direct_dram=1: allocate direct-scanout swapchain in <4GB contiguous DRAM (LLCC-cached, up to 4 buffers). */
+/* Boot-arg fb_direct_dram=1: try allocating direct-scanout swapchain in <4GB contiguous DRAM (off by default: onyx RAM is >4GB). */
 static TUNABLE(uint32_t, gDirectDram, "fb_direct_dram", 0);
 /* Boot-arg fb_direct_vsync=1: synchronize direct-scanout flips with DPU CTL_FLUSH/VSYNC + IOSurface useCount to eliminate flicker. */
 static TUNABLE(uint32_t, gDirectVsync, "fb_direct_vsync", 1);
-static TUNABLE(uint32_t, gDirectGpuSync, "fb_direct_gpu_sync", 0);
-static TUNABLE(uint32_t, gDirectDoubleRetire, "fb_direct_double_retire", 1);
+/* Boot-arg fb_direct_swap_wait=1: wait in kFBMethodSwapWait until in-flight direct swaps latch on DPU. */
+static TUNABLE(uint32_t, gDirectSwapWait, "fb_direct_swap_wait", 1);
+/* Boot-arg fb_vsync_te=1: phase-lock VSYNC timer to hardware DPU INTF_LINE_COUNT (MDP_INTF_TE). */
+static TUNABLE(uint32_t, gVSyncTE, "fb_vsync_te", 1);
+/* Boot-arg fb_vsync_phase_us=N: phase offset (us) after hardware TE for CADisplayLink VSYNC wakeup (default 500 us). */
+static TUNABLE(uint32_t, gVSyncPhaseUs, "fb_vsync_phase_us", 500);
+static uint64_t gVSyncLastUs;
+static uint32_t gVSyncPeriodUs = 8333;
+SYSCTL_QUAD(_kern_hakios, OID_AUTO, fb_vsync_last_us, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &gVSyncLastUs, "mach_absolute_time (us) of last hardware-synced VSYNC tick");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_vsync_period_us, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &gVSyncPeriodUs, 0, "panel VSYNC period in microseconds");
+/* Boot-arg fb_direct_gpu_sync=1: block backboardd GPU submit until in-flight direct flip latches past active line guard. */
+static TUNABLE(uint32_t, gDirectGpuSync, "fb_direct_gpu_sync", 1);
+static TUNABLE(uint32_t, gDirectDoubleRetire, "fb_direct_double_retire", 0);
+/* Boot-arg fb_direct_max_inflight=N: max concurrent in-flight direct flips before GPU submit blocks (default 2 for 3-slot pipeline; 1 = strict v22.1). */
+static TUNABLE(uint32_t, gDirectMaxInFlight, "fb_direct_max_inflight", 1);
 /* Boot-arg fb_dirty=1: skip WC writes for unchanged 8-row bands in fb_direct=0 mode (0 flicker). */
 static TUNABLE(uint32_t, gDirtyRect, "fb_dirty", 0);
 #define FB_DIRTY_BAND_ROWS      8
@@ -295,8 +310,9 @@ static uint64_t gDirectSlotSize;
 static uint64_t gDirectSlotPhys[DIRECT_SLOT_COUNT];
 static bool gDirectSlotUsed[DIRECT_SLOT_COUNT];
 static uint32_t gDirectDramUsed;
+static bool gDirectDramFailed;
 static class IOMobileFramebuffer * gDirectFB;
-#define DIRECT_DRAM_MAX 4
+#define DIRECT_DRAM_MAX 8
 
 static bool
 directSlotIsUsed(uint64_t phys)
@@ -316,10 +332,29 @@ directSlotIsUsed(uint64_t phys)
 	return used;
 }
 
+static uint32_t
+directSlotsAllocated(void)
+{
+	uint32_t n = 0;
+	for (unsigned i = 0; i < gDirectSlotCount; i++) {
+		if (gDirectSlotUsed[i]) {
+			n++;
+		}
+	}
+	return n + __atomic_load_n(&gDirectDramUsed, __ATOMIC_RELAXED);
+}
+
+void
+MiniFBMarkDirectDramFailed(void)
+{
+	__atomic_store_n(&gDirectDramFailed, true, __ATOMIC_RELEASE);
+}
+
 bool
 MiniFBCanDirectDram(uint32_t width, uint32_t height, uint32_t bpe, uint32_t format)
 {
-	if (!gDirectReady || !gDirectDram || gDirectLock == NULL || bpe != 4 || format != 0x42475241u ||
+	if (!gDirectReady || !gDirectDram || __atomic_load_n(&gDirectDramFailed, __ATOMIC_ACQUIRE) ||
+	    gDirectLock == NULL || bpe != 4 || format != 0x42475241u ||
 	    width != gDirectWidth || height != gDirectHeight) {
 		return false;
 	}
@@ -581,6 +616,7 @@ public:
 	IOLock *        fSwapLock;              /* around the next five */
 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+	uint32_t        fSwapFences[SWAP_QUEUE][SWAP_LAYERS];   /* ... snapshotted GPU fence at SwapEnd (immune to fastList overwrites) */
 	bool            fSwapDirectPinned[SWAP_QUEUE];          /* ... layer 0 useCount incremented at SwapEnd for direct scanout */
 	unsigned        fSwapFirst, fSwapsWaiting;
 	/*
@@ -624,8 +660,15 @@ public:
 	unsigned        fDirectRetireRetries;
 	uint32_t        fDirectFlipFrame;
 	uint32_t        fDirectRetireFrame;
+	uint32_t        fDirectFallbackStride;  /* compact row stride for slot 0 fallback when 3 packed direct slots are active */
+	uint32_t        fDirectPendingSwapID;   /* SWAP_ID of fDirectPending */
+	uint32_t        fDirectLatchedSwapID;   /* last SWAP_ID latched onto DPU (for optional SwapWait) */
 	uint32_t        fDirectInFlight;        /* direct swaps queued or pending VSYNC latch */
 	uint32_t        fStatDirect;            /* frames presented via zero-copy direct scanout */
+	uint32_t        fStatDirectSameCur;     /* direct swaps targeting the surface already active on DPU */
+	uint32_t        fStatDirectSyncWaits;   /* GPU submit waits for in-flight direct flip latch */
+	uint32_t        fStatDirectSyncTimeout; /* direct sync waits that hit deadline */
+	uint64_t        fStatDirectSyncTime;    /* total mach_absolute_time spent in waitDirectFlipDone */
 
 	uint64_t        fStatDirtySkip;
 	uint64_t        fStatDirtyTotal;
@@ -674,13 +717,19 @@ public:
 	void publishRefresh(void);
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);
-	void show(const uint8_t * swap, MiniIOSurface ** surfaces, bool directPinned);
+	void show(const uint8_t * swap, MiniIOSurface ** surfaces, const uint32_t * fences, bool directPinned);
 	static void directRetireFired(thread_call_param_t self, thread_call_param_t unused);
+	inline uint32_t activeRowBytes(void) const {
+		return (gDirectReady && gDirectSlotCount >= 3 && fDirectFallbackStride != 0) ? fDirectFallbackStride : fRowBytes;
+	}
+	bool directFramePastLatch(uint32_t waitFrame) const;
+	bool waitDirectFlushUnlocked(uint32_t waitFrame, uint32_t maxUs);
 	void retireDirectPending(void);
-	void retireDirectPendingLocked(bool force);
+	bool retireDirectPendingLocked(bool force);
 	void releaseDirectRetiringLocked(bool force);
 	void scheduleDirectRetireLocked(void);
 	void waitDirectFlipDone(void);
+	void waitDirectSwapLatched(uint32_t swapID);
 	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
 	bool fSettling;                 /* drawing the last frame again, filtered (fb_filter=2) */
 	bool fFilterFrame;              /* this frame came slowly: filtered as it is (fb_filter=2) */
@@ -1276,8 +1325,9 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				skipped++;
 				continue;
 			}
+			uint32_t dstRowBytes = activeRowBytes();
 			for (int32_t y = by; y < byEnd; y++) {
-				uint32_t * to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
+				uint32_t * to = (uint32_t *) (fBase + (size_t) y * dstRowBytes);
 				const uint8_t * srcRow = pixels + (size_t) (sy + y) * stride + (size_t) sx * 4;
 				fbCopyRowWC(to, srcRow, rowBytes);
 			}
@@ -1306,6 +1356,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		}
 	}
 
+	uint32_t dstRowBytes = activeRowBytes();
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
 		uint32_t * to;
@@ -1313,7 +1364,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		if (y < 0 || (uint32_t) y >= targetH) {
 			continue;
 		}
-		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
+		to = (uint32_t *) (fBase + (size_t) y * dstRowBytes);
 		if (job->unscaled) {
 			/* not scaled at all (or hardware-scaled by DPU VIG0 QSEED3LITE) */
 			const uint8_t * srcRow = pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4;
@@ -1780,16 +1831,40 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 			gDirectLock = IOLockAlloc();
 		}
 		if (gDirectLock != NULL) {
-			/* Ensure DPU is scanning slot 0 before handing out packed direct-scanout slots (including warm restarts). */
+			gDirectWidth = fWidth;
+			gDirectHeight = fHeight;
+			/* Pack 4 non-overlapping slots inside 43 MB cont_splash (4 x 0x00ac0000 = 0x02b00000):
+			 * account for 256-byte IOSurface row alignment (e.g. 1125*4 -> 4608 B/row * 2436 = 0xab4800 < 0xac0000).
+			 * Slot 0 (0xfc800000) stays dedicated to fallback/console with compact stride alignedRow so it never overlaps slot 1. */
+			uint64_t alignedRow = ((uint64_t) fWidth * 4ULL + 255ULL) & ~255ULL;
+			uint64_t directBytes = alignedRow * (uint64_t) fHeight + 2ULL * PAGE_SIZE;
+			uint64_t directStride = (directBytes + 0xffffULL) & ~0xffffULL;
+			if (directStride < 0x00ac0000ULL && fbPhys + 4ULL * 0x00ac0000ULL <= DPU_CONT_SPLASH_BASE + DPU_CONT_SPLASH_SIZE) {
+				directStride = 0x00ac0000ULL;
+			}
+			bool packed3 = (fbPhys + 4ULL * directStride <= DPU_CONT_SPLASH_BASE + DPU_CONT_SPLASH_SIZE) &&
+			    (alignedRow <= fRowBytes) && (alignedRow * (uint64_t) fHeight <= directStride);
+			uint32_t slot0Stride = packed3 ? (uint32_t) alignedRow : fRowBytes;
+			/* Ensure DPU is scanning slot 0 with non-overlapping stride before handing out packed direct-scanout slots. */
 			uint32_t curSsppAddr = *(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR);
-			if (fFlipFront != 0 || curSsppAddr != fFlipPhys[0]) {
-				if (fFlipFront != 0) {
+			uint32_t curSsppStride = *(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC_YSTRIDE0) & 0xffffu;
+			if (fFlipFront != 0 || curSsppAddr != fFlipPhys[0] || curSsppStride != slot0Stride) {
+				if (packed3) {
+					size_t copyRow = (size_t) fWidth * 4;
+					uint8_t * srcBuf = fFlipBuf[fFlipFront];
+					for (uint32_t y = 0; y < fHeight; y++) {
+						memmove(fFlipBuf[0] + (size_t) y * slot0Stride,
+						    srcBuf + (size_t) y * fRowBytes, copyRow);
+					}
+				} else if (fFlipFront != 0) {
 					memcpy(fFlipBuf[0], fFlipBuf[fFlipFront], (size_t) fbBytes);
 				}
 				__asm__ volatile ("dsb sy" ::: "memory");
+				*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC_YSTRIDE0) = slot0Stride;
 				*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR) = fFlipPhys[0];
+				__asm__ volatile ("dsb sy" ::: "memory");
 				*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
-				for (unsigned w = 0; w < 80 && (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0; w++) {
+				for (unsigned w = 0; w < 120 && (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0; w++) {
 					IODelay(150);
 				}
 				fFlipFront = 0;
@@ -1797,18 +1872,8 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 				fFlipBack = 0;
 				fBase = fFlipBuf[0];
 			}
-			gDirectWidth = fWidth;
-			gDirectHeight = fHeight;
-			/* Pack 4 non-overlapping slots inside 43 MB cont_splash (4 x 0x00ac0000 = 0x02b00000):
-			 * account for 256-byte IOSurface row alignment (e.g. 1125*4 -> 4608 B/row * 2436 + 4KB = 0xab6000 <= 0xac0000).
-			 * Slot 0 (0xfc800000) stays dedicated to fallback/console, slots 1..3 serve triple-buffered backboardd. */
-			uint64_t alignedRow = ((uint64_t) fWidth * 4ULL + 255ULL) & ~255ULL;
-			uint64_t directBytes = alignedRow * (uint64_t) fHeight + 2ULL * PAGE_SIZE;
-			uint64_t directStride = (directBytes + 0xffffULL) & ~0xffffULL;
-			if (directStride < 0x00ac0000ULL && fbPhys + 4ULL * 0x00ac0000ULL <= DPU_CONT_SPLASH_BASE + DPU_CONT_SPLASH_SIZE) {
-				directStride = 0x00ac0000ULL;
-			}
-			if (fbPhys + 4ULL * directStride <= DPU_CONT_SPLASH_BASE + DPU_CONT_SPLASH_SIZE) {
+			if (packed3) {
+				fDirectFallbackStride = (uint32_t) alignedRow;
 				gDirectSlotSize = directStride;
 				gDirectSlotCount = 3;
 				gDirectSlotPhys[0] = fbPhys + 1ULL * directStride;
@@ -1818,6 +1883,7 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 				gDirectSlotUsed[1] = false;
 				gDirectSlotUsed[2] = false;
 			} else {
+				fDirectFallbackStride = 0;
 				gDirectSlotSize = DPU_FLIP_STRIDE_BYTES;
 				gDirectSlotCount = 2;
 				gDirectSlotPhys[0] = fFlipPhys[1];
@@ -1864,7 +1930,14 @@ IOMobileFramebuffer::flipBegin(void)
 	}
 	if (gDirectReady) {
 		if (gDirectSlotCount >= 3) {
-			/* Slot 0 (0xfc800000) is strictly disjoint from the 3 packed direct slots. */
+			/* Slot 0 (0xfc800000) with compact fDirectFallbackStride is strictly disjoint from the 3 packed direct slots. */
+			if (fFlipPending == 0) {
+				for (unsigned w = 0; w < 120 && (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0; w++) {
+					IODelay(150);
+				}
+				fFlipFront = 0;
+				fFlipPending = -1;
+			}
 			fFlipBack = 0;
 			fBase = fFlipBuf[0];
 			return;
@@ -1925,13 +1998,61 @@ IOMobileFramebuffer::flipCommit(void)
 	if (!fFlipEnabled) {
 		return;
 	}
+	uint32_t stride = activeRowBytes();
 	__asm__ volatile ("dsb sy" ::: "memory");
 	for (unsigned i = 0; i < fFlipSsppCount; i++) {
-		*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[i] + SSPP_SRC_YSTRIDE0) = fRowBytes;
+		*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[i] + SSPP_SRC_YSTRIDE0) = stride;
 		*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[i] + SSPP_SRC0_ADDR) = fFlipPhys[fFlipBack] + fFlipSsppDelta[i];
 	}
+	__asm__ volatile ("dsb sy" ::: "memory");
 	*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
+	__asm__ volatile ("dsb sy" ::: "memory");
 	fFlipPending = (int) fFlipBack;
+}
+
+/* True once DPU has advanced past waitFrame AND entered active scan of the new frame (past VBP + 64 active lines). */
+bool
+IOMobileFramebuffer::directFramePastLatch(uint32_t waitFrame) const
+{
+	if (fBeamIntf == 0) {
+		return true;
+	}
+	uint32_t f0 = *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT);
+	int32_t diff = (int32_t)(f0 - waitFrame);
+	if (diff < 1) {
+		return false;
+	}
+	if (diff >= 2) {
+		return true;
+	}
+	uint32_t line = *(volatile uint32_t *)(fBeamIntf + INTF_LINE_COUNT);
+	uint32_t f1 = *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT);
+	if (f1 != f0) {
+		/* Frame wrapped again while reading line: already >= 2 frames past waitFrame. */
+		return (int32_t)(f1 - waitFrame) >= 2;
+	}
+	uint32_t blank = (fBeamLines > fPanelHeight) ? (fBeamLines - fPanelHeight) : 0;
+	uint32_t minLine = blank + 64u;
+	if (fBeamLines > 0 && minLine >= fBeamLines) {
+		minLine = fBeamLines / 4u;
+	}
+	return line >= minLine;
+}
+
+/* Without fLock: wait until DPU clears CTL_FLUSH and is actively scanning the new frame past waitFrame. */
+bool
+IOMobileFramebuffer::waitDirectFlushUnlocked(uint32_t waitFrame, uint32_t maxUs)
+{
+	unsigned steps = maxUs / 50u;
+	for (unsigned w = 0; w < steps; w++) {
+		bool flushBusy = (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0;
+		if (!flushBusy && directFramePastLatch(waitFrame)) {
+			return true;
+		}
+		delay_for_interval(50, NSEC_PER_USEC);
+	}
+	bool flushBusy = (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0;
+	return !flushBusy && directFramePastLatch(waitFrame);
 }
 
 /* Under fLock: release fDirectRetiring once one additional full VSYNC has elapsed after latch. */
@@ -1941,35 +2062,46 @@ IOMobileFramebuffer::releaseDirectRetiringLocked(bool force)
 	if (fDirectRetiring == NULL) {
 		return;
 	}
-	if (!force && fFlipEnabled && fBeamIntf != 0 &&
-	    *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT) == fDirectRetireFrame) {
-		return;
+	if (!force && fFlipEnabled && fBeamIntf != 0) {
+		uint32_t curFrame = *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT);
+		if ((int32_t)(curFrame - fDirectRetireFrame) < 1) {
+			return;
+		}
 	}
 	if (gDirectVsync) {
 		MiniIOSurfaceUseCount(fDirectRetiring, -1);
 	}
 	fDirectRetiring->release();
 	fDirectRetiring = NULL;
+	IOLockWakeup(fLock, &fDirectInFlight, false);
 }
 
 /* Under fLock: if DPU has latched fDirectPending at VSYNC, promote it to fDirectCur and retire the old surface. */
-void
+bool
 IOMobileFramebuffer::retireDirectPendingLocked(bool force)
 {
-	releaseDirectRetiringLocked(force);
-	if (fDirectPending == NULL) {
-		return;
+	bool progressed = false;
+	/* Never force-drop fDirectRetiring during a normal promote check: wait for its extra VSYNC to complete. */
+	if (fDirectRetiring != NULL) {
+		releaseDirectRetiringLocked(false);
+		if (fDirectRetiring == NULL) {
+			progressed = true;
+		}
 	}
-	bool pending = fFlipEnabled &&
-	    (((*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0) ||
-	     (fBeamIntf != 0 && *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT) == fDirectFlipFrame));
-	if (pending && !force) {
-		return;
+	if (fDirectPending == NULL) {
+		return progressed;
+	}
+	bool flushBusy = fFlipEnabled && ((*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0);
+	bool pastLatch = !fFlipEnabled || directFramePastLatch(fDirectFlipFrame);
+	if ((flushBusy || !pastLatch) && !force) {
+		return progressed;
 	}
 	if (fDirectCur != NULL) {
 		if (gDirectDoubleRetire && gDirectVsync && fBeamIntf != 0) {
-			/* Always hold old fDirectCur for 1 extra VSYNC (even after VSYNC-wait promote) so bottom scanlines (Dock) never flicker. */
-			releaseDirectRetiringLocked(true);
+			/* Hold old fDirectCur for 1 full extra VSYNC so bottom scanlines (Dock) never flicker. */
+			if (fDirectRetiring != NULL) {
+				releaseDirectRetiringLocked(true);
+			}
 			fDirectRetiring = fDirectCur;
 			fDirectRetireFrame = *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT);
 		} else {
@@ -1981,6 +2113,7 @@ IOMobileFramebuffer::retireDirectPendingLocked(bool force)
 	}
 	fDirectCur = fDirectPending;
 	fDirectPending = NULL;
+	fDirectLatchedSwapID = fDirectPendingSwapID;
 	fDirectRetireRetries = 0;
 	if (fDirectInFlight > 0) {
 		__atomic_sub_fetch(&fDirectInFlight, 1, __ATOMIC_RELEASE);
@@ -1989,9 +2122,10 @@ IOMobileFramebuffer::retireDirectPendingLocked(bool force)
 	if (fDirectRetiring != NULL) {
 		scheduleDirectRetireLocked();
 	}
+	return true;
 }
 
-/* Under fLock: arm a one-shot callout right after the upcoming hardware VSYNC so fDirectCur is retired promptly. */
+/* Under fLock: arm a one-shot callout right after the upcoming hardware VSYNC so fDirectCur/fDirectRetiring retire promptly. */
 void
 IOMobileFramebuffer::scheduleDirectRetireLocked(void)
 {
@@ -2004,7 +2138,7 @@ IOMobileFramebuffer::scheduleDirectRetireLocked(void)
 		uint32_t line = *(volatile uint32_t *)(fBeamIntf + INTF_LINE_COUNT);
 		uint64_t rem = fBeamPeriod * (line < fBeamLines ? (fBeamLines - line) : 1) / fBeamLines;
 		uint64_t margin;
-		nanoseconds_to_absolutetime(600 * NSEC_PER_USEC, &margin);
+		nanoseconds_to_absolutetime(400 * NSEC_PER_USEC, &margin);
 		delayTicks = rem + margin;
 	} else {
 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &delayTicks);
@@ -2020,12 +2154,28 @@ IOMobileFramebuffer::retireDirectPending(void)
 		return;
 	}
 	IOLockLock(fLock);
-	retireDirectPendingLocked(false);
-	if ((fDirectPending != NULL || fDirectRetiring != NULL) && fDirectRetireCall != NULL && fDirectRetireRetries < 12) {
-		fDirectRetireRetries++;
-		uint64_t margin;
-		nanoseconds_to_absolutetime(500 * NSEC_PER_USEC, &margin);
-		thread_call_enter_delayed(fDirectRetireCall, mach_absolute_time() + margin);
+	bool progressed = retireDirectPendingLocked(false);
+	if ((fDirectPending != NULL || fDirectRetiring != NULL) && fDirectRetireCall != NULL) {
+		if (progressed) {
+			/* retireDirectPendingLocked already armed scheduleDirectRetireLocked() for fDirectRetiring. */
+			if (fDirectPending != NULL) {
+				scheduleDirectRetireLocked();
+			}
+		} else if (fDirectRetireRetries < 32) {
+			fDirectRetireRetries++;
+			uint64_t delayTicks = 0;
+			if (fBeamIntf != 0 && fBeamLines > 0 && fBeamPeriod > 0) {
+				uint32_t line = *(volatile uint32_t *)(fBeamIntf + INTF_LINE_COUNT);
+				uint64_t rem = fBeamPeriod * (line < fBeamLines ? (fBeamLines - line) : 1) / fBeamLines;
+				uint64_t shortThresh, margin;
+				nanoseconds_to_absolutetime(800 * NSEC_PER_USEC, &shortThresh);
+				nanoseconds_to_absolutetime(400 * NSEC_PER_USEC, &margin);
+				delayTicks = (rem > shortThresh) ? (rem + margin) : margin;
+			} else {
+				nanoseconds_to_absolutetime(500 * NSEC_PER_USEC, &delayTicks);
+			}
+			thread_call_enter_delayed(fDirectRetireCall, mach_absolute_time() + delayTicks);
+		}
 	}
 	IOLockUnlock(fLock);
 }
@@ -2039,32 +2189,90 @@ IOMobileFramebuffer::directRetireFired(thread_call_param_t self, thread_call_par
 void
 IOMobileFramebuffer::waitDirectFlipDone(void)
 {
-	if (!fFlipEnabled || fLock == NULL) {
+	if (!gDirectReady || !fFlipEnabled || fLock == NULL) {
 		return;
 	}
-	if (__atomic_load_n(&fDirectInFlight, __ATOMIC_ACQUIRE) == 0) {
+	uint32_t slots = directSlotsAllocated();
+	uint32_t limit = (slots >= 3 && gDirectMaxInFlight >= 2 && !gDirectDoubleRetire) ? 2u : 1u;
+	if (__atomic_load_n(&fDirectInFlight, __ATOMIC_ACQUIRE) < limit && !gDirectDoubleRetire) {
+		return;
+	}
+	AbsoluteTime deadline;
+	clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+	uint64_t waitStart = mach_absolute_time();
+	bool waited = false;
+	IOLockLock(fLock);
+	while (__atomic_load_n(&fDirectInFlight, __ATOMIC_ACQUIRE) >= limit ||
+	    (limit <= 1u && fDirectPending != NULL) ||
+	    (gDirectDoubleRetire && fDirectRetiring != NULL)) {
+		retireDirectPendingLocked(false);
+		if (__atomic_load_n(&fDirectInFlight, __ATOMIC_ACQUIRE) < limit &&
+		    (limit > 1u || fDirectPending == NULL) &&
+		    (!gDirectDoubleRetire || fDirectRetiring == NULL)) {
+			break;
+		}
+		waited = true;
+		if (fDirectPending != NULL) {
+			uint32_t waitFrame = fDirectFlipFrame;
+			IOLockUnlock(fLock);
+			bool latched = waitDirectFlushUnlocked(waitFrame, 25000);
+			IOLockLock(fLock);
+			retireDirectPendingLocked(!latched);
+			if (!latched) {
+				fStatDirectSyncTimeout++;
+				break;
+			}
+			continue;
+		}
+		if (gDirectDoubleRetire && fDirectRetiring != NULL && fBeamIntf != 0) {
+			uint32_t retFrame = fDirectRetireFrame;
+			IOLockUnlock(fLock);
+			for (unsigned w = 0; w < 300 && !directFramePastLatch(retFrame); w++) {
+				delay_for_interval(50, NSEC_PER_USEC);
+			}
+			IOLockLock(fLock);
+			releaseDirectRetiringLocked(false);
+			if (mach_absolute_time() >= deadline) {
+				fStatDirectSyncTimeout++;
+				break;
+			}
+			continue;
+		}
+		/* Swap is still in fSwap[] waiting for GPU completion of frame N; sleep until show() + VSYNC latch completes. */
+		if (IOLockSleepDeadline(fLock, &fDirectInFlight, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+			fStatDirectSyncTimeout++;
+			break;
+		}
+	}
+	if (waited) {
+		fStatDirectSyncWaits++;
+		fStatDirectSyncTime += mach_absolute_time() - waitStart;
+	}
+	IOLockUnlock(fLock);
+}
+
+void
+IOMobileFramebuffer::waitDirectSwapLatched(uint32_t swapID)
+{
+	if (!gDirectReady || !gDirectVsync || !gDirectSwapWait || !fFlipEnabled || fLock == NULL || swapID == 0) {
 		return;
 	}
 	AbsoluteTime deadline;
 	clock_interval_to_deadline(20, kMillisecondScale, &deadline);
 	IOLockLock(fLock);
-	while (__atomic_load_n(&fDirectInFlight, __ATOMIC_ACQUIRE) > 0) {
+	while ((int32_t)(fDirectLatchedSwapID - swapID) < 0) {
 		retireDirectPendingLocked(false);
-		if (__atomic_load_n(&fDirectInFlight, __ATOMIC_ACQUIRE) == 0) {
+		if ((int32_t)(fDirectLatchedSwapID - swapID) >= 0) {
 			break;
 		}
-		if (fDirectPending != NULL) {
+		if (fDirectPending != NULL && (int32_t)(fDirectPendingSwapID - swapID) >= 0) {
 			uint32_t waitFrame = fDirectFlipFrame;
 			IOLockUnlock(fLock);
-			for (unsigned w = 0; w < 240 && (((*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0) ||
-			    (fBeamIntf != 0 && *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT) == waitFrame)); w++) {
-				delay_for_interval(50, NSEC_PER_USEC);
-			}
+			bool latched = waitDirectFlushUnlocked(waitFrame, 16000);
 			IOLockLock(fLock);
-			retireDirectPendingLocked(true);
-			continue;
+			retireDirectPendingLocked(!latched);
+			break;
 		}
-		/* Swap is still in fSwap[] waiting for GPU completion of frame N; sleep until show() + VSYNC completes. */
 		if (IOLockSleepDeadline(fLock, &fDirectInFlight, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
 			break;
 		}
@@ -2297,7 +2505,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.ry1 = py1 > (int32_t) targetH ? (int32_t) targetH : py1;
 	job.filter = filter;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= targetW;
-	job.invalidate = (s->drawn != 0 && !fSettling);
+	job.invalidate = (s->drawn != 0 && s->scanoutPhys == 0 && !fSettling);
 	job.flipSlot = fFlipEnabled ? fFlipBack : 0;
 	bool canDirty = (gDirtyRect != 0 && fFlipEnabled && fFlipCount <= 3 && job.flipSlot < 3 &&
 	    !fDiff && !fSettling && job.unscaled && px0 == 0 && py0 == 0 &&
@@ -2478,7 +2686,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 
-		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+		MiniIOSurface * surf = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+		fSwapSurfaces[slot][layer] = surf;
+		fSwapFences[slot][layer] = surf != NULL ? __atomic_load_n(&surf->drawn, __ATOMIC_ACQUIRE) : 0;
 	}
 	fSwapDirectPinned[slot] = false;
 	if (gDirectReady && gDirectVsync && fSwapSurfaces[slot][0] != NULL && fSwapSurfaces[slot][0]->scanoutPhys != 0) {
@@ -2562,10 +2772,12 @@ IOMobileFramebuffer::presenter(void)
 				surfaces[layer] = NULL;
 			}
 		}
+		uint32_t fences[SWAP_LAYERS] = { 0 };
 		bool directPinned = false;
 		IOLockLock(fSwapLock);
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+		memcpy(fences, fSwapFences[fSwapFirst], sizeof(fences));
 		directPinned = fSwapDirectPinned[fSwapFirst];
 		fSwapDirectPinned[fSwapFirst] = false;
 		IOLockUnlock(fSwapLock);
@@ -2575,9 +2787,10 @@ IOMobileFramebuffer::presenter(void)
 			fastFrames = lastFrame != 0 && now - lastFrame <= settleTime ? fastFrames + 1 : 0;
 			fFilterFrame = fastFrames < FAST_FRAMES;
 			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-				shownDrawn[layer] = surfaces[layer] != NULL ? surfaces[layer]->drawn : 0;
+				shownDrawn[layer] = fences[layer] != 0 ? fences[layer] :
+				    (surfaces[layer] != NULL ? __atomic_load_n(&surfaces[layer]->drawn, __ATOMIC_ACQUIRE) : 0);
 			}
-			show(swap, surfaces, directPinned);
+			show(swap, surfaces, fences, directPinned);
 			lastFrame = mach_absolute_time();
 		}
 		unsettled = gFilter == 2 && !fFilterFrame && !fHwScaleEnabled;
@@ -2635,7 +2848,7 @@ IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
-IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool directPinned)
+IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const uint32_t * fences, bool directPinned)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, drawn;
@@ -2644,7 +2857,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 	bool report;
 
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
+		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawnFence(surfaces[layer], fences[layer], SWAP_GPU_MS)) {
 			IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
 			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
 		}
@@ -2694,7 +2907,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 		uint32_t sid0 = swapWord(swap, SWAP_SURFACE(0));
 		if (sid0 != 0 && swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 &&
 		    swapWord(swap, SWAP_SURFACE(3)) == 0 && surfaces[0] != NULL && surfaces[0]->scanoutPhys != 0 &&
-		    surfaces[0]->info.bytesPerElement == 4 && surfaces[0]->info.planeCount == 0) {
+		    surfaces[0]->info.bytesPerElement == 4 && surfaces[0]->info.planeCount == 0 &&
+		    surfaces[0]->info.width == fWidth && surfaces[0]->info.height == fHeight &&
+		    (surfaces[0]->info.bytesPerRow & 63u) == 0 && (surfaces[0]->info.offset & 63u) == 0) {
 			int32_t dsrc[4], ddst[4];
 			memcpy(dsrc, swap + SWAP_SOURCE(0), sizeof(dsrc));
 			memcpy(ddst, swap + SWAP_DEST(0), sizeof(ddst));
@@ -2706,18 +2921,20 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 		}
 	}
 	if (!directFlip) {
-		if (fDirectPending != NULL) {
-			/* Ensure any pending direct flip latches before switching to a fallback buffer. */
+		while (fDirectPending != NULL) {
+			/* Ensure any pending direct flip latches at hardware VSYNC before switching to fallback buffer. */
+			uint32_t waitFrame = fDirectFlipFrame;
 			IOLockUnlock(fLock);
 			uint64_t vwaitStart = mach_absolute_time();
-			for (unsigned w = 0; w < 100 && (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0; w++) {
-				delay_for_interval(50, NSEC_PER_USEC);
-			}
+			bool latched = waitDirectFlushUnlocked(waitFrame, 20000);
 			uint64_t vwait = mach_absolute_time() - vwaitStart;
 			IOLockLock(fLock);
 			fStatBeatWait += vwait;
 			began += vwait;
-			retireDirectPendingLocked(true);
+			retireDirectPendingLocked(!latched);
+			if (!latched) {
+				break;
+			}
 		}
 		flipBegin();
 	}
@@ -2753,32 +2970,29 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 		}
 		if (gDirectVsync) {
 			/*
-			 * Triple-buffered async VSYNC flip:
+			 * Multi-buffered async VSYNC flip:
 			 * - If an earlier flip is still waiting for VSYNC (GPU > 120 FPS), wait without holding fLock.
-			 * - Otherwise arm SSPP_SRC0_ADDR + CTL_FLUSH in ~10 us and let fDirectRetireCall retire fDirectCur at VSYNC.
+			 * - Guard against straddling VSYNC while programming SSPP + CTL_FLUSH and record postFrame after CTL_FLUSH.
+			 * - Never force-release fDirectRetiring early if another thread promoted during the unlocked wait.
 			 */
-			if (fDirectPending != NULL) {
+			while (fDirectPending != NULL) {
 				uint32_t waitFrame = fDirectFlipFrame;
 				IOLockUnlock(fLock);
 				uint64_t vwaitStart = mach_absolute_time();
-				for (unsigned w = 0; w < 300 && (((*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0) ||
-				    (fBeamIntf != 0 && *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT) == waitFrame)); w++) {
-					delay_for_interval(50, NSEC_PER_USEC);
-				}
+				bool latched = waitDirectFlushUnlocked(waitFrame, 20000);
 				uint64_t vwait = mach_absolute_time() - vwaitStart;
 				IOLockLock(fLock);
 				fStatBeatWait += vwait;
 				began += vwait;
-				retireDirectPendingLocked(true);
+				retireDirectPendingLocked(!latched);
+				if (!latched) {
+					break;
+				}
 			}
-			uint32_t preFrame = (fBeamIntf != 0) ? *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT) : 0;
-			__asm__ volatile ("dsb sy" ::: "memory");
-			*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC_YSTRIDE0) = directSurf->info.bytesPerRow;
-			*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR) = directSurf->scanoutPhys;
-			*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
-			fDirectFlipFrame = preFrame;
 			if (fDirectCur == directSurf) {
-				/* Already pinned as fDirectCur; release the redundant SwapEnd pin. */
+				/* DPU is already scanning directSurf; do not re-arm a dangling CTL_FLUSH without fDirectPending. */
+				fDirectLatchedSwapID = swapWord(swap, SWAP_ID);
+				fStatDirectSameCur++;
 				if (directPinned) {
 					MiniIOSurfaceUseCount(directSurf, -1);
 					directPinned = false;
@@ -2788,13 +3002,34 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 					IOLockWakeup(fLock, &fDirectInFlight, false);
 				}
 			} else {
+				/* Guard-band (~240 us before VSYNC): avoid splitting SSPP_SRC0_ADDR + CTL_FLUSH across VSYNC/VFP. */
+				if (fBeamIntf != 0 && fBeamLines > 96) {
+					uint32_t guardStart = fBeamLines - 80;
+					uint32_t curLine = *(volatile uint32_t *)(fBeamIntf + INTF_LINE_COUNT);
+					if (curLine >= guardStart) {
+						uint32_t gFrame = *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT);
+						for (unsigned gw = 0; gw < 40 &&
+						    *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT) == gFrame; gw++) {
+							IODelay(15);
+						}
+					}
+				}
+				__asm__ volatile ("dsb sy" ::: "memory");
+				*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC_YSTRIDE0) = directSurf->info.bytesPerRow;
+				*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR) = directSurf->scanoutPhys + directSurf->info.offset;
+				__asm__ volatile ("dsb sy" ::: "memory");
+				*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
+				__asm__ volatile ("dsb sy" ::: "memory");
+				fDirectFlipFrame = (fBeamIntf != 0) ? *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT) : 0;
 				directSurf->retain();
 				if (!directPinned) {
 					MiniIOSurfaceUseCount(directSurf, +1);
+					__atomic_add_fetch(&fDirectInFlight, 1, __ATOMIC_RELEASE);
 				} else {
 					directPinned = false;
 				}
 				fDirectPending = directSurf;
+				fDirectPendingSwapID = swapWord(swap, SWAP_ID);
 				scheduleDirectRetireLocked();
 			}
 		} else {
@@ -2837,8 +3072,22 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 		if (sid == 0) {
 			/* the bottom layer taken away: nothing is shown, the screen is black */
 			if (layer == 0 && (set & 1) && fGraphics) {
-				for (uint32_t y = 0; y < fPanelHeight; y++) {
-					bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+				uint32_t clearH = fHwScaleEnabled ? fHeight : fPanelHeight;
+				uint32_t clearW = fHwScaleEnabled ? fWidth : fPanelWidth;
+				uint32_t clearStride = activeRowBytes();
+				size_t clearWords = ((size_t) clearW * 4) / sizeof(uint64_t);
+				size_t clearTail = ((size_t) clearW * 4) % sizeof(uint64_t);
+				for (uint32_t y = 0; y < clearH; y++) {
+					volatile uint64_t * zp = (volatile uint64_t *) (fBase + (size_t) y * clearStride);
+					for (size_t wi = 0; wi < clearWords; wi++) {
+						zp[wi] = 0;
+					}
+					if (clearTail != 0) {
+						volatile uint8_t * tp = (volatile uint8_t *) (zp + clearWords);
+						for (size_t ti = 0; ti < clearTail; ti++) {
+							tp[ti] = 0;
+						}
+					}
 				}
 				if (fFlipBack < 3) {
 					bzero(gBandValid[fFlipBack], sizeof(gBandValid[0]));
@@ -2879,18 +3128,28 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 	if (!directFlip) {
 		flipCommit();
 		if (gDirectVsync && fDirectCur != NULL) {
+			uint32_t fbFrame = (fBeamIntf != 0) ? *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT) : 0;
 			IOLockUnlock(fLock);
-			for (unsigned w = 0; w < 100 && (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0; w++) {
-				delay_for_interval(50, NSEC_PER_USEC);
-			}
+			bool latched = waitDirectFlushUnlocked(fbFrame, 20000);
 			IOLockLock(fLock);
-			releaseDirectRetiringLocked(true);
+			releaseDirectRetiringLocked(!latched);
 			if (fDirectCur != NULL) {
-				MiniIOSurfaceUseCount(fDirectCur, -1);
-				fDirectCur->release();
-				fDirectCur = NULL;
+				if (latched && gDirectDoubleRetire && fBeamIntf != 0) {
+					if (fDirectRetiring != NULL) {
+						releaseDirectRetiringLocked(true);
+					}
+					fDirectRetiring = fDirectCur;
+					fDirectRetireFrame = *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT);
+					fDirectCur = NULL;
+					scheduleDirectRetireLocked();
+				} else {
+					MiniIOSurfaceUseCount(fDirectCur, -1);
+					fDirectCur->release();
+					fDirectCur = NULL;
+				}
 			}
 		}
+		fDirectLatchedSwapID = swapWord(swap, SWAP_ID);
 		if (directPinned && surfaces[0] != NULL) {
 			MiniIOSurfaceUseCount(surfaces[0], -1);
 			directPinned = false;
@@ -2931,13 +3190,21 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, bool 
 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
 		absolutetime_to_nanoseconds(fStatBeatWait, &beat);
 		uint64_t dskip = fStatDirtyTotal ? (fStatDirtySkip * 100 / fStatDirtyTotal) : 0;
-		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver (direct=%u, dirty_skip=%llu%%), after %llu us "
+		uint64_t gsyncNs = 0;
+		absolutetime_to_nanoseconds(fStatDirectSyncTime, &gsyncNs);
+		uint64_t gsyncAvg = fStatDirectSyncWaits ? (gsyncNs / fStatDirectSyncWaits / NSEC_PER_USEC) : 0;
+		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver (direct=%u, same=%u, gsync=%u/%lluus/to=%u, dirty_skip=%llu%%), after %llu us "
 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
 		    "%u gave up; %u swaps came a refresh late themselves; %u frames drawn again filtered; %u of %u too late for the next scan\n", fStatFrames, nanos / NSEC_PER_MSEC,
-		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC, fStatDirect, dskip,
+		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC, fStatDirect, fStatDirectSameCur,
+		    fStatDirectSyncWaits, gsyncAvg, fStatDirectSyncTimeout, dskip,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
 		fStatDirect = 0;
+		fStatDirectSameCur = 0;
+		fStatDirectSyncWaits = 0;
+		fStatDirectSyncTimeout = 0;
+		fStatDirectSyncTime = 0;
 		fStatDirtySkip = fStatDirtyTotal = 0;
 		fStatScans = fStatScansMissed = 0;
 		if (fBeamIntf != 0) {
@@ -3112,12 +3379,47 @@ void
 IOMobileFramebufferUserClient::armVSync(void)
 {
 	uint64_t period, now = mach_absolute_time();
+	uint32_t hz = refreshHz();
 
 	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
-	nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
+	nanoseconds_to_absolutetime(NSEC_PER_SEC / hz, &period);
+	gVSyncPeriodUs = (uint32_t)(1000000u / (hz ? hz : 120u));
 	fVSyncTime += period;
 	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
 		fVSyncTime = now + period;
+	}
+	/*
+	 * Phase-lock CADisplayLink VSYNC directly to hardware DPU INTF_LINE_COUNT (MDP_INTF_TE)
+	 * so backboardd starts each frame right after TE and finishes inside the 8.33 ms window.
+	 */
+	if (gVSyncTE != 0 && fOwner != NULL && fOwner->fBeamIntf != 0 &&
+	    fOwner->fBeamLines > 0 && fOwner->fBeamPeriod > 0) {
+		uint32_t line = *(volatile uint32_t *)(fOwner->fBeamIntf + INTF_LINE_COUNT);
+		uint64_t bp = fOwner->fBeamPeriod;
+		uint64_t rem = (line < fOwner->fBeamLines) ?
+		    (bp * (uint64_t)(fOwner->fBeamLines - line) / (uint64_t)fOwner->fBeamLines) : 0;
+		uint64_t phaseTicks = 0;
+		if (gVSyncPhaseUs > 0 && gVSyncPhaseUs < 8000) {
+			nanoseconds_to_absolutetime((uint64_t)gVSyncPhaseUs * NSEC_PER_USEC, &phaseTicks);
+		}
+		rem += phaseTicks;
+		if (rem >= bp + (bp >> 2)) {
+			rem -= bp;
+		}
+		/* If TE+phase is imminent (< 25% of period), aim for the following TE so we never double-fire. */
+		if (rem < (bp >> 2)) {
+			rem += bp;
+		}
+		uint64_t hwNext = now + rem;
+		/* Smooth 50% PLL pull toward hwNext to lock phase within ~3 refreshes with zero jitter. */
+		if (hwNext > fVSyncTime) {
+			fVSyncTime += (hwNext - fVSyncTime) >> 1;
+		} else {
+			fVSyncTime -= (fVSyncTime - hwNext) >> 1;
+		}
+		if (fVSyncTime <= now + (period >> 3)) {
+			fVSyncTime = hwNext;
+		}
 	}
 	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
 }
@@ -3138,6 +3440,7 @@ IOMobileFramebufferUserClient::vsync(void)
 	}
 	IOLockLock(fLock);
 	now = fVSyncTime;
+	gVSyncLastUs = micros(now);
 	if (fClosed || fCallbacks[kFBNotifyVSync] == 0 || fPorts[kFBNotifyVSync] == NULL) {
 		fVSyncRunning = false;
 	} else {
@@ -3239,10 +3542,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		fOwner->present((const uint8_t *) args->structureInput);
 		return kIOReturnSuccess;
 
-	case kFBMethodSwapWait:                         /* a swap is on the screen as soon as it is made */
+	case kFBMethodSwapWait:                         /* wait for in-flight direct-scanout flips to latch on DPU */
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
+		}
+		if (gDirectSwapWait && gDirectReady && gDirectVsync && fOwner != NULL) {
+			fOwner->waitDirectFlipDone();
 		}
 		return kIOReturnSuccess;
 	case kFBMethodSwapSignal:

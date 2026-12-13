@@ -118,6 +118,12 @@ domain_of(uint32_t phys_id)
 	return core < 4 ? 0 : core < 7 ? 1 : 2;
 }
 
+static vm_offset_t epss_saved_base[4];
+static uint32_t epss_saved_top[4];
+static uint32_t epss_saved_rows[4];
+static int epss_thermal_zone = 0;
+static int epss_cap_pct = 100;
+
 static uint32_t
 epss_row_khz(vm_offset_t base, uint32_t row)
 {
@@ -178,6 +184,11 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 		    domain, cores, top, top_khz, was);
 		return;
 	}
+	if (domain < 4) {
+		epss_saved_base[domain] = base;
+		epss_saved_top[domain] = top;
+		epss_saved_rows[domain] = top + 1;
+	}
 	uint32_t dstate_pre = *(volatile uint32_t *)(base + EPSS_DOMAIN_STATE);
 	uint32_t cur_mhz_pre = ((dstate_pre & 0xffu) * XO_KHZ) / 1000u;
 	if (dry_run || (was >= top && cur_mhz_pre + 50u >= top_khz / 1000u)) {
@@ -204,6 +215,51 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 	uint32_t now = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
 	tell("cpufreq: group %u (%u of our cores): row %u (%u MHz) -> %u (%u MHz), readback row=%u hwrow=%u dstate=%#x (%u MHz)\n",
 	    domain, cores, was, was_khz / 1000, top, top_khz / 1000, now, (dstate >> 8) & 0xffu, dstate, cur_mhz);
+}
+
+static uint32_t
+epss_row_for_max_khz(vm_offset_t base, uint32_t top, uint32_t max_khz)
+{
+	uint32_t best = 0;
+	for (uint32_t r = 0; r <= top; r++) {
+		uint32_t khz = epss_row_khz(base, r);
+		if (khz <= max_khz) {
+			best = r;
+		}
+	}
+	return best;
+}
+
+void
+hakios_cpufreq_set_thermal_cap(int zone)
+{
+	if (zone < 0) zone = 0;
+	if (zone > 2) zone = 2;
+	if (zone == epss_thermal_zone) {
+		return;
+	}
+	epss_thermal_zone = zone;
+	epss_cap_pct = (zone == 0) ? 100 : (zone == 1) ? 85 : 70;
+	/* Never throttle domain 0 (Silver / CPU0 Wi-Fi). On SM8735: 1,3 = Gold A720, 2 = Prime X4. */
+	for (uint32_t d = 1; d < 4; d++) {
+		if (epss_saved_base[d] == 0) {
+			continue;
+		}
+		uint32_t target = epss_saved_top[d];
+		if (zone == 1 && d == 2) {
+			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], 2600000u);
+		} else if (zone >= 2) {
+			uint32_t cap_khz = (d == 2) ? 2000000u : 2200000u;
+			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], cap_khz);
+		}
+		*(volatile uint32_t *)(epss_saved_base[d] + EPSS_PERF_STATE) = target;
+	}
+}
+
+int
+hakios_cpufreq_cap_pct(void)
+{
+	return epss_cap_pct;
 }
 
 /*

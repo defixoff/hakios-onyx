@@ -87,6 +87,8 @@
 
 #import <Foundation/Foundation.h>
 #include <sys/sysctl.h>
+#include <sys/resource.h>
+#include <mach/thread_policy.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <dirent.h>
@@ -2289,6 +2291,16 @@ hm_boot_arg_set(const char *what)
 		if (!allowed) {
 			HM_ONCE("%s is not shown the device (metal_apps=1: Safari/WebKit/Preferences; metal_all=1: all)\n", name ? name : "?");
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
+		}
+		if (name != NULL && strcmp(name, "backboardd") == 0) {
+			static int boosted = 0;
+			if (!boosted) {
+				boosted = 1;
+				(void)setpriority(PRIO_PROCESS, 0, -20);
+				thread_precedence_policy_data_t prec = { .importance = 63 };
+				(void)thread_policy_set(mach_thread_self(), THREAD_PRECEDENCE_POLICY,
+				    (thread_policy_t)&prec, THREAD_PRECEDENCE_POLICY_COUNT);
+			}
 		}
 	}
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan

@@ -15,6 +15,7 @@
 #include <sys/hakios.input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
+#include "hakios.drivers.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
@@ -174,6 +175,300 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+
+/* ---- Onyx (SM8735, Redmi Turbo 4 Pro) TI BQ27Z561 hardware fuel gauge over TLMM bitbang I2C ---- */
+#define ONYX_TLMM_PHYS          0x0f100000UL
+#define ONYX_TLMM_SIZE          0x100000UL
+#define ONYX_GPIO_CFG(b, n)     ((b) + 0x1000UL * (n))
+#define ONYX_GPIO_IO(b, n)      ((b) + 0x1000UL * (n) + 0x4UL)
+#define ONYX_GPIO_EGPIO_PRES    (1u << 12)
+#define ONYX_GPIO_EGPIO_OWN     (1u << 11)
+#define ONYX_BQ_SDA_PIN         36u             /* i2c@88c000 qupv3_se11_i2c_sda_active */
+#define ONYX_BQ_SCL_PIN         37u             /* i2c@88c000 qupv3_se11_i2c_scl_active */
+#define ONYX_BQ_ADDR            0x55u           /* ti,bq27z561_master */
+#define ONYX_BQ_DESIGN_MAH      7550            /* bq,charge-full-design = <0x1d7e> */
+
+extern void loader_log_putc(char c);
+static void
+bq_say(const char *format, ...)
+{
+	char line[256];
+	va_list list;
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	for (const char *c = line; *c != 0; c++) {
+		loader_log_putc(*c);
+	}
+	printf("%s", line);
+}
+
+static vm_offset_t bq_tlmm;
+
+static inline uint32_t
+bq_rd(vm_offset_t a)
+{
+	uint32_t v = *(volatile uint32_t *)a;
+	__asm__ volatile ("dsb ld" ::: "memory");
+	return v;
+}
+
+static inline void
+bq_wr(vm_offset_t a, uint32_t v)
+{
+	*(volatile uint32_t *)a = v;
+	__asm__ volatile ("dsb st" ::: "memory");
+}
+
+static inline void
+bq_udelay(unsigned us)
+{
+	uint64_t end;
+	clock_interval_to_deadline(us, NSEC_PER_USEC, &end);
+	while (mach_absolute_time() < end) {
+		__asm__ volatile ("yield" ::: "memory");
+	}
+}
+
+/* Open-drain release (input + pull-up, func=0) */
+static void
+bq_pin_hi(unsigned pin)
+{
+	uint32_t cur = bq_rd(ONYX_GPIO_CFG(bq_tlmm, pin));
+	uint32_t cfg = 0x3u; /* pull-up, func=0, input */
+	if (cur & ONYX_GPIO_EGPIO_PRES) {
+		cfg |= ONYX_GPIO_EGPIO_OWN;
+	}
+	bq_wr(ONYX_GPIO_CFG(bq_tlmm, pin), cfg);
+}
+
+/* Open-drain pull-low (output 0, 4mA drive, func=0) */
+static void
+bq_pin_lo(unsigned pin)
+{
+	uint32_t cur = bq_rd(ONYX_GPIO_CFG(bq_tlmm, pin));
+	uint32_t cfg = (1u << 9) | (1u << 6); /* OE=1, 4mA, no pull, func=0 */
+	if (cur & ONYX_GPIO_EGPIO_PRES) {
+		cfg |= ONYX_GPIO_EGPIO_OWN;
+	}
+	bq_wr(ONYX_GPIO_IO(bq_tlmm, pin), 0);
+	bq_wr(ONYX_GPIO_CFG(bq_tlmm, pin), cfg);
+}
+
+static inline int
+bq_pin_get(unsigned pin)
+{
+	return (bq_rd(ONYX_GPIO_IO(bq_tlmm, pin)) & 1u) != 0;
+}
+
+static bool
+bq_scl_hi_wait(void)
+{
+	bq_pin_hi(ONYX_BQ_SCL_PIN);
+	for (unsigned i = 0; i < 1000; i++) {
+		if (bq_pin_get(ONYX_BQ_SCL_PIN)) {
+			return true;
+		}
+		bq_udelay(5);
+	}
+	return false;
+}
+
+static void
+bq_i2c_recover(void)
+{
+	bq_pin_hi(ONYX_BQ_SDA_PIN);
+	bq_pin_hi(ONYX_BQ_SCL_PIN);
+	bq_udelay(10);
+	if (!bq_pin_get(ONYX_BQ_SDA_PIN)) {
+		for (unsigned i = 0; i < 9; i++) {
+			bq_pin_lo(ONYX_BQ_SCL_PIN);
+			bq_udelay(6);
+			bq_pin_hi(ONYX_BQ_SCL_PIN);
+			bq_udelay(6);
+			if (bq_pin_get(ONYX_BQ_SDA_PIN)) {
+				break;
+			}
+		}
+	}
+}
+
+static void
+bq_i2c_start(void)
+{
+	bq_pin_hi(ONYX_BQ_SDA_PIN);
+	bq_scl_hi_wait();
+	bq_udelay(5);
+	bq_pin_lo(ONYX_BQ_SDA_PIN);
+	bq_udelay(5);
+	bq_pin_lo(ONYX_BQ_SCL_PIN);
+	bq_udelay(5);
+}
+
+static void
+bq_i2c_stop(void)
+{
+	bq_pin_lo(ONYX_BQ_SDA_PIN);
+	bq_udelay(5);
+	bq_scl_hi_wait();
+	bq_udelay(5);
+	bq_pin_hi(ONYX_BQ_SDA_PIN);
+	bq_udelay(10);
+}
+
+static bool
+bq_i2c_write_byte(uint8_t val)
+{
+	for (int b = 7; b >= 0; b--) {
+		if ((val >> b) & 1u) {
+			bq_pin_hi(ONYX_BQ_SDA_PIN);
+		} else {
+			bq_pin_lo(ONYX_BQ_SDA_PIN);
+		}
+		bq_udelay(4);
+		if (!bq_scl_hi_wait()) {
+			return false;
+		}
+		bq_udelay(5);
+		bq_pin_lo(ONYX_BQ_SCL_PIN);
+		bq_udelay(4);
+	}
+	/* Read ACK */
+	bq_pin_hi(ONYX_BQ_SDA_PIN);
+	bq_udelay(4);
+	if (!bq_scl_hi_wait()) {
+		return false;
+	}
+	bq_udelay(4);
+	bool ack = !bq_pin_get(ONYX_BQ_SDA_PIN);
+	bq_pin_lo(ONYX_BQ_SCL_PIN);
+	bq_udelay(4);
+	return ack;
+}
+
+static bool
+bq_i2c_read_byte(uint8_t *out, bool send_ack)
+{
+	uint8_t v = 0;
+
+	bq_pin_hi(ONYX_BQ_SDA_PIN);
+	for (int b = 7; b >= 0; b--) {
+		bq_udelay(4);
+		if (!bq_scl_hi_wait()) {
+			return false;
+		}
+		bq_udelay(4);
+		if (bq_pin_get(ONYX_BQ_SDA_PIN)) {
+			v |= (uint8_t)(1u << b);
+		}
+		bq_pin_lo(ONYX_BQ_SCL_PIN);
+		bq_udelay(4);
+	}
+	if (send_ack) {
+		bq_pin_lo(ONYX_BQ_SDA_PIN);
+	} else {
+		bq_pin_hi(ONYX_BQ_SDA_PIN);
+	}
+	bq_udelay(4);
+	if (!bq_scl_hi_wait()) {
+		return false;
+	}
+	bq_udelay(5);
+	bq_pin_lo(ONYX_BQ_SCL_PIN);
+	bq_pin_hi(ONYX_BQ_SDA_PIN);
+	bq_udelay(4);
+	*out = v;
+	return true;
+}
+
+static bool
+bq_read_word(uint8_t reg, uint16_t *out)
+{
+	uint8_t lo = 0, hi = 0;
+	bool ok = false;
+
+	bq_i2c_start();
+	if (bq_i2c_write_byte((uint8_t)(ONYX_BQ_ADDR << 1)) &&
+	    bq_i2c_write_byte(reg)) {
+		bq_i2c_start(); /* repeated START */
+		if (bq_i2c_write_byte((uint8_t)((ONYX_BQ_ADDR << 1) | 1u)) &&
+		    bq_i2c_read_byte(&lo, true) &&
+		    bq_i2c_read_byte(&hi, false)) {
+			*out = (uint16_t)(lo | ((uint16_t)hi << 8));
+			ok = true;
+		}
+	}
+	bq_i2c_stop();
+	return ok;
+}
+
+static bool
+bq_poll_once(void)
+{
+	uint16_t raw_soc = 0, raw_mv = 0, raw_cur = 0, raw_temp = 0;
+	uint16_t raw_stat = 0, raw_rem = 0, raw_full = 0, raw_cyc = 0, raw_des = 0;
+
+	if (!bq_read_word(0x2c, &raw_soc) || !bq_read_word(0x08, &raw_mv)) {
+		battery_failures++;
+		bq_i2c_recover();
+		return false;
+	}
+	if (raw_soc > 100 || raw_mv < 2500 || raw_mv > 5000) {
+		battery_failures++;
+		return false;
+	}
+	(void)bq_read_word(0x0c, &raw_cur);
+	(void)bq_read_word(0x06, &raw_temp);
+	(void)bq_read_word(0x0a, &raw_stat);
+	(void)bq_read_word(0x10, &raw_rem);
+	(void)bq_read_word(0x12, &raw_full);
+	(void)bq_read_word(0x2a, &raw_cyc);
+	(void)bq_read_word(0x3c, &raw_des);
+
+	int16_t cur_ma = (int16_t)raw_cur;
+	int32_t temp_c100 = (raw_temp >= 2300 && raw_temp <= 3600) ? ((int32_t)raw_temp * 10 - 27315) : 2500;
+	bool dsg = (raw_stat & 0x0040u) != 0;
+	bool fc  = (raw_stat & 0x0020u) != 0;
+	bool charging = (cur_ma > 10) || (!dsg && raw_soc < 100);
+	bool external = charging || (fc && cur_ma >= -5) || (!dsg && cur_ma >= 0);
+
+	struct hakios_battery_state st;
+	bzero(&st, sizeof(st));
+	st.size = sizeof(st);
+	st.percent_hundredths = (int32_t)raw_soc * 100;
+	st.voltage_uv = (int32_t)raw_mv * 1000;
+	st.current_ua = (int32_t)cur_ma * 1000;
+	st.temperature_hundredths = temp_c100;
+	st.present = 1;
+	st.external = external ? 1 : 0;
+	st.status = charging ? 1 : ((raw_soc >= 100 && external) ? 4 : 2);
+	st.charge_uah = (int32_t)raw_rem * 1000;
+	st.full_uah = (raw_full > 0 ? (int32_t)raw_full : ONYX_BQ_DESIGN_MAH) * 1000;
+	st.design_uah = (raw_des > 0 ? (int32_t)raw_des : ONYX_BQ_DESIGN_MAH) * 1000;
+	st.cycles = (int32_t)raw_cyc;
+	st.usb_type = external ? 4 : 0; /* USB DCP/PD */
+	st.usb_voltage_uv = external ? 5000000 : 0;
+	st.usb_current_ua = external ? 2000000 : 0;
+
+	hakios_battery_report(&st);
+	return true;
+}
+
+static void
+bq_battery_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	for (unsigned tick = 0;; tick++) {
+		bool ok = bq_poll_once();
+		if (tick == 0 || tick % 12 == 0) {
+			bq_say("battery(bq27z561): SOC=%d%%, V=%d mV, I=%d mA, T=%d C, charger=%d charging=%d, full=%d mAh, cycles=%d (%s, %llu reads, %llu failed)\n",
+			    battery_soc_percent, battery_voltage_mv, battery_current_ma, battery_temperature_c,
+			    battery_charger_present, battery_charging, battery_full_uah / 1000, battery_cycles,
+			    ok ? "ok" : "err", battery_updates, battery_failures);
+		}
+		delay_for_interval(5000, NSEC_PER_MSEC);
+	}
+}
+
 void
 hakios_battery_init(void)
 {
@@ -183,6 +478,28 @@ hakios_battery_init(void)
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
+	{
+		char board[16] = "";
+		uint32_t bq_force = 0;
+		(void)PE_parse_boot_argn("battery_bq", &bq_force, sizeof(bq_force));
+		bool is_onyx = bq_force != 0 ||
+		    strnstr(HAKIOS_DRIVERS_LIST, "onyx_", sizeof(HAKIOS_DRIVERS_LIST)) != NULL ||
+		    (PE_parse_boot_argn("buttons_board", board, sizeof(board)) && strcmp(board, "onyx") == 0);
+		if (is_onyx) {
+			bq_tlmm = ml_io_map(ONYX_TLMM_PHYS, ONYX_TLMM_SIZE);
+			if (bq_tlmm == 0) {
+				bq_say("battery(bq27z561): cannot map TLMM at %#lx\n", ONYX_TLMM_PHYS);
+				return;
+			}
+			bq_i2c_recover();
+			bq_say("battery(bq27z561): polling TI BQ27Z561 @ 0x%02x (TLMM SDA=gpio%u SCL=gpio%u) every 5s\n",
+			    ONYX_BQ_ADDR, ONYX_BQ_SDA_PIN, ONYX_BQ_SCL_PIN);
+			if (kernel_thread_start(bq_battery_thread, NULL, &thread) == KERN_SUCCESS) {
+				thread_deallocate(thread);
+			}
+			return;
+		}
+	}
 	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
 		printf("battery: xnuloader did not provide battery_shared_pa\n");
 		return;

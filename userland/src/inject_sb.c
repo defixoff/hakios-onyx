@@ -2023,6 +2023,86 @@ display_link_rates(void)
  * set. Reduce Transparency puts plain colours where CoreAnimation would blur what is behind (the dock, folders, an
  * application opening over the home screen): the blurs are what the GPU spends most of an application's opening on.
  */
+
+/*
+ * Boot-arg blur_scale=<10..100> (default 50 = 0.5x): cap CABackdropLayer.scale so CoreAnimation
+ * renders offscreen backdrop-blur captures at half linear resolution (4x fewer pixels / DDR traffic)
+ * while keeping 100% native 3x (1125x2436) sharpness for all text, icons, and UI layers.
+ * blur_scale=100 or blur_scale=0 disables the cap.
+ */
+static double backdrop_scale_cap = 0.5;
+static void (*original_backdrop_set_scale)(id self, SEL sel, double scale);
+static id (*original_backdrop_init)(id self, SEL sel);
+
+static void
+backdrop_set_scale(id self, SEL sel, double scale)
+{
+	if (backdrop_scale_cap > 0.0 && scale > backdrop_scale_cap) {
+		scale = backdrop_scale_cap;
+	}
+	if (original_backdrop_set_scale) {
+		original_backdrop_set_scale(self, sel, scale);
+	}
+}
+
+static id
+backdrop_init(id self, SEL sel)
+{
+	if (original_backdrop_init) {
+		self = original_backdrop_init(self, sel);
+	}
+	if (self != NULL && backdrop_scale_cap > 0.0) {
+		((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setScale:"), backdrop_scale_cap);
+	}
+	return self;
+}
+
+static void
+backdrop_blur_scale(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	int pct = 50;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+		const char *at = strstr(arguments, "blur_scale=");
+		if (at != NULL && (at == arguments || at[-1] == ' ')) {
+			pct = atoi(at + 11);
+		}
+	}
+	if (pct <= 0 || pct >= 100) {
+		backdrop_scale_cap = 0.0;
+		return;
+	}
+	if (pct < 10) {
+		pct = 10;
+	}
+	backdrop_scale_cap = (double)pct / 100.0;
+	Class cls = objc_getClass("CABackdropLayer");
+	if (cls == NULL) {
+		return;
+	}
+	Class sup = class_getSuperclass(cls);
+	Method m_set = class_getInstanceMethod(cls, sel_registerName("setScale:"));
+	Method m_super = sup ? class_getInstanceMethod(sup, sel_registerName("setScale:")) : NULL;
+	if (m_set != NULL && m_set != m_super) {
+		original_backdrop_set_scale = (void (*)(id, SEL, double))method_setImplementation(m_set, (IMP)backdrop_set_scale);
+	}
+	SEL init_sel = sel_registerName("init");
+	Method m_init = class_getInstanceMethod(cls, init_sel);
+	Method m_super_init = sup ? class_getInstanceMethod(sup, init_sel) : NULL;
+	if (m_init != NULL) {
+		if (m_init == m_super_init) {
+			original_backdrop_init = (id (*)(id, SEL))method_getImplementation(m_init);
+			class_addMethod(cls, init_sel, (IMP)backdrop_init, method_getTypeEncoding(m_init));
+		} else {
+			original_backdrop_init = (id (*)(id, SEL))method_setImplementation(m_init, (IMP)backdrop_init);
+		}
+	}
+	say("hakios: CABackdropLayer: scale capped at %.2f (blur_scale=%d, setScale %s, init %s)\n",
+	    backdrop_scale_cap, pct, original_backdrop_set_scale ? "ok" : "NO", original_backdrop_init ? "ok" : "NO");
+}
+
 static void
 accessibility_settings(void)
 {
@@ -2146,6 +2226,7 @@ hakios_springboard_init(void)
 	caenv();
 	display_link_rates();
 	accessibility_settings();
+	backdrop_blur_scale();
 	/*
 	 * The tweaks of the package manager's prefix, if one is installed: ElleKit's loader
 	 * (/var/jb/usr/lib/TweakLoader.dylib) reads /var/jb/usr/lib/TweakInject and opens the tweaks

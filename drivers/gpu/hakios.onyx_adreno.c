@@ -25,8 +25,10 @@
  *   adreno_return=1    return to xnuloader immediately after steps
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -1884,6 +1886,148 @@ static struct block gpu = { "gpu", 0x03d00000, 0x40000 };
 
 static uint32_t core_khz;
 
+/* Runtime GPU DVFS & idle OPP scaling (P0-1: Thermal DVFS + Idle Power Scaling). */
+static const uint32_t gmu_opp_khz[] = {
+	0, 264000, 362000, 510000, 644000, 688000, 763000, 873000, 937000, 1050000, 1100000, 1150000
+};
+#define GMU_OPP_MAX 11u
+static LCK_GRP_DECLARE(gmu_dvfs_grp, "hakios-gmu-dvfs");
+static LCK_MTX_DECLARE(gmu_dvfs_lock, &gmu_dvfs_grp);
+static uint32_t gmu_target_opp = 5;
+static uint32_t gmu_thermal_cap_opp = GMU_OPP_MAX;
+static uint32_t gmu_cur_opp = 5;
+static uint32_t gmu_idle_opp = 2;       /* 362 MHz when idle > gpu_idle_ms (0 = disabled) */
+static uint32_t gmu_idle_ms = 200;
+static volatile bool gmu_in_idle = false;
+static volatile uint64_t gmu_last_submit_at = 0;
+static volatile bool gmu_idle_armed = false;
+static thread_call_t gmu_idle_call = NULL;
+static uint64_t gmu_idle_entries = 0;
+
+static bool
+hfi_send_quiet(uint32_t id, uint32_t *message, uint32_t words)
+{
+	volatile struct hfi_queue *queue = &hfi->queue[0];
+	volatile uint32_t *data = (volatile uint32_t *)((vm_offset_t)hfi + HFI_QUEUE_AT(0));
+	uint32_t at = queue->write % HFI_QUEUE_WORDS, number = ++hfi_number & 0xfff, verdict = 0, waiting = 0;
+	bool answered = false;
+
+	message[0] = id | words << 8 | number << 20;
+	for (uint32_t i = 0; i < (words + 3) / 4 * 4; i++) {
+		data[at] = i < words ? message[i] : 0xfafafafa;
+		at = (at + 1) % HFI_QUEUE_WORDS;
+	}
+	queue->write = at;
+	settle();
+	wr(gmu.base + GMU_HOST2GMU_INTR_SET, 1);
+	for (int i = 0; i < 2000 && !answered; i++) {
+		sleep_us(10);
+		waiting = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
+		if (waiting & 1) {
+			wr(gmu.base + GMU_GMU2HOST_INTR_CLR, 1);
+			answered = hfi_receive(1, number, &verdict);
+		}
+		if (rd(gmu.base + GMU_CM3_FW_INIT_RESULT) & GMU_FAILED) {
+			break;
+		}
+	}
+	hfi_receive(2, ~0u, &waiting);
+	return answered && verdict == 0;
+}
+
+static void
+gmu_vote_opp_locked(uint32_t opp)
+{
+	if (opp < 1) opp = 1;
+	if (opp > GMU_OPP_MAX) opp = GMU_OPP_MAX;
+	if (opp == gmu_cur_opp || !gmu_talks || !core_is_on) {
+		return;
+	}
+	uint32_t vote[4] = { 0, 1, opp, 1 };
+	if (hfi_send_quiet(HFI_GX_BW_PERF_VOTE, vote, 4)) {
+		gmu_cur_opp = opp;
+		core_khz = gmu_opp_khz[opp];
+	}
+}
+
+static uint32_t
+gmu_active_opp(void)
+{
+	uint32_t target = gmu_target_opp;
+	uint32_t cap = __atomic_load_n(&gmu_thermal_cap_opp, __ATOMIC_ACQUIRE);
+	return target < cap ? target : cap;
+}
+
+extern bool hakios_gpu_done(uint32_t fence);
+extern uint32_t hakios_gpu_last(void);
+
+static void
+gmu_idle_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	lck_mtx_lock(&gmu_dvfs_lock);
+	gmu_idle_armed = false;
+	if (!core_is_on || !gmu_talks || gmu_idle_opp == 0) {
+		lck_mtx_unlock(&gmu_dvfs_lock);
+		return;
+	}
+	uint64_t now = mach_absolute_time();
+	uint64_t last = __atomic_load_n(&gmu_last_submit_at, __ATOMIC_ACQUIRE);
+	uint64_t idle_ticks = 0;
+	nanoseconds_to_absolutetime((uint64_t)gmu_idle_ms * NSEC_PER_MSEC, &idle_ticks);
+	if (last != 0 && now >= last && (now - last) >= idle_ticks && hakios_gpu_done(hakios_gpu_last())) {
+		uint32_t low = gmu_idle_opp < gmu_active_opp() ? gmu_idle_opp : gmu_active_opp();
+		gmu_vote_opp_locked(low);
+		__atomic_store_n(&gmu_in_idle, true, __ATOMIC_RELEASE);
+		gmu_idle_entries++;
+	} else if (gmu_idle_call != NULL) {
+		uint64_t deadline;
+		clock_interval_to_deadline(gmu_idle_ms, NSEC_PER_MSEC, &deadline);
+		gmu_idle_armed = true;
+		thread_call_enter_delayed(gmu_idle_call, deadline);
+	}
+	lck_mtx_unlock(&gmu_dvfs_lock);
+}
+
+static void
+gmu_note_submit(void)
+{
+	__atomic_store_n(&gmu_last_submit_at, mach_absolute_time(), __ATOMIC_RELEASE);
+	if (__atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE) ||
+	    (gmu_idle_opp != 0 && !__atomic_load_n(&gmu_idle_armed, __ATOMIC_RELAXED))) {
+		lck_mtx_lock(&gmu_dvfs_lock);
+		if (__atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE)) {
+			gmu_vote_opp_locked(gmu_active_opp());
+			__atomic_store_n(&gmu_in_idle, false, __ATOMIC_RELEASE);
+		}
+		if (gmu_idle_opp != 0 && gmu_idle_call != NULL && !gmu_idle_armed) {
+			uint64_t deadline;
+			clock_interval_to_deadline(gmu_idle_ms, NSEC_PER_MSEC, &deadline);
+			gmu_idle_armed = true;
+			thread_call_enter_delayed(gmu_idle_call, deadline);
+		}
+		lck_mtx_unlock(&gmu_dvfs_lock);
+	}
+}
+
+void
+hakios_adreno_set_thermal_cap(uint32_t max_opp)
+{
+	if (max_opp < 1) max_opp = 1;
+	if (max_opp > GMU_OPP_MAX) max_opp = GMU_OPP_MAX;
+	__atomic_store_n(&gmu_thermal_cap_opp, max_opp, __ATOMIC_RELEASE);
+	lck_mtx_lock(&gmu_dvfs_lock);
+	if (core_is_on && gmu_talks && !__atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE)) {
+		gmu_vote_opp_locked(gmu_active_opp());
+	}
+	lck_mtx_unlock(&gmu_dvfs_lock);
+}
+
+uint32_t
+hakios_adreno_cur_opp(void)
+{
+	return gmu_cur_opp;
+}
+
 static bool
 step_core_power(void)
 {
@@ -1991,7 +2135,22 @@ step_core_power(void)
 		vote[2] = speed;
 	}
 	core_khz = speeds[vote[2]].khz;
-	printf("adreno: %u: voting perf index %u (%u kHz, gfx.lvl %u)\n", step, vote[2], core_khz, speeds[vote[2]].level);
+	gmu_target_opp = vote[2];
+	gmu_cur_opp = vote[2];
+	{
+		uint32_t v = 0;
+		if (PE_parse_boot_argn("gpu_idle_opp", &v, sizeof(v))) {
+			gmu_idle_opp = v <= GMU_OPP_MAX ? v : GMU_OPP_MAX;
+		}
+		if (PE_parse_boot_argn("gpu_idle_ms", &v, sizeof(v)) && v >= 10 && v <= 5000) {
+			gmu_idle_ms = v;
+		}
+		if (gmu_idle_call == NULL) {
+			gmu_idle_call = thread_call_allocate(gmu_idle_tick, NULL);
+		}
+	}
+	printf("adreno: %u: voting perf index %u (%u kHz, gfx.lvl %u, idle_opp=%u/%ums)\n",
+	    step, vote[2], core_khz, speeds[vote[2]].level, gmu_idle_opp, gmu_idle_ms);
 
 	announce("send A8XX HFI perf/bw tables and request 3D core power");
 	if (!hfi_send("perf table", HFI_TABLE, perf_tbl, idx) ||
@@ -2418,7 +2577,12 @@ gpu_block_stop(void)
 		core_is_on = false;
 	}
 	if (gmu_talks) {
-		hfi_send("slumber", HFI_PREPARE_SLUMBER, slumber, 3);
+		if (gmu_idle_call != NULL) {
+		thread_call_cancel_wait(gmu_idle_call);
+	}
+	lck_mtx_lock(&gmu_dvfs_lock);
+	hfi_send("slumber", HFI_PREPARE_SLUMBER, slumber, 3);
+	lck_mtx_unlock(&gmu_dvfs_lock);
 		wait_for(&gmu, GMU_AO_GPU_CX_BUSY_STATUS, 1u << 23, 0, 100);
 		gmu_talks = false;
 	}
@@ -2981,6 +3145,7 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	if (!core_runs || !gx_is_on()) {
 		return 0;
 	}
+	gmu_note_submit();
 	if (smmu_tlb_dirty) {
 		smmu_flush_tlb();
 	}

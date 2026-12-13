@@ -169,6 +169,7 @@ void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t *
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (hakios.gpu.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+bool            MiniIOSurfaceDrawnFence(MiniIOSurface * surface, uint32_t fence, uint64_t milliseconds);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
@@ -176,6 +177,7 @@ mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface
 void            MiniIOSurfaceUseCount(MiniIOSurface * surface, int delta);
 bool            MiniFBCanDirectDram(uint32_t width, uint32_t height, uint32_t bpe, uint32_t format);
 void            MiniFBFreeDirectDram(void);
+void            MiniFBMarkDirectDramFailed(void);
 bool            MiniFBAllocScanoutSlot(uint32_t width, uint32_t height, uint32_t bpe, uint32_t format, uint64_t bytes, uint64_t * physOut);
 void            MiniFBFreeScanoutSlot(uint64_t phys);
 void            MiniFBWaitDirectFlipDone(void);
