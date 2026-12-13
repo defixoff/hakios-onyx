@@ -1248,9 +1248,12 @@ HM_REFUSES_OUT_LOUD
 	NSMutableArray *_signals, *_waits;       /* { HakiosMetalEvent, value }: applied at completion / met before the GPU sees it */
 	dispatch_semaphore_t _sent;              /* a held commit: signalled once it has reached the GPU */
 	NSMutableArray *_turned;                 /* HakiosMetalTexture: turned framebuffers drawn here, copied into their surfaces at commit */
+	uint32_t _targetSids[8];                 /* IOSurface IDs written by this command buffer (for per-surface direct-scanout sync) */
+	uint32_t _targetSidCount;
 }
 - (instancetype)initWithHakiosQueue:(HakiosMetalCommandQueue *)queue;
 - (void)hakiosTurnAtCommit:(id)texture;
+- (void)hakiosTrackTargetSurface:(id)texture;
 - (hakios_metal_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
 @end
@@ -5795,12 +5798,44 @@ hm_spend_clears(struct hakios_metal_render_pass *pass)
 
 /* A surface drawn into through a copy of its rows (-hakiosShadow:): the copy as the surface is now, for a Load, and
  * what the pass drew back into the surface once the command buffer is done -- as for a kernel's writes */
+static io_connect_t
+hm_fb_connect(void)
+{
+	static io_connect_t conn = MACH_PORT_NULL;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("IOMobileFramebuffer"));
+		if (svc != MACH_PORT_NULL) {
+			IOServiceOpen(svc, mach_task_self(), 0, &conn);
+			IOObjectRelease(svc);
+		}
+	});
+	return conn;
+}
+
+static void
+hm_wait_direct_surface(uint32_t sid)
+{
+	if (sid == 0) {
+		return;
+	}
+	io_connect_t conn = hm_fb_connect();
+	if (conn == MACH_PORT_NULL) {
+		return;
+	}
+	uint64_t in = (uint64_t)sid;
+	IOConnectCallScalarMethod(conn, 90 /* kFBMethodWaitDirectSurface */, &in, 1, NULL, NULL);
+}
+
 static void
 hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 {
 	for (NSUInteger i = 0; i < 8; i++) {
 		id t = [[[d colorAttachments] objectAtIndexedSubscript:i] texture];
 
+		if (t != nil) {
+			[(HakiosMetalCommandBuffer *)cb hakiosTrackTargetSurface:t];
+		}
 		if (t != nil && [t isKindOfClass:[HakiosMetalTexture class]] && [(HakiosMetalTexture *)t hakiosIsTurned]) {
 			[(HakiosMetalCommandBuffer *)cb hakiosTurnAtCommit:t];
 			continue;
@@ -6573,6 +6608,29 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	if (![_turned containsObject:texture]) [_turned addObject:texture];
 }
 
+- (void)hakiosTrackTargetSurface:(id)texture
+{
+	if (texture == nil || ![texture isKindOfClass:[HakiosMetalTexture class]]) {
+		return;
+	}
+	IOSurfaceRef surf = [(HakiosMetalTexture *)texture iosurface];
+	if (surf == NULL) {
+		return;
+	}
+	uint32_t sid = IOSurfaceGetID(surf);
+	if (sid == 0) {
+		return;
+	}
+	for (uint32_t i = 0; i < _targetSidCount; i++) {
+		if (_targetSids[i] == sid) {
+			return;
+		}
+	}
+	if (_targetSidCount < 8) {
+		_targetSids[_targetSidCount++] = sid;
+	}
+}
+
 - (void)commit
 {
 	BOOL met = YES;
@@ -6603,6 +6661,9 @@ hm_completed(hakios_metal_cb *cb, void *context)
 				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
 			}
 			[waits release];
+			for (uint32_t i = 0; i < _targetSidCount; i++) {
+				hm_wait_direct_surface(_targetSids[i]);
+			}
 			hakios_metal_cb_commit(_cb, hm_completed, self);
 			dispatch_semaphore_signal(_sent);
 			[self hakiosDeliverScheduled];
@@ -6613,6 +6674,9 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	{
 		const double began = hm_now();
 
+		for (uint32_t i = 0; i < _targetSidCount; i++) {
+			hm_wait_direct_surface(_targetSids[i]);
+		}
 		hakios_metal_cb_commit(_cb, hm_completed, self);
 		hm_fps_commit(hm_now() - began);
 	}
@@ -6926,6 +6990,7 @@ hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
 	if (to == NULL) {
 		return;
 	}
+	[_commandBuffer hakiosTrackTargetSurface:destinationTexture];
 	if (sourceSlice != 0 || destinationSlice != 0 || sourceOrigin.z != 0 || destinationOrigin.z != 0 || sourceSize.depth != 1) {
 		char why[160];
 

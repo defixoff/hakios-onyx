@@ -1960,6 +1960,8 @@ gmu_active_opp(void)
 
 extern bool hakios_gpu_done(uint32_t fence);
 extern uint32_t hakios_gpu_last(void);
+static bool gmu_opp_dirty;
+static uint64_t gmu_opp_dirty_since;
 
 static void
 gmu_idle_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
@@ -1977,6 +1979,7 @@ gmu_idle_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	if (last != 0 && now >= last && (now - last) >= idle_ticks && hakios_gpu_done(hakios_gpu_last())) {
 		uint32_t low = gmu_idle_opp < gmu_active_opp() ? gmu_idle_opp : gmu_active_opp();
 		gmu_vote_opp_locked(low);
+		__atomic_store_n(&gmu_opp_dirty, false, __ATOMIC_RELEASE);
 		__atomic_store_n(&gmu_in_idle, true, __ATOMIC_RELEASE);
 		gmu_idle_entries++;
 	} else if (gmu_idle_call != NULL) {
@@ -1991,13 +1994,38 @@ gmu_idle_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 static void
 gmu_note_submit(void)
 {
-	__atomic_store_n(&gmu_last_submit_at, mach_absolute_time(), __ATOMIC_RELEASE);
-	if (__atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE) ||
-	    (gmu_idle_opp != 0 && !__atomic_load_n(&gmu_idle_armed, __ATOMIC_RELAXED))) {
+	uint64_t now = mach_absolute_time();
+	__atomic_store_n(&gmu_last_submit_at, now, __ATOMIC_RELEASE);
+	bool need_wake = __atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE);
+	bool need_opp = __atomic_load_n(&gmu_opp_dirty, __ATOMIC_ACQUIRE);
+	bool need_arm = (gmu_idle_opp != 0 && !__atomic_load_n(&gmu_idle_armed, __ATOMIC_RELAXED));
+	if (need_wake || need_opp || need_arm) {
 		lck_mtx_lock(&gmu_dvfs_lock);
 		if (__atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE)) {
 			gmu_vote_opp_locked(gmu_active_opp());
+			__atomic_store_n(&gmu_opp_dirty, false, __ATOMIC_RELEASE);
 			__atomic_store_n(&gmu_in_idle, false, __ATOMIC_RELEASE);
+		} else if (__atomic_load_n(&gmu_opp_dirty, __ATOMIC_ACQUIRE)) {
+			/* Only send HFI OPP vote when GX ring is idle to avoid Adreno 825 mid-IB clock-switch hangs. */
+			bool idle = hakios_gpu_done(hakios_gpu_last());
+			if (!idle) {
+				uint64_t force_ticks = 0;
+				nanoseconds_to_absolutetime(500 * NSEC_PER_MSEC, &force_ticks);
+				uint64_t since = __atomic_load_n(&gmu_opp_dirty_since, __ATOMIC_ACQUIRE);
+				if (since != 0 && now >= since && (now - since) >= force_ticks) {
+					for (unsigned w = 0; w < 300; w++) {
+						if (hakios_gpu_done(hakios_gpu_last())) {
+							idle = true;
+							break;
+						}
+						delay_for_interval(50, NSEC_PER_USEC);
+					}
+				}
+			}
+			if (idle) {
+				gmu_vote_opp_locked(gmu_active_opp());
+				__atomic_store_n(&gmu_opp_dirty, false, __ATOMIC_RELEASE);
+			}
 		}
 		if (gmu_idle_opp != 0 && gmu_idle_call != NULL && !gmu_idle_armed) {
 			uint64_t deadline;
@@ -2017,7 +2045,14 @@ hakios_adreno_set_thermal_cap(uint32_t max_opp)
 	__atomic_store_n(&gmu_thermal_cap_opp, max_opp, __ATOMIC_RELEASE);
 	lck_mtx_lock(&gmu_dvfs_lock);
 	if (core_is_on && gmu_talks && !__atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE)) {
-		gmu_vote_opp_locked(gmu_active_opp());
+		if (hakios_gpu_done(hakios_gpu_last())) {
+			gmu_vote_opp_locked(gmu_active_opp());
+			__atomic_store_n(&gmu_opp_dirty, false, __ATOMIC_RELEASE);
+		} else {
+			/* Defer HFI OPP vote until GX is idle at the next submit/idle boundary. */
+			__atomic_store_n(&gmu_opp_dirty_since, mach_absolute_time(), __ATOMIC_RELEASE);
+			__atomic_store_n(&gmu_opp_dirty, true, __ATOMIC_RELEASE);
+		}
 	}
 	lck_mtx_unlock(&gmu_dvfs_lock);
 }

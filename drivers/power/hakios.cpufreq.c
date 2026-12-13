@@ -172,6 +172,14 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 		if (!allow_turbo && domain_max_cores > 1 && EPSS_CORE_COUNT(entry) == 1 && row > 0) {
 			continue;               /* skip single-core turbo row unless cpufreq_turbo=1 */
 		}
+		/* Soft thermal ceiling on Prime X4 (domain 2): default 2700 MHz (boot-arg cpufreq_prime_mhz=N, 0=uncapped). */
+		if (domain == 2 && row > 0) {
+			uint32_t prime_mhz = 2700;
+			PE_parse_boot_argn("cpufreq_prime_mhz", &prime_mhz, sizeof(prime_mhz));
+			if (prime_mhz != 0 && khz > prime_mhz * 1000u) {
+				continue;
+			}
+		}
 		top = row;
 		top_khz = khz;
 	}
@@ -239,7 +247,7 @@ hakios_cpufreq_set_thermal_cap(int zone)
 		return;
 	}
 	epss_thermal_zone = zone;
-	epss_cap_pct = (zone == 0) ? 100 : (zone == 1) ? 85 : 70;
+	epss_cap_pct = (zone == 0) ? 100 : (zone == 1) ? 80 : 60;
 	/* Never throttle domain 0 (Silver / CPU0 Wi-Fi). On SM8735: 1,3 = Gold A720, 2 = Prime X4. */
 	for (uint32_t d = 1; d < 4; d++) {
 		if (epss_saved_base[d] == 0) {
@@ -247,9 +255,9 @@ hakios_cpufreq_set_thermal_cap(int zone)
 		}
 		uint32_t target = epss_saved_top[d];
 		if (zone == 1 && d == 2) {
-			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], 2600000u);
+			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], 2400000u);
 		} else if (zone >= 2) {
-			uint32_t cap_khz = (d == 2) ? 2000000u : 2200000u;
+			uint32_t cap_khz = (d == 2) ? 1800000u : 2300000u;
 			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], cap_khz);
 		}
 		*(volatile uint32_t *)(epss_saved_base[d] + EPSS_PERF_STATE) = target;

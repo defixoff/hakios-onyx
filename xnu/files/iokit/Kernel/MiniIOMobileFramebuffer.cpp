@@ -62,6 +62,7 @@ enum {
 	kFBMethodGetBlock               = 79,
 	kFBMethodSwapCancelAll          = 81,
 	kFBMethodGetProtectionOptions   = 82,
+	kFBMethodWaitDirectSurface      = 90,
 };
 
 /* The swap request (IOMobileFramebufferSwapEnd): 0x46c bytes, of which we read these. */
@@ -212,8 +213,8 @@ SYSCTL_DECL(_kern_hakios);
 static uint32_t gShownSurface;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_surface, CTLFLAG_RD | CTLFLAG_LOCKED, &gShownSurface, 0, "the IOSurface last put on the panel");
 
-#define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
-static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
+#define SWAP_QUEUE              3                       /* frames that may wait for the panel at most (fb_queue) */
+static TUNABLE(uint32_t, gQueue, "fb_queue", 3);
 static inline unsigned
 swapQueue(void)
 {
@@ -288,6 +289,8 @@ static TUNABLE(uint32_t, gDirectGpuSync, "fb_direct_gpu_sync", 1);
 static TUNABLE(uint32_t, gDirectDoubleRetire, "fb_direct_double_retire", 0);
 /* Boot-arg fb_direct_max_inflight=N: max concurrent in-flight direct flips before GPU submit blocks (default 2 for 3-slot pipeline; 1 = strict v22.1). */
 static TUNABLE(uint32_t, gDirectMaxInFlight, "fb_direct_max_inflight", 1);
+/* Boot-arg fb_direct_per_surface=1: synchronize GPU commits strictly per target scanout IOSurface ID (0 flicker, 0 gsync stall). */
+static TUNABLE(uint32_t, gDirectPerSurface, "fb_direct_per_surface", 1);
 /* Boot-arg fb_dirty=1: skip WC writes for unchanged 8-row bands in fb_direct=0 mode (0 flicker). */
 static TUNABLE(uint32_t, gDirtyRect, "fb_dirty", 0);
 #define FB_DIRTY_BAND_ROWS      8
@@ -664,6 +667,14 @@ public:
 	uint32_t        fDirectPendingSwapID;   /* SWAP_ID of fDirectPending */
 	uint32_t        fDirectLatchedSwapID;   /* last SWAP_ID latched onto DPU (for optional SwapWait) */
 	uint32_t        fDirectInFlight;        /* direct swaps queued or pending VSYNC latch */
+	uint32_t        fDirectCurSid;          /* atomic mirror of fDirectCur->sid */
+	uint32_t        fDirectPendingSid;      /* atomic mirror of fDirectPending->sid */
+	uint32_t        fDirectRetiringSid;     /* atomic mirror of fDirectRetiring->sid */
+	uint32_t        fDirectPresentingSid;   /* atomic SID currently in presenter()->show() */
+	uint32_t        fDirectQueuedSid[SWAP_QUEUE]; /* atomic SIDs queued in fSwap[] */
+	uint32_t        fDirectLastCommittedSid; /* last scanout SID submitted to GPU (closes commit-vs-SwapEnd race) */
+	uint64_t        fDirectLastCommittedAt;  /* mach_absolute_time of fDirectLastCommittedSid */
+	uint32_t        fDirectKnownSids[8];     /* known scanout surface IDs */
 	uint32_t        fStatDirect;            /* frames presented via zero-copy direct scanout */
 	uint32_t        fStatDirectSameCur;     /* direct swaps targeting the surface already active on DPU */
 	uint32_t        fStatDirectSyncWaits;   /* GPU submit waits for in-flight direct flip latch */
@@ -729,6 +740,10 @@ public:
 	void releaseDirectRetiringLocked(bool force);
 	void scheduleDirectRetireLocked(void);
 	void waitDirectFlipDone(void);
+	void waitDirectSurfaceReady(uint32_t sid);
+	bool isDirectSurfaceQueued(uint32_t sid) const;
+	bool isDirectKnownSid(uint32_t sid) const;
+	void noteDirectKnownSid(uint32_t sid);
 	void waitDirectSwapLatched(uint32_t swapID);
 	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
 	bool fSettling;                 /* drawing the last frame again, filtered (fb_filter=2) */
@@ -2032,7 +2047,7 @@ IOMobileFramebuffer::directFramePastLatch(uint32_t waitFrame) const
 		return (int32_t)(f1 - waitFrame) >= 2;
 	}
 	uint32_t blank = (fBeamLines > fPanelHeight) ? (fBeamLines - fPanelHeight) : 0;
-	uint32_t minLine = blank + 64u;
+	uint32_t minLine = blank + 48u;
 	if (fBeamLines > 0 && minLine >= fBeamLines) {
 		minLine = fBeamLines / 4u;
 	}
@@ -2073,6 +2088,7 @@ IOMobileFramebuffer::releaseDirectRetiringLocked(bool force)
 	}
 	fDirectRetiring->release();
 	fDirectRetiring = NULL;
+	__atomic_store_n(&fDirectRetiringSid, 0u, __ATOMIC_RELEASE);
 	IOLockWakeup(fLock, &fDirectInFlight, false);
 }
 
@@ -2103,6 +2119,7 @@ IOMobileFramebuffer::retireDirectPendingLocked(bool force)
 				releaseDirectRetiringLocked(true);
 			}
 			fDirectRetiring = fDirectCur;
+			__atomic_store_n(&fDirectRetiringSid, fDirectRetiring->sid, __ATOMIC_RELEASE);
 			fDirectRetireFrame = *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT);
 		} else {
 			if (gDirectVsync) {
@@ -2113,6 +2130,8 @@ IOMobileFramebuffer::retireDirectPendingLocked(bool force)
 	}
 	fDirectCur = fDirectPending;
 	fDirectPending = NULL;
+	__atomic_store_n(&fDirectCurSid, fDirectCur != NULL ? fDirectCur->sid : 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&fDirectPendingSid, 0u, __ATOMIC_RELEASE);
 	fDirectLatchedSwapID = fDirectPendingSwapID;
 	fDirectRetireRetries = 0;
 	if (fDirectInFlight > 0) {
@@ -2138,7 +2157,7 @@ IOMobileFramebuffer::scheduleDirectRetireLocked(void)
 		uint32_t line = *(volatile uint32_t *)(fBeamIntf + INTF_LINE_COUNT);
 		uint64_t rem = fBeamPeriod * (line < fBeamLines ? (fBeamLines - line) : 1) / fBeamLines;
 		uint64_t margin;
-		nanoseconds_to_absolutetime(400 * NSEC_PER_USEC, &margin);
+		nanoseconds_to_absolutetime(380 * NSEC_PER_USEC, &margin);
 		delayTicks = rem + margin;
 	} else {
 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &delayTicks);
@@ -2280,9 +2299,151 @@ IOMobileFramebuffer::waitDirectSwapLatched(uint32_t swapID)
 	IOLockUnlock(fLock);
 }
 
+bool
+IOMobileFramebuffer::isDirectSurfaceQueued(uint32_t sid) const
+{
+	if (sid == 0) {
+		return false;
+	}
+	if (__atomic_load_n(&fDirectPresentingSid, __ATOMIC_ACQUIRE) == sid) {
+		return true;
+	}
+	for (unsigned i = 0; i < SWAP_QUEUE; i++) {
+		if (__atomic_load_n(&fDirectQueuedSid[i], __ATOMIC_ACQUIRE) == sid) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+IOMobileFramebuffer::isDirectKnownSid(uint32_t sid) const
+{
+	if (sid == 0) {
+		return false;
+	}
+	for (unsigned i = 0; i < 8; i++) {
+		if (__atomic_load_n(&fDirectKnownSids[i], __ATOMIC_ACQUIRE) == sid) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void
+IOMobileFramebuffer::noteDirectKnownSid(uint32_t sid)
+{
+	if (sid == 0 || isDirectKnownSid(sid)) {
+		return;
+	}
+	for (unsigned i = 0; i < 8; i++) {
+		uint32_t expected = 0;
+		if (__atomic_compare_exchange_n(&fDirectKnownSids[i], &expected, sid, false,
+		    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+			return;
+		}
+	}
+	/* Overwrite slot 0 if >8 scanout surfaces were created over session lifetime. */
+	__atomic_store_n(&fDirectKnownSids[sid & 7u], sid, __ATOMIC_RELEASE);
+}
+
+void
+IOMobileFramebuffer::waitDirectSurfaceReady(uint32_t sid)
+{
+	if (!gDirectReady || !gDirectVsync || !fFlipEnabled || fLock == NULL || sid == 0) {
+		return;
+	}
+	if (!isDirectKnownSid(sid) &&
+	    __atomic_load_n(&fDirectCurSid, __ATOMIC_ACQUIRE) != sid &&
+	    __atomic_load_n(&fDirectPendingSid, __ATOMIC_ACQUIRE) != sid &&
+	    __atomic_load_n(&fDirectRetiringSid, __ATOMIC_ACQUIRE) != sid &&
+	    !isDirectSurfaceQueued(sid)) {
+		return;
+	}
+	/* Lockless fast path for a free 3rd scanout slot: record commit and return immediately. */
+	if (__atomic_load_n(&fDirectCurSid, __ATOMIC_ACQUIRE) != sid &&
+	    __atomic_load_n(&fDirectPendingSid, __ATOMIC_ACQUIRE) != sid &&
+	    __atomic_load_n(&fDirectRetiringSid, __ATOMIC_ACQUIRE) != sid &&
+	    !isDirectSurfaceQueued(sid)) {
+		__atomic_store_n(&fDirectLastCommittedAt, mach_absolute_time(), __ATOMIC_RELEASE);
+		__atomic_store_n(&fDirectLastCommittedSid, sid, __ATOMIC_RELEASE);
+		return;
+	}
+	AbsoluteTime deadline;
+	clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+	uint64_t waitStart = mach_absolute_time();
+	bool waited = false;
+	IOLockLock(fLock);
+	for (;;) {
+		retireDirectPendingLocked(false);
+		bool isPending = (fDirectPending != NULL && fDirectPending->sid == sid);
+		bool isRetiring = (fDirectRetiring != NULL && fDirectRetiring->sid == sid);
+		bool isQueued = isDirectSurfaceQueued(sid);
+		uint32_t lastCom = __atomic_load_n(&fDirectLastCommittedSid, __ATOMIC_ACQUIRE);
+		uint64_t lastComAt = __atomic_load_n(&fDirectLastCommittedAt, __ATOMIC_ACQUIRE);
+		uint64_t lastComLimit = 0;
+		nanoseconds_to_absolutetime(12 * NSEC_PER_MSEC, &lastComLimit);
+		bool lastComRecent = (lastCom != 0 && lastCom != sid && lastComAt != 0 &&
+		    (mach_absolute_time() - lastComAt) < lastComLimit);
+		bool isCurBusy = (fDirectCur != NULL && fDirectCur->sid == sid &&
+		    (fDirectPending != NULL || __atomic_load_n(&fDirectInFlight, __ATOMIC_ACQUIRE) > 0 ||
+		     lastComRecent));
+		if (!isPending && !isRetiring && !isQueued && !isCurBusy) {
+			break;
+		}
+		waited = true;
+		if (fDirectPending != NULL) {
+			uint32_t waitFrame = fDirectFlipFrame;
+			IOLockUnlock(fLock);
+			bool latched = waitDirectFlushUnlocked(waitFrame, 25000);
+			IOLockLock(fLock);
+			retireDirectPendingLocked(!latched);
+			if (!latched) {
+				fStatDirectSyncTimeout++;
+				break;
+			}
+			continue;
+		}
+		if (gDirectDoubleRetire && fDirectRetiring != NULL && fBeamIntf != 0) {
+			uint32_t retFrame = fDirectRetireFrame;
+			IOLockUnlock(fLock);
+			for (unsigned w = 0; w < 300 && !directFramePastLatch(retFrame); w++) {
+				delay_for_interval(50, NSEC_PER_USEC);
+			}
+			IOLockLock(fLock);
+			releaseDirectRetiringLocked(false);
+			if (mach_absolute_time() >= deadline) {
+				fStatDirectSyncTimeout++;
+				break;
+			}
+			continue;
+		}
+		AbsoluteTime sleepUntil = deadline;
+		if (fDirectPending == NULL && __atomic_load_n(&fDirectInFlight, __ATOMIC_ACQUIRE) == 0 && lastComRecent) {
+			clock_interval_to_deadline(2, kMillisecondScale, &sleepUntil);
+			if (sleepUntil > deadline) sleepUntil = deadline;
+		}
+		if (IOLockSleepDeadline(fLock, &fDirectInFlight, sleepUntil, THREAD_UNINT) == THREAD_TIMED_OUT &&
+		    mach_absolute_time() >= deadline) {
+			fStatDirectSyncTimeout++;
+			break;
+		}
+	}
+	__atomic_store_n(&fDirectLastCommittedAt, mach_absolute_time(), __ATOMIC_RELEASE);
+	__atomic_store_n(&fDirectLastCommittedSid, sid, __ATOMIC_RELEASE);
+	if (waited) {
+		fStatDirectSyncWaits++;
+		fStatDirectSyncTime += mach_absolute_time() - waitStart;
+	}
+	IOLockUnlock(fLock);
+}
+
 void
 MiniFBWaitDirectFlipDone(void)
 {
+	if (gDirectPerSurface != 0) {
+		return;
+	}
 	IOMobileFramebuffer * fb = __atomic_load_n(&gDirectFB, __ATOMIC_ACQUIRE);
 	if (fb != NULL && gDirectVsync && gDirectGpuSync) {
 		fb->waitDirectFlipDone();
@@ -2691,9 +2852,15 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		fSwapFences[slot][layer] = surf != NULL ? __atomic_load_n(&surf->drawn, __ATOMIC_ACQUIRE) : 0;
 	}
 	fSwapDirectPinned[slot] = false;
+	__atomic_store_n(&fDirectQueuedSid[slot], 0u, __ATOMIC_RELEASE);
 	if (gDirectReady && gDirectVsync && fSwapSurfaces[slot][0] != NULL && fSwapSurfaces[slot][0]->scanoutPhys != 0) {
 		MiniIOSurfaceUseCount(fSwapSurfaces[slot][0], +1);
 		fSwapDirectPinned[slot] = true;
+		noteDirectKnownSid(fSwapSurfaces[slot][0]->sid);
+		uint32_t psid = fSwapSurfaces[slot][0]->sid;
+		__atomic_store_n(&fDirectQueuedSid[slot], psid, __ATOMIC_RELEASE);
+		uint32_t expCom = psid;
+		__atomic_compare_exchange_n(&fDirectLastCommittedSid, &expCom, 0u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 		__atomic_add_fetch(&fDirectInFlight, 1, __ATOMIC_RELEASE);
 	}
 	fSwapsWaiting++;
@@ -2780,6 +2947,9 @@ IOMobileFramebuffer::presenter(void)
 		memcpy(fences, fSwapFences[fSwapFirst], sizeof(fences));
 		directPinned = fSwapDirectPinned[fSwapFirst];
 		fSwapDirectPinned[fSwapFirst] = false;
+		uint32_t popSid = __atomic_load_n(&fDirectQueuedSid[fSwapFirst], __ATOMIC_ACQUIRE);
+		__atomic_store_n(&fDirectPresentingSid, popSid, __ATOMIC_RELEASE);
+		__atomic_store_n(&fDirectQueuedSid[fSwapFirst], 0u, __ATOMIC_RELEASE);
 		IOLockUnlock(fSwapLock);
 		{
 			uint64_t now = mach_absolute_time();
@@ -2921,6 +3091,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 		}
 	}
 	if (!directFlip) {
+		__atomic_store_n(&fDirectPresentingSid, 0u, __ATOMIC_RELEASE);
 		while (fDirectPending != NULL) {
 			/* Ensure any pending direct flip latches at hardware VSYNC before switching to fallback buffer. */
 			uint32_t waitFrame = fDirectFlipFrame;
@@ -2993,6 +3164,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 				/* DPU is already scanning directSurf; do not re-arm a dangling CTL_FLUSH without fDirectPending. */
 				fDirectLatchedSwapID = swapWord(swap, SWAP_ID);
 				fStatDirectSameCur++;
+				__atomic_store_n(&fDirectPresentingSid, 0u, __ATOMIC_RELEASE);
 				if (directPinned) {
 					MiniIOSurfaceUseCount(directSurf, -1);
 					directPinned = false;
@@ -3029,6 +3201,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 					directPinned = false;
 				}
 				fDirectPending = directSurf;
+				__atomic_store_n(&fDirectPendingSid, directSurf->sid, __ATOMIC_RELEASE);
+				__atomic_store_n(&fDirectPresentingSid, 0u, __ATOMIC_RELEASE);
 				fDirectPendingSwapID = swapWord(swap, SWAP_ID);
 				scheduleDirectRetireLocked();
 			}
@@ -3051,6 +3225,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 			if (directPinned) {
 				MiniIOSurfaceUseCount(directSurf, -1);
 				directPinned = false;
+			}
+		}
+		for (unsigned i = 0; sid0 != 0 && i < 8; i++) {
+			if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid0) {
+				fStatSurfaces[i] = sid0;
+				break;
 			}
 		}
 		recorded = directSurf;
@@ -3139,13 +3319,16 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 						releaseDirectRetiringLocked(true);
 					}
 					fDirectRetiring = fDirectCur;
+					__atomic_store_n(&fDirectRetiringSid, fDirectRetiring->sid, __ATOMIC_RELEASE);
 					fDirectRetireFrame = *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT);
 					fDirectCur = NULL;
+					__atomic_store_n(&fDirectCurSid, 0u, __ATOMIC_RELEASE);
 					scheduleDirectRetireLocked();
 				} else {
 					MiniIOSurfaceUseCount(fDirectCur, -1);
 					fDirectCur->release();
 					fDirectCur = NULL;
+					__atomic_store_n(&fDirectCurSid, 0u, __ATOMIC_RELEASE);
 				}
 			}
 		}
@@ -3193,10 +3376,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 		uint64_t gsyncNs = 0;
 		absolutetime_to_nanoseconds(fStatDirectSyncTime, &gsyncNs);
 		uint64_t gsyncAvg = fStatDirectSyncWaits ? (gsyncNs / fStatDirectSyncWaits / NSEC_PER_USEC) : 0;
-		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver (direct=%u, same=%u, gsync=%u/%lluus/to=%u, dirty_skip=%llu%%), after %llu us "
+		unsigned dsids = 0;
+		for (; dsids < 8 && fStatSurfaces[dsids] != 0; dsids++) {}
+		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver (direct=%u, dsids=%u, same=%u, gsync=%u/%lluus/to=%u, dirty_skip=%llu%%), after %llu us "
 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
 		    "%u gave up; %u swaps came a refresh late themselves; %u frames drawn again filtered; %u of %u too late for the next scan\n", fStatFrames, nanos / NSEC_PER_MSEC,
-		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC, fStatDirect, fStatDirectSameCur,
+		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC, fStatDirect, dsids, fStatDirectSameCur,
 		    fStatDirectSyncWaits, gsyncAvg, fStatDirectSyncTimeout, dskip,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
@@ -3547,8 +3732,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
 		}
-		if (gDirectSwapWait && gDirectReady && gDirectVsync && fOwner != NULL) {
+		if (gDirectPerSurface == 0 && gDirectSwapWait && gDirectReady && gDirectVsync && fOwner != NULL) {
 			fOwner->waitDirectFlipDone();
+		}
+		return kIOReturnSuccess;
+	case kFBMethodWaitDirectSurface:                /* per-surface sync before GPU writes to a scanout IOSurface */
+		if (args->scalarInputCount >= 1 && fOwner != NULL) {
+			fOwner->waitDirectSurfaceReady((uint32_t) in[0]);
 		}
 		return kIOReturnSuccess;
 	case kFBMethodSwapSignal:

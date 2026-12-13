@@ -185,8 +185,11 @@ static vm_offset_t tm_va[TM_MAX_BLOCKS];
 static uint32_t tm_pa[TM_MAX_BLOCKS] = { REFERENCE_TM0, REFERENCE_TM1, 0, 0 };
 static uint32_t tm_ref[TM_MAX_BLOCKS] = { REFERENCE_TM0, REFERENCE_TM1, 0, 0 };
 static int32_t tenths[NSENSORS_MAX];            /* the last good reading; INT32_MIN: none yet */
-static uint32_t poll_ms = 2000, log_seconds = 60, stop_celsius = 105;
+static uint32_t poll_ms = 500, log_seconds = 60, stop_celsius = 105;
+extern int hakios_battery_temperature(void) __attribute__((weak));
 static uint64_t last_log, reads;
+static uint64_t last_gpu_zone_at, last_cpu_zone_at;
+static uint32_t gpu_dwell_ms = 4000, cpu_dwell_ms = 2000;
 static int strikes, last_step;
 static bool stopping;
 
@@ -234,7 +237,7 @@ text_of(char *out, size_t size, int32_t tenth)
 static void
 look(void)
 {
-	int32_t hottest = INT32_MIN, gpu_hot = INT32_MIN, cpu_hot = INT32_MIN;
+	int32_t hottest = INT32_MIN, gpu_hot = INT32_MIN, cpu_hot = INT32_MIN, ddr_hot = INT32_MIN;
 	unsigned hot = 0, good = 0;
 	char list[sizeof(thermal_list)], one[16];
 
@@ -264,6 +267,9 @@ look(void)
 		}
 		if (strncmp(active_sensors[i].name, "cpu", 3) == 0 && value > cpu_hot) {
 			cpu_hot = value;
+		}
+		if (strncmp(active_sensors[i].name, "ddr", 3) == 0 && value > ddr_hot) {
+			ddr_hot = value;
 		}
 		text_of(one, sizeof(one), value);
 		if (strlen(list) + strlen(active_sensors[i].name) + strlen(one) + 3 < sizeof(list)) {
@@ -295,50 +301,70 @@ look(void)
 	last_step = step;
 
 	if (thermal_dvfs != 0) {
+		int batt_c = (hakios_battery_temperature != NULL) ? hakios_battery_temperature() : 25;
+		bool soft_z1 = (ddr_hot != INT32_MIN && ddr_hot >= 840) || (batt_c >= 40 && batt_c < 100);
+		bool soft_z2 = (ddr_hot != INT32_MIN && ddr_hot >= 880) || (batt_c >= 42 && batt_c < 100);
+		bool soft_clear_z1 = (ddr_hot == INT32_MIN || ddr_hot < 790) && (batt_c < 39 || batt_c >= 100);
+		bool soft_clear_z2 = (ddr_hot == INT32_MIN || ddr_hot < 830) && (batt_c < 41 || batt_c >= 100);
+
 		int new_gpu_z = thermal_gpu_zone;
-		if (gpu_hot != INT32_MIN) {
+		if (gpu_hot != INT32_MIN || soft_z1 || soft_z2) {
 			if (thermal_gpu_zone == 0) {
-				if (gpu_hot >= 880) new_gpu_z = 2;
-				else if (gpu_hot >= 800) new_gpu_z = 1;
+				if ((gpu_hot != INT32_MIN && gpu_hot >= 880) || soft_z2) new_gpu_z = 2;
+				else if ((gpu_hot != INT32_MIN && gpu_hot >= 820) || soft_z1) new_gpu_z = 1;
 			} else if (thermal_gpu_zone == 1) {
-				if (gpu_hot >= 880) new_gpu_z = 2;
-				else if (gpu_hot < 760) new_gpu_z = 0;
+				if ((gpu_hot != INT32_MIN && gpu_hot >= 880) || soft_z2) new_gpu_z = 2;
+				else if ((gpu_hot == INT32_MIN || gpu_hot < 760) && soft_clear_z1) new_gpu_z = 0;
 			} else {
-				if (gpu_hot < 760) new_gpu_z = 0;
-				else if (gpu_hot < 830) new_gpu_z = 1;
+				if ((gpu_hot == INT32_MIN || gpu_hot < 760) && soft_clear_z1) new_gpu_z = 0;
+				else if ((gpu_hot == INT32_MIN || gpu_hot < 820) && soft_clear_z2) new_gpu_z = 1;
 			}
 		}
-		if (new_gpu_z != thermal_gpu_zone) {
+		uint64_t gpu_dwell_ticks = 0, cpu_dwell_ticks = 0;
+		nanoseconds_to_absolutetime((uint64_t)gpu_dwell_ms * NSEC_PER_MSEC, &gpu_dwell_ticks);
+		nanoseconds_to_absolutetime((uint64_t)cpu_dwell_ms * NSEC_PER_MSEC, &cpu_dwell_ticks);
+		uint64_t now_dvfs = mach_absolute_time();
+		bool gpu_emerg = (new_gpu_z == 2 && gpu_hot != INT32_MIN && gpu_hot >= 920);
+		if (new_gpu_z != thermal_gpu_zone &&
+		    (gpu_emerg || last_gpu_zone_at == 0 || (now_dvfs - last_gpu_zone_at) >= gpu_dwell_ticks)) {
+			last_gpu_zone_at = now_dvfs;
 			thermal_gpu_zone = new_gpu_z;
-			uint32_t cap = (new_gpu_z == 0) ? 11u : (new_gpu_z == 1) ? 8u : 6u;
+			uint32_t cap = (new_gpu_z == 0) ? 11u : (new_gpu_z == 1) ? 9u : 7u;
 			thermal_gpu_cap_opp = (int)cap;
 			if (hakios_adreno_set_thermal_cap != NULL) {
 				hakios_adreno_set_thermal_cap(cap);
 			}
-			text_of(one, sizeof(one), gpu_hot);
-			say("thermal: GPU zone -> %d (gpu_max=%s C, gpu_cap_opp=%u)\n", new_gpu_z, one, cap);
+			text_of(one, sizeof(one), gpu_hot != INT32_MIN ? gpu_hot : 0);
+			say("thermal: GPU zone -> %d (gpu_max=%s C, ddr=%d.%d C, batt=%d C, gpu_cap_opp=%u)\n",
+			    new_gpu_z, one, ddr_hot != INT32_MIN ? ddr_hot / 10 : 0,
+			    ddr_hot != INT32_MIN ? (ddr_hot < 0 ? -ddr_hot % 10 : ddr_hot % 10) : 0, batt_c, cap);
 		}
 		int new_cpu_z = thermal_cpu_zone;
-		if (cpu_hot != INT32_MIN) {
+		if (cpu_hot != INT32_MIN || soft_z1 || soft_z2) {
 			if (thermal_cpu_zone == 0) {
-				if (cpu_hot >= 900) new_cpu_z = 2;
-				else if (cpu_hot >= 820) new_cpu_z = 1;
+				if ((cpu_hot != INT32_MIN && cpu_hot >= 860) || soft_z2) new_cpu_z = 2;
+				else if ((cpu_hot != INT32_MIN && cpu_hot >= 800) || soft_z1) new_cpu_z = 1;
 			} else if (thermal_cpu_zone == 1) {
-				if (cpu_hot >= 900) new_cpu_z = 2;
-				else if (cpu_hot < 780) new_cpu_z = 0;
+				if ((cpu_hot != INT32_MIN && cpu_hot >= 860) || soft_z2) new_cpu_z = 2;
+				else if ((cpu_hot == INT32_MIN || cpu_hot < 760) && soft_clear_z1) new_cpu_z = 0;
 			} else {
-				if (cpu_hot < 780) new_cpu_z = 0;
-				else if (cpu_hot < 850) new_cpu_z = 1;
+				if ((cpu_hot == INT32_MIN || cpu_hot < 760) && soft_clear_z1) new_cpu_z = 0;
+				else if ((cpu_hot == INT32_MIN || cpu_hot < 820) && soft_clear_z2) new_cpu_z = 1;
 			}
 		}
-		if (new_cpu_z != thermal_cpu_zone) {
+		bool cpu_emerg = (new_cpu_z == 2 && cpu_hot != INT32_MIN && cpu_hot >= 900);
+		if (new_cpu_z != thermal_cpu_zone &&
+		    (cpu_emerg || last_cpu_zone_at == 0 || (now_dvfs - last_cpu_zone_at) >= cpu_dwell_ticks)) {
+			last_cpu_zone_at = now_dvfs;
 			thermal_cpu_zone = new_cpu_z;
-			thermal_cpu_cap_pct = (new_cpu_z == 0) ? 100 : (new_cpu_z == 1) ? 85 : 70;
+			thermal_cpu_cap_pct = (new_cpu_z == 0) ? 100 : (new_cpu_z == 1) ? 80 : 60;
 			if (hakios_cpufreq_set_thermal_cap != NULL) {
 				hakios_cpufreq_set_thermal_cap(new_cpu_z);
 			}
-			text_of(one, sizeof(one), cpu_hot);
-			say("thermal: CPU zone -> %d (cpu_max=%s C, cpu_cap=%d%%)\n", new_cpu_z, one, thermal_cpu_cap_pct);
+			text_of(one, sizeof(one), cpu_hot != INT32_MIN ? cpu_hot : 0);
+			say("thermal: CPU zone -> %d (cpu_max=%s C, ddr=%d.%d C, batt=%d C, cpu_cap=%d%%)\n",
+			    new_cpu_z, one, ddr_hot != INT32_MIN ? ddr_hot / 10 : 0,
+			    ddr_hot != INT32_MIN ? (ddr_hot < 0 ? -ddr_hot % 10 : ddr_hot % 10) : 0, batt_c, thermal_cpu_cap_pct);
 		}
 		thermal_zone_value = thermal_gpu_zone > thermal_cpu_zone ? thermal_gpu_zone : thermal_cpu_zone;
 	}

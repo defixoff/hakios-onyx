@@ -346,6 +346,7 @@ if [ -d $DARWIN/rootfs/usr/lib ]; then
 				V=../xnu-deps/build/m2v/out
 				[ -f $V/frontend.o ] || ../tools/mk-m2v.sh
 				${DYN/xnu-clang/xnu-clang++} -fobjc-arc -o obj/m2v_test src/m2v_test.m $V/frontend.o $V/libadreno_metal_bridge.a \
+					-framework IOKit \
 					-framework Foundation -framework Metal -framework IOSurface -framework CoreFoundation -lc++ -lobjc
 			fi
 		fi

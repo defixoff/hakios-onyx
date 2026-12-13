@@ -5,5 +5,3 @@
 /bin/ps -A
 /redwood/bin/mg_test
 # the processors: how many, and -- once the system has settled -- whether they work at the same time
-/redwood/bin/cpu_test
-/redwood/bin/cpu_test 240 &

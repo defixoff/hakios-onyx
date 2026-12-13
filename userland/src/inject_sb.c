@@ -2033,6 +2033,7 @@ display_link_rates(void)
 static double backdrop_scale_cap = 0.5;
 static void (*original_backdrop_set_scale)(id self, SEL sel, double scale);
 static id (*original_backdrop_init)(id self, SEL sel);
+static id (*original_backdrop_init_with_layer)(id self, SEL sel, id layer);
 
 static void
 backdrop_set_scale(id self, SEL sel, double scale)
@@ -2050,6 +2051,18 @@ backdrop_init(id self, SEL sel)
 {
 	if (original_backdrop_init) {
 		self = original_backdrop_init(self, sel);
+	}
+	if (self != NULL && backdrop_scale_cap > 0.0) {
+		((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setScale:"), backdrop_scale_cap);
+	}
+	return self;
+}
+
+static id
+backdrop_init_with_layer(id self, SEL sel, id layer)
+{
+	if (original_backdrop_init_with_layer) {
+		self = original_backdrop_init_with_layer(self, sel, layer);
 	}
 	if (self != NULL && backdrop_scale_cap > 0.0) {
 		((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setScale:"), backdrop_scale_cap);
@@ -2099,8 +2112,20 @@ backdrop_blur_scale(void)
 			original_backdrop_init = (id (*)(id, SEL))method_setImplementation(m_init, (IMP)backdrop_init);
 		}
 	}
-	say("hakios: CABackdropLayer: scale capped at %.2f (blur_scale=%d, setScale %s, init %s)\n",
-	    backdrop_scale_cap, pct, original_backdrop_set_scale ? "ok" : "NO", original_backdrop_init ? "ok" : "NO");
+	SEL init_layer_sel = sel_registerName("initWithLayer:");
+	Method m_init_layer = class_getInstanceMethod(cls, init_layer_sel);
+	Method m_super_init_layer = sup ? class_getInstanceMethod(sup, init_layer_sel) : NULL;
+	if (m_init_layer != NULL) {
+		if (m_init_layer == m_super_init_layer) {
+			original_backdrop_init_with_layer = (id (*)(id, SEL, id))method_getImplementation(m_init_layer);
+			class_addMethod(cls, init_layer_sel, (IMP)backdrop_init_with_layer, method_getTypeEncoding(m_init_layer));
+		} else {
+			original_backdrop_init_with_layer = (id (*)(id, SEL, id))method_setImplementation(m_init_layer, (IMP)backdrop_init_with_layer);
+		}
+	}
+	say("hakios: CABackdropLayer: scale capped at %.2f (blur_scale=%d, setScale %s, init %s, initWithLayer %s)\n",
+	    backdrop_scale_cap, pct, original_backdrop_set_scale ? "ok" : "NO",
+	    original_backdrop_init ? "ok" : "NO", original_backdrop_init_with_layer ? "ok" : "NO");
 }
 
 static void
