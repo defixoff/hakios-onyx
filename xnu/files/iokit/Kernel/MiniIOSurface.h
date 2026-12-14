@@ -181,6 +181,7 @@ void            MiniFBMarkDirectDramFailed(void);
 bool            MiniFBAllocScanoutSlot(uint32_t width, uint32_t height, uint32_t bpe, uint32_t format, uint64_t bytes, uint64_t * physOut);
 void            MiniFBFreeScanoutSlot(uint64_t phys);
 void            MiniFBWaitDirectFlipDone(void);
+void            MiniFBNoteDirectKnownSid(uint32_t sid);
 
 
 #endif /* _IOKIT_MINIIOSURFACE_H */

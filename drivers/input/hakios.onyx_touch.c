@@ -2114,6 +2114,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 	uint64_t active_until = 0;
 	uint64_t last_new_seq_us = 0;
 	uint32_t frame_period_us = 8333;
+	uint32_t same_streak = 0;
 	uint64_t spi_full_us_sum = 0;
 	uint32_t spi_full_cnt = 0;
 	uint32_t coord_silent_while_thp = 0;
@@ -2164,6 +2165,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 				used_stream = true;
 				if (same_seq) {
 					onyx_thp_same_seq++;
+					same_streak++;
 					reads++;
 					skip_full = true;
 				} else {
@@ -2207,6 +2209,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 					}
 				}
 				last_new_seq_us = looked;
+				same_streak = 0;
 				reads++;
 				if (!thp_announced) {
 					thp_announced = true;
@@ -2261,19 +2264,19 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 			uint32_t sleep_us;
 			if (hot) {
 				if (!skip_full && last_new_seq_us != 0 && frame_period_us >= 3500) {
-					/* Phase-lock to NT38771 frame cadence: wake ~600 us before next seq to cut wasted same_seq polls. */
-					uint64_t next_due = last_new_seq_us + (frame_period_us > 600u ? frame_period_us - 600u : 200u);
+					/* Phase-lock just AFTER next NT38771 seq update (+150 us) to slash wasted same_seq polls. */
+					uint64_t next_due = last_new_seq_us + frame_period_us + 150u;
 					sleep_us = (next_due > now_us) ? (uint32_t)(next_due - now_us) : 150u;
-					if (sleep_us > 3500u) sleep_us = 3500u;
+					if (sleep_us > 4500u) sleep_us = 4500u;
 				} else if (skip_full) {
-					sleep_us = 500u;
+					sleep_us = (same_streak >= 2u) ? 1100u : 700u;
 				} else {
 					uint64_t elapsed = now_us - looked;
 					sleep_us = elapsed < 1000u ? (uint32_t)(1000u - elapsed) : 150u;
 				}
 			} else {
-				/* Idle (no finger > 250 ms): 7 ms cadence (~140 Hz) catches touch-down within 1 frame while slashing idle SPI/CPU burn. */
-				uint32_t idle_target = poll_us > 7000u ? poll_us : 7000u;
+				/* Idle (no finger > 250 ms): 8 ms cadence (125 Hz) catches touch-down within 1 frame while slashing idle SPI/CPU burn. */
+				uint32_t idle_target = poll_us > 8000u ? poll_us : 8000u;
 				uint64_t elapsed = now_us - looked;
 				sleep_us = elapsed < idle_target ? (uint32_t)(idle_target - elapsed) : 500u;
 			}

@@ -189,7 +189,7 @@ static uint32_t poll_ms = 500, log_seconds = 60, stop_celsius = 105;
 extern int hakios_battery_temperature(void) __attribute__((weak));
 static uint64_t last_log, reads;
 static uint64_t last_gpu_zone_at, last_cpu_zone_at;
-static uint32_t gpu_dwell_ms = 4000, cpu_dwell_ms = 2000;
+static uint32_t gpu_dwell_ms = 7000, cpu_dwell_ms = 3000;
 static int strikes, last_step;
 static bool stopping;
 
@@ -324,9 +324,26 @@ look(void)
 		nanoseconds_to_absolutetime((uint64_t)gpu_dwell_ms * NSEC_PER_MSEC, &gpu_dwell_ticks);
 		nanoseconds_to_absolutetime((uint64_t)cpu_dwell_ms * NSEC_PER_MSEC, &cpu_dwell_ticks);
 		uint64_t now_dvfs = mach_absolute_time();
-		bool gpu_emerg = (new_gpu_z == 2 && gpu_hot != INT32_MIN && gpu_hot >= 920);
-		uint32_t want_gpu_cap = (new_gpu_z == 0) ? 11u : (new_gpu_z == 1) ? 10u :
-		    ((gpu_hot != INT32_MIN && gpu_hot >= 910) || (ddr_hot != INT32_MIN && ddr_hot >= 880) ? 8u : 9u);
+		uint32_t want_gpu_cap;
+		if (new_gpu_z == 0) {
+			want_gpu_cap = 11u;
+		} else if (new_gpu_z == 1) {
+			want_gpu_cap = 10u;
+		} else {
+			/* Hysteresis for OPP 8 <-> 9 inside zone 2: drop at >=92.0 C (or DDR >=88.5 C), recover only below 85.0 C / DDR 84.0 C. */
+			if (thermal_gpu_cap_opp <= 8) {
+				bool cool_for_9 = (gpu_hot == INT32_MIN || gpu_hot < 850) &&
+				    (ddr_hot == INT32_MIN || ddr_hot < 840);
+				want_gpu_cap = cool_for_9 ? 9u : 8u;
+			} else {
+				bool hot_for_8 = (gpu_hot != INT32_MIN && gpu_hot >= 920) ||
+				    (ddr_hot != INT32_MIN && ddr_hot >= 885);
+				want_gpu_cap = hot_for_8 ? 8u : 9u;
+			}
+		}
+		/* Emergency bypass of dwell only applies when stepping DOWN to a lower OPP cap. */
+		bool gpu_emerg = ((int)want_gpu_cap < thermal_gpu_cap_opp) &&
+		    ((gpu_hot != INT32_MIN && gpu_hot >= 920) || (ddr_hot != INT32_MIN && ddr_hot >= 890));
 		if ((new_gpu_z != thermal_gpu_zone || (int)want_gpu_cap != thermal_gpu_cap_opp) &&
 		    (gpu_emerg || last_gpu_zone_at == 0 || (now_dvfs - last_gpu_zone_at) >= gpu_dwell_ticks)) {
 			last_gpu_zone_at = now_dvfs;

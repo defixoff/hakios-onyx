@@ -279,11 +279,12 @@ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
 
 /* What the last seconds' submissions were and cost here, for the log. */
 static struct {
-	uint64_t since, flushing, waiting, taking;      /* times of the processor's clock */
+	uint64_t since, flushing, waiting, taking, taking_user; /* times of the processor's clock */
 	uint64_t flushed;                       /* bytes sent out of the cache */
 	uint64_t flush_surf, flush_csmall, flush_clarge, flush_other;
-	uint32_t submissions, commands, buffers, surfaces, waits, over;
+	uint32_t submissions, commands, buffers, surfaces, userptrs, waits, over;
 	uint32_t made, given_again, surf_hit;   /* buffers made, fKept hits, fSurfCache SMMU hits */
+	uint32_t kept_miss_empty, kept_miss_flags, kept_miss_size;
 	uint32_t made_bins[6];                  /* size histogram of new GEM BOs: <=16K, <=64K, <=256K, <=1M, <=4M, >4M */
 	uint64_t making;                        /* ... and the time it took to make the others */
 } gGPUStat;
@@ -539,7 +540,7 @@ struct gpu_left {
 	uint64_t                        address, size;
 	uint32_t                        fence, flags;
 };
-#define GPU_LEFT                128
+#define GPU_LEFT                1024
 
 /*
  * A buffer of the program's own given back, and done with: kept, memory and place in the GPU's
@@ -596,7 +597,7 @@ struct gpu_surf_kept {
 	uint64_t                        address, size, since;
 };
 #define GPU_SURF_CACHE          256
-#define GPU_SURF_CACHE_BYTES    (64ull << 20)
+#define GPU_SURF_CACHE_BYTES    (32ull << 20)
 #define GPU_SURF_CACHE_SECONDS  8
 static TUNABLE(uint32_t, gGPUSurfCache, "gpu_surf_cache", 1);
 
@@ -1321,11 +1322,14 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	}
 	/* Search matching bucket (and next bucket if maxFit crosses boundary), preferring pre-zeroed BOs. */
 	unsigned lastCls = (cls + 1 < GPU_KEPT_BUCKETS && keptBucketForSize(maxFit) > cls) ? cls + 1 : cls;
+	bool sawAny = false, sawFlagMismatch = false;
 	for (unsigned c = cls; gKept != NULL && c <= lastCls && (exact == NULL || !exact->zeroed); c++) {
 		unsigned steps = 0;
 		for (int32_t cur = gKeptBucketHead[c]; cur >= 0 && steps < 128; cur = gKept[cur].next, steps++) {
 			struct gpu_kept * k = &gKept[cur];
+			sawAny = true;
 			if (((k->flags ^ request->flags) & (MSM_BO_GPU_READONLY | MSM_BO_SCANOUT_UNCACHED)) != 0) {
+				sawFlagMismatch = true;
 				continue;
 			}
 			if (k->size == size) {
@@ -1344,6 +1348,11 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		}
 	}
 	struct gpu_kept * found = exact != NULL ? exact : bestFit;
+	if (found == NULL) {
+		if (!sawAny) gGPUStat.kept_miss_empty++;
+		else if (sawFlagMismatch) gGPUStat.kept_miss_flags++;
+		else gGPUStat.kept_miss_size++;
+	}
 	for (uint32_t n = 0; found != NULL && n < GPU_BUFFERS; n++) {
 		uint32_t h = (fNextBuffer + n) % GPU_BUFFERS;
 
@@ -1622,9 +1631,9 @@ HakiosGPUUserClient::userBuffer(struct hakios_user_memory * request)
 		} else {
 			trackFlushBo(b);
 		}
-		gGPUStat.surfaces++;
+		gGPUStat.userptrs++;
 	}
-	gGPUStat.taking += mach_absolute_time() - began;
+	gGPUStat.taking_user += mach_absolute_time() - began;
 	IOLockUnlock(gGPULock);
 	if (b == NULL) {
 		static uint32_t said;
@@ -1989,20 +1998,24 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 
 		absolutetime_to_nanoseconds(gGPUStat.flushing, &flushing);
 		absolutetime_to_nanoseconds(gGPUStat.waiting, &waiting);
+		uint64_t taking_user;
 		absolutetime_to_nanoseconds(gGPUStat.taking, &taking);
+		absolutetime_to_nanoseconds(gGPUStat.taking_user, &taking_user);
 		hakios_gpu_worked(&worked, &timed, by);
 		uint64_t making;
 
 		absolutetime_to_nanoseconds(gGPUStat.making, &making);
-		IOLog("HakiosGPU: buffers: %u made in %llu us each [<=16K:%u 64K:%u 256K:%u 1M:%u 4M:%u >4M:%u], %u kept ones given again (%llu MB kept), %u surf_hit (%llu MB scache)\n",
+		IOLog("HakiosGPU: buffers: %u made in %llu us each [<=16K:%u 64K:%u 256K:%u 1M:%u 4M:%u >4M:%u], %u kept ones given again (%llu MB kept, miss e:%u f:%u s:%u), %u surf_hit (%llu MB scache)\n",
 		    gGPUStat.made, gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0,
 		    gGPUStat.made_bins[0], gGPUStat.made_bins[1], gGPUStat.made_bins[2],
 		    gGPUStat.made_bins[3], gGPUStat.made_bins[4], gGPUStat.made_bins[5],
-		    gGPUStat.given_again, gKeptBytes >> 20, gGPUStat.surf_hit, fSurfCacheBytes >> 20);
+		    gGPUStat.given_again, gKeptBytes >> 20,
+		    gGPUStat.kept_miss_empty, gGPUStat.kept_miss_flags, gGPUStat.kept_miss_size,
+		    gGPUStat.surf_hit, fSurfCacheBytes >> 20);
 		IOLog("HakiosGPU: %u submissions in %llu ms: %u command buffers and %u buffers named, %llu KB [s:%llu cS:%llu cL:%llu o:%llu] out of the cache "
 		    "in %llu us a submission; the GPU worked %llu us on each of %u (%u under 0.1 ms, %u under 0.25, %u under 0.5, "
 		    "%u under 1, %u under 2, %u under 4, %u longer; %llu ms in all); %u waits of %llu us, %u over before they "
-		    "began; %u IOSurfaces taken as buffers in %llu us each; %u buffers, %llu MB\n",
+		    "began; %u IOSurfaces (%llu us) + %u userptr (%llu us); %u buffers, %llu MB\n",
 		    gGPUStat.submissions, nanos / NSEC_PER_MSEC, gGPUStat.commands, gGPUStat.buffers,
 		    (gGPUStat.flushed >> 10) / gGPUStat.submissions,
 		    (gGPUStat.flush_surf >> 10) / gGPUStat.submissions,
@@ -2012,7 +2025,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		    flushing / NSEC_PER_USEC / gGPUStat.submissions,
 		    timed ? worked / timed : 0, timed, by[0], by[1], by[2], by[3], by[4], by[5], by[6], worked / 1000,
 		    gGPUStat.waits, gGPUStat.waits ? waiting / NSEC_PER_USEC / gGPUStat.waits : 0, gGPUStat.over,
-		    gGPUStat.surfaces, gGPUStat.surfaces ? taking / NSEC_PER_USEC / gGPUStat.surfaces : 0, fBufferCount,
+		    gGPUStat.surfaces, gGPUStat.surfaces ? taking / NSEC_PER_USEC / gGPUStat.surfaces : 0,
+		    gGPUStat.userptrs, gGPUStat.userptrs ? taking_user / NSEC_PER_USEC / gGPUStat.userptrs : 0, fBufferCount,
 		    fBufferBytes >> 20);
 		bzero(&gGPUStat, sizeof(gGPUStat));
 	}

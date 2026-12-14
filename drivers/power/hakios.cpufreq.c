@@ -175,9 +175,9 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 		if (!allow_turbo && domain_max_cores > 1 && EPSS_CORE_COUNT(entry) == 1 && row > 0) {
 			continue;               /* skip single-core turbo row unless cpufreq_turbo=1 */
 		}
-		/* Soft thermal ceiling on Prime X4 (domain 2): default 2700 MHz (boot-arg cpufreq_prime_mhz=N, 0=uncapped). */
+		/* Soft thermal ceiling on Prime X4 (domain 2): default 2500 MHz (boot-arg cpufreq_prime_mhz=N, 0=uncapped). */
 		if (domain == 2 && row > 0) {
-			uint32_t prime_mhz = 2700;
+			uint32_t prime_mhz = 2500;
 			PE_parse_boot_argn("cpufreq_prime_mhz", &prime_mhz, sizeof(prime_mhz));
 			if (prime_mhz != 0 && khz > prime_mhz * 1000u) {
 				continue;
@@ -227,6 +227,45 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 	uint32_t now = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
 	tell("cpufreq: group %u (%u of our cores): row %u (%u MHz) -> %u (%u MHz), readback row=%u hwrow=%u dstate=%#x (%u MHz)\n",
 	    domain, cores, was, was_khz / 1000, top, top_khz / 1000, now, (dstate >> 8) & 0xffu, dstate, cur_mhz);
+	if (domain == 2 && lowering && cur_mhz > top_khz / 1000u + 50u) {
+		uint32_t r0 = *(volatile uint32_t *)(base + 0x320);
+		uint32_t r1 = *(volatile uint32_t *)(base + 0x324);
+		uint32_t r2 = *(volatile uint32_t *)(base + 0x328);
+		uint32_t r3 = *(volatile uint32_t *)(base + 0x32c);
+		uint32_t c0 = *(volatile uint32_t *)(base + 0x004);
+		uint32_t c1 = *(volatile uint32_t *)(base + 0x010);
+		uint32_t c2 = *(volatile uint32_t *)(base + 0x018);
+		tell("cpufreq: group 2 stuck above target: 0x320=%#x 0x324=%#x 0x328=%#x 0x32c=%#x 0x04=%#x 0x10=%#x 0x18=%#x\n",
+		    r0, r1, r2, r3, c0, c1, c2);
+	}
+}
+
+static uint32_t epss_row_for_max_khz(vm_offset_t base, uint32_t top, uint32_t max_khz);
+static thread_call_t epss_prime_retry_call;
+
+static void
+epss_prime_retry(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	if (epss_saved_base[2] == 0) {
+		return;
+	}
+	uint32_t target = epss_saved_top[2];
+	if (epss_thermal_zone == 1) {
+		target = epss_row_for_max_khz(epss_saved_base[2], epss_saved_top[2], 2200000u);
+	} else if (epss_thermal_zone >= 2) {
+		target = epss_row_for_max_khz(epss_saved_base[2], epss_saved_top[2], 1900000u);
+	}
+	/* Toggle target-1 -> target once boot floor releases */
+	if (target > 0) {
+		*(volatile uint32_t *)(epss_saved_base[2] + EPSS_PERF_STATE) = target - 1;
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	*(volatile uint32_t *)(epss_saved_base[2] + EPSS_PERF_STATE) = target;
+	delay_for_interval(5, NSEC_PER_MSEC);
+	uint32_t dstate = *(volatile uint32_t *)(epss_saved_base[2] + EPSS_DOMAIN_STATE);
+	uint32_t cur_mhz = ((dstate & 0xffu) * XO_KHZ) / 1000u;
+	tell("cpufreq: group 2 delayed re-apply target=%u (%u MHz) -> hwrow=%u dstate=%#x (%u MHz)\n",
+	    target, epss_row_khz(epss_saved_base[2], target) / 1000u, (dstate >> 8) & 0xffu, dstate, cur_mhz);
 }
 
 static uint32_t
@@ -253,19 +292,23 @@ hakios_cpufreq_set_thermal_cap(int zone)
 	epss_thermal_zone = zone;
 	epss_cap_pct = (zone == 0) ? 100 : (zone == 1) ? 85 : 75;
 	/* Never throttle domain 0 (Silver / CPU0 Wi-Fi). On SM8735: 1,3 = Gold A720, 2 = Prime X4. */
+	uint32_t live_mhz[4] = { 0, 0, 0, 0 };
 	for (uint32_t d = 1; d < 4; d++) {
 		if (epss_saved_base[d] == 0) {
 			continue;
 		}
 		uint32_t target = epss_saved_top[d];
 		if (zone == 1 && d == 2) {
-			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], 2400000u);
+			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], 2200000u);
 		} else if (zone >= 2) {
-			uint32_t cap_khz = (d == 2) ? 2100000u : 2500000u;
+			uint32_t cap_khz = (d == 2) ? 1900000u : 2500000u;
 			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], cap_khz);
 		}
 		*(volatile uint32_t *)(epss_saved_base[d] + EPSS_PERF_STATE) = target;
+		uint32_t ds = *(volatile uint32_t *)(epss_saved_base[d] + EPSS_DOMAIN_STATE);
+		live_mhz[d] = ((ds & 0xffu) * XO_KHZ) / 1000u;
 	}
+	tell("cpufreq: thermal cap zone=%d live MHz: d1=%u d2=%u d3=%u\n", zone, live_mhz[1], live_mhz[2], live_mhz[3]);
 }
 
 int
@@ -898,6 +941,14 @@ hakios_cpufreq_init(void)
 		}
 	}
 	printf("cpufreq: on core %u a loop ran at %u, now at %u\n", here, before, loop_speed());
+	if (!dry_run && epss_saved_base[2] != 0) {
+		epss_prime_retry_call = thread_call_allocate(epss_prime_retry, NULL);
+		if (epss_prime_retry_call != NULL) {
+			uint64_t dl;
+			clock_interval_to_deadline(4000, NSEC_PER_MSEC, &dl);
+			thread_call_enter_delayed(epss_prime_retry_call, dl);
+		}
+	}
 	/* membench has its own variable: when the boot-arg is absent, the cpufreq value (2 means on) must not start the benchmark */
 	PE_parse_boot_argn("membench", &membench, sizeof(membench));
 	if (membench == 1) {

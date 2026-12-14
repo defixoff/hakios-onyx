@@ -852,6 +852,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
 	surfaceSharedBarrier(s);
 	IOLockUnlock(gSurfaceLock);
+	if (s->scanoutPhys != 0) {
+		MiniFBNoteDirectKnownSid(s->sid);
+	}
 
 	*error = kIOReturnSuccess;
 	return s;

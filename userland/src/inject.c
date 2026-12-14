@@ -946,7 +946,19 @@ input_thread(__unused void *arg)
 		say("hakios: input: %s: %s\n", HAKIOS_TOUCH_DEVICE, strerror(errno));
 		return NULL;
 	}
-	usleep(200000);                 /* fast HID attach; retry loop handles early boot */
+	{
+		extern kern_return_t bootstrap_look_up(mach_port_t bp, const char *service_name, mach_port_t *sp);
+		mach_port_t hid_port = MACH_PORT_NULL;
+		for (int w = 0; w < 60; w++) {
+			if (bootstrap_look_up(bootstrap_port, "com.apple.iohideventsystem", &hid_port) == KERN_SUCCESS &&
+			    hid_port != MACH_PORT_NULL) {
+				mach_port_deallocate(mach_task_self(), hid_port);
+				break;
+			}
+			usleep(50000);
+		}
+		usleep(150000);
+	}
 	for (unsigned i = 0; screen == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
 		/* this waits until the server (this very program) answers */
 		client = IOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);

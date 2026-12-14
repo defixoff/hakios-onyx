@@ -2728,6 +2728,25 @@ hm_print_callers(const char *what)
  * every lookup with a miss, which is the truth: nothing is precompiled for this GPU. */
 - (id)newPipelineLibraryWithFilePath:(NSString *)path error:(NSError **)error
 {
+	static NSMutableDictionary *mirrorPaths = nil;
+	static dispatch_once_t mirrorOnce;
+	dispatch_once(&mirrorOnce, ^{
+		mirrorPaths = [[NSMutableDictionary alloc] init];
+	});
+	if (path != nil) {
+		NSString *cachedCopy = nil;
+		@synchronized(mirrorPaths) {
+			cachedCopy = [mirrorPaths objectForKey:path];
+		}
+		if (cachedCopy != nil) {
+			NSError *cachedErr = nil;
+			id cachedLib = [super newPipelineLibraryWithFilePath:cachedCopy error:&cachedErr];
+			if (cachedLib != nil) {
+				if (error != NULL) *error = nil;
+				return cachedLib;
+			}
+		}
+	}
 	NSError *first = nil;
 	id library = [super newPipelineLibraryWithFilePath:path error:&first];
 	NSString *message, *missing, *mirror, *parent;
@@ -2792,6 +2811,11 @@ hm_print_callers(const char *what)
 	}
 	NSError *second = nil;
 	library = [super newPipelineLibraryWithFilePath:copy error:&second];
+	if (library != nil) {
+		@synchronized(mirrorPaths) {
+			[mirrorPaths setObject:copy forKey:path];
+		}
+	}
 	hm_print("a pipeline library at %s had no %s; opened through %s with an empty cache Metal wrote: %s\n",
 		 [path fileSystemRepresentation], [missing UTF8String], [copy fileSystemRepresentation],
 		 library != nil ? "it opened" : (second != nil ? [[second localizedDescription] UTF8String] : "nil, no reason given"));
