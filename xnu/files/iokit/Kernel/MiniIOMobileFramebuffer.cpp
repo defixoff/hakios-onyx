@@ -293,6 +293,241 @@ static TUNABLE(uint32_t, gDirectDoubleRetire, "fb_direct_double_retire", 1);
 static TUNABLE(uint32_t, gDirectMaxInFlight, "fb_direct_max_inflight", 1);
 /* Boot-arg fb_direct_per_surface=0 (default): airtight kernel-side MiniFBWaitDirectFlipDone + SwapWait (0 flicker on 2-buffer swapchain). */
 static TUNABLE(uint32_t, gDirectPerSurface, "fb_direct_per_surface", 1);
+/* Boot-arg fb_direct_smmu=1 (ported from ios-hyper dd_setup/dd_map): program APPS SMMU stream 0x800 so DPU VIG0
+ * can scan out ANY scattered >4GB RAM IOSurface directly via 32-bit IOVA slots (0x10000000..), while keeping low 4GB 1:1. */
+static TUNABLE(uint32_t, gDirectSmmu, "fb_direct_smmu", 1);
+
+#define DD_SMMU_PHYS            0x15000000UL
+#define DD_IOVA_BASE            0x10000000ULL
+#define DD_SLOT_TABLES          8u              /* 8 x 2MB L3 tables = 16 MB per slot (fits 1125x2436x4 and 1280x2772x4) */
+#define DD_SLOT_BYTES           (DD_SLOT_TABLES * 0x200000u)
+#define DD_SLOTS                6u
+#define DD_TABLES               (2u + DD_SLOTS * DD_SLOT_TABLES)
+/* Stage-1 descriptor: AttrIndx 0 (MAIR0 0x44 Normal Uncached), AP 01 RW, Inner Shareable, Access Flag */
+#define DD_ATTR                 ((1ULL << 6) | (3ULL << 8) | (1ULL << 10))
+
+static struct {
+	bool            tried;
+	bool            ready;
+	vm_offset_t     smmu;
+	vm_offset_t     cb;
+	uint32_t        bank;
+	IOBufferMemoryDescriptor * tableDesc;
+	vm_offset_t     tables;
+	uint64_t        table_pa[DD_TABLES];
+	struct {
+		const void *    key;
+		uint32_t        bytes;
+		uint64_t        used;
+	}               slot[DD_SLOTS];
+	uint32_t        remaps;
+	uint32_t        maps;
+} gDpuSmmu;
+
+static inline volatile uint64_t *
+dpuSmmuTable(unsigned n)
+{
+	return (volatile uint64_t *)(gDpuSmmu.tables + 0x1000u * (vm_offset_t)n);
+}
+
+static inline void
+dpuSmmuClean(const volatile void * from, size_t bytes)
+{
+#if defined(__aarch64__)
+	for (uintptr_t line = (uintptr_t)from & ~(uintptr_t)63; line < (uintptr_t)from + bytes; line += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+#else
+	(void)from; (void)bytes;
+#endif
+}
+
+static void
+dpuSmmuTlbFlush(void)
+{
+	*(volatile uint32_t *)(gDpuSmmu.cb + 0x618u) = 0;        /* TLBIALL */
+	*(volatile uint32_t *)(gDpuSmmu.cb + 0x7f0u) = 0;        /* TLBSYNC */
+	for (int i = 0; i < 1000 && (*(volatile uint32_t *)(gDpuSmmu.cb + 0x7f4u) & 1u); i++) {
+		IODelay(10);
+	}
+}
+
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern "C" uint64_t kvtophys(vm_offset_t va);
+
+static bool
+dpuSmmuSetup(void)
+{
+	if (gDpuSmmu.tried) {
+		return gDpuSmmu.ready;
+	}
+	gDpuSmmu.tried = true;
+	if (!gDirectSmmu) {
+		return false;
+	}
+	vm_offset_t smmu = ml_io_map(DD_SMMU_PHYS, 0x2000u);
+	if (smmu == 0) {
+		IOLog("MiniIOMobileFramebuffer: dd_smmu: ml_io_map failed\n");
+		return false;
+	}
+	uint32_t groups = *(volatile uint32_t *)(smmu + 0x20u) & 0xffu;
+	uint32_t banks = *(volatile uint32_t *)(smmu + 0x24u) & 0xffu;
+	uint32_t group = ~0u;
+	for (uint32_t n = 0; n < groups && group == ~0u; n++) {
+		uint32_t smr = *(volatile uint32_t *)(smmu + 0x800u + 4u * n);
+		if ((smr >> 31) && (smr & 0x7fffu) == 0x800u) {
+			group = n;
+		}
+	}
+	if (group == ~0u) {
+		IOLog("MiniIOMobileFramebuffer: dd_smmu: stream 0x800 not found (groups=%u)\n", groups);
+		return false;
+	}
+	uint32_t s2cr = *(volatile uint32_t *)(smmu + 0xc00u + 4u * group);
+	uint32_t bank = s2cr & 0xffu;
+	if (((s2cr >> 16) & 3u) != 0u || bank >= banks) {
+		IOLog("MiniIOMobileFramebuffer: dd_smmu: stream 0x800 group %u S2CR %#x invalid (banks=%u)\n",
+		    group, s2cr, banks);
+		return false;
+	}
+	vm_offset_t cb = ml_io_map(DD_SMMU_PHYS + (128u + bank) * 0x1000UL, 0x1000u);
+	if (cb == 0) {
+		return false;
+	}
+	uint32_t cbar = *(volatile uint32_t *)(smmu + 0x1000u + 4u * bank);
+	uint32_t sctlr = *(volatile uint32_t *)(cb + 0x0u);
+	if (((cbar >> 16) & 3u) != 1u || (sctlr & 1u) != 0u) {
+		IOLog("MiniIOMobileFramebuffer: dd_smmu: bank %u CBAR %#x SCTLR %#x unexpected (already on or not stage-1)\n",
+		    bank, cbar, sctlr);
+		return false;
+	}
+	IOBufferMemoryDescriptor * desc = IOBufferMemoryDescriptor::inTaskWithOptions(
+	    kernel_task, kIODirectionInOut, (vm_size_t)(DD_TABLES * 0x1000u), PAGE_SIZE);
+	if (desc == NULL) {
+		IOLog("MiniIOMobileFramebuffer: dd_smmu: table alloc (%u pages) failed\n", DD_TABLES);
+		return false;
+	}
+	if (desc->prepare() != kIOReturnSuccess) {
+		desc->release();
+		return false;
+	}
+	vm_offset_t tables = (vm_offset_t)desc->getBytesNoCopy();
+	if (tables == 0) {
+		desc->release();
+		return false;
+	}
+	bzero((void *)tables, DD_TABLES * 0x1000u);
+	gDpuSmmu.smmu = smmu;
+	gDpuSmmu.cb = cb;
+	gDpuSmmu.bank = bank;
+	gDpuSmmu.tableDesc = desc;
+	gDpuSmmu.tables = tables;
+	for (unsigned n = 0; n < DD_TABLES; n++) {
+		gDpuSmmu.table_pa[n] = kvtophys(tables + 0x1000u * (vm_offset_t)n);
+		if (gDpuSmmu.table_pa[n] == 0) {
+			IOLog("MiniIOMobileFramebuffer: dd_smmu: kvtophys failed for table %u\n", n);
+			return false;
+		}
+	}
+	/* Level 1: 0..1 GB via L2 table, 1..4 GB 1:1 in 1 GB blocks (preserves cont_splash at 0xfc800000). */
+	dpuSmmuTable(0)[0] = gDpuSmmu.table_pa[1] | 3ULL;
+	for (uint64_t g = 1; g < 4; g++) {
+		dpuSmmuTable(0)[g] = (g << 30) | DD_ATTR | 1ULL;
+	}
+	/* Level 2: 2 MB blocks 1:1 except DD_IOVA_BASE..(DD_SLOTS*DD_SLOT_BYTES) via L3 tables. */
+	for (uint64_t m = 0; m < 512; m++) {
+		uint64_t iova = m << 21;
+		if (iova >= DD_IOVA_BASE && iova < DD_IOVA_BASE + (uint64_t)DD_SLOTS * DD_SLOT_BYTES) {
+			dpuSmmuTable(1)[m] = gDpuSmmu.table_pa[2u + (unsigned)((iova - DD_IOVA_BASE) >> 21)] | 3ULL;
+		} else {
+			dpuSmmuTable(1)[m] = iova | DD_ATTR | 1ULL;
+		}
+	}
+	dpuSmmuClean((const void *)gDpuSmmu.tables, DD_TABLES * 0x1000u);
+
+	*(volatile uint32_t *)(cb + 0x10u) = (7u << 15) | 2u;   /* TCR2: 40-bit output */
+	*(volatile uint32_t *)(cb + 0x20u) = (uint32_t)gDpuSmmu.table_pa[0];
+	*(volatile uint32_t *)(cb + 0x24u) = (uint32_t)(gDpuSmmu.table_pa[0] >> 32);
+	*(volatile uint32_t *)(cb + 0x30u) = 32u | (1u << 23);  /* TCR: T0SZ=32 (4GB), 4KB granule, uncached walks, EPD1 */
+	*(volatile uint32_t *)(cb + 0x38u) = 0x44u;             /* MAIR0 attr 0: Normal Non-Cacheable */
+	*(volatile uint32_t *)(cb + 0x58u) = 0xffffffffu;       /* clear FSR */
+	__asm__ volatile ("dsb sy" ::: "memory");
+	uint64_t rbTtbr = ((uint64_t)*(volatile uint32_t *)(cb + 0x24u) << 32) | *(volatile uint32_t *)(cb + 0x20u);
+	uint32_t rbTcr = *(volatile uint32_t *)(cb + 0x30u);
+	if (rbTtbr != gDpuSmmu.table_pa[0] || rbTcr != (32u | (1u << 23))) {
+		IOLog("MiniIOMobileFramebuffer: dd_smmu: bank %u refused tables (TTBR0=%#llx TCR=%#x)\n", bank, rbTtbr, rbTcr);
+		return false;
+	}
+	dpuSmmuTlbFlush();
+	/* Enable translation, TRE, AFE, CFIE/CFRE=0, CFCFG=0 (terminate on fault, never stall display pipe). */
+	*(volatile uint32_t *)(cb + 0x0u) = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	IOSleep(40);
+	uint32_t postSctlr = *(volatile uint32_t *)(cb + 0x0u);
+	uint32_t postFsr = *(volatile uint32_t *)(cb + 0x58u);
+	if ((postSctlr & 1u) == 0u || (postFsr & 0x1feu) != 0u) {
+		*(volatile uint32_t *)(cb + 0x0u) = sctlr;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		IOLog("MiniIOMobileFramebuffer: dd_smmu: bank %u faulted (SCTLR=%#x FSR=%#x FAR=%#x%08x), reverted\n",
+		    bank, postSctlr, postFsr, *(volatile uint32_t *)(cb + 0x64u), *(volatile uint32_t *)(cb + 0x60u));
+		return false;
+	}
+	gDpuSmmu.ready = true;
+	IOLog("MiniIOMobileFramebuffer: dd_smmu: bank %u ON (SCTLR=%#x was %#x, ttbr=%#llx, %u slots x %u MB, FSR=%#x)\n",
+	    bank, postSctlr, sctlr, gDpuSmmu.table_pa[0], DD_SLOTS, DD_SLOT_BYTES >> 20, postFsr);
+	return true;
+}
+
+static uint64_t
+dpuSmmuMap(const void * pixels, uint32_t bytes)
+{
+	if (!gDpuSmmu.ready || pixels == NULL || bytes == 0) {
+		return 0;
+	}
+	uint64_t now = mach_absolute_time();
+	unsigned s = DD_SLOTS, oldest = 0;
+	uintptr_t first = (uintptr_t)pixels & ~(uintptr_t)0xfffu;
+	uint32_t pages = (uint32_t)(((uintptr_t)pixels + bytes - first + 0xfffu) >> 12);
+	bool changed = false;
+
+	if (pages == 0 || pages > (DD_SLOT_BYTES >> 12)) {
+		return 0;
+	}
+	for (unsigned i = 0; i < DD_SLOTS; i++) {
+		if (gDpuSmmu.slot[i].key == pixels && gDpuSmmu.slot[i].bytes == bytes) {
+			s = i;
+		}
+		if (gDpuSmmu.slot[i].used < gDpuSmmu.slot[oldest].used) {
+			oldest = i;
+		}
+	}
+	if (s == DD_SLOTS) {
+		s = oldest;
+		gDpuSmmu.slot[s].key = pixels;
+		gDpuSmmu.slot[s].bytes = bytes;
+		gDpuSmmu.remaps++;
+	}
+	gDpuSmmu.slot[s].used = now;
+	for (uint32_t p = 0; p < pages; p++) {
+		uint64_t pa = kvtophys((vm_offset_t)(first + ((uintptr_t)p << 12)));
+		volatile uint64_t * entry = &dpuSmmuTable(2u + s * DD_SLOT_TABLES + (p >> 9))[p & 511u];
+		uint64_t want = (pa != 0) ? ((pa & ~0xfffULL) | DD_ATTR | 3ULL) : 0ULL;
+		if (pa == 0) {
+			return 0;
+		}
+		if (*entry != want) {
+			*entry = want;
+			changed = true;
+		}
+	}
+	if (changed) {
+		dpuSmmuClean((const void *)dpuSmmuTable(2u + s * DD_SLOT_TABLES), DD_SLOT_TABLES * 0x1000u);
+		dpuSmmuTlbFlush();
+	}
+	gDpuSmmu.maps++;
+	return DD_IOVA_BASE + (uint64_t)s * DD_SLOT_BYTES + ((uintptr_t)pixels & 0xfffu);
+}
 /* Boot-arg fb_dirty=1: skip WC writes for unchanged 8-row bands in fb_direct=0 mode (0 flicker). */
 static TUNABLE(uint32_t, gDirtyRect, "fb_dirty", 0);
 #define FB_DIRTY_BAND_ROWS      8
@@ -1694,8 +1929,12 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 			}
 		}
 		uint32_t s0 = stride & 0xffffu;
+		bool smmuWarm = (slot < 0 && i == 0 && addr >= (uint32_t)DD_IOVA_BASE &&
+		    addr < (uint32_t)(DD_IOVA_BASE + (uint64_t)DD_SLOTS * DD_SLOT_BYTES) &&
+		    s0 >= 1024u && s0 <= 16384u && (s0 & 63u) == 0);
 		bool dramWarm = (slot < 0 && i == 0 && addr >= 0x80000000u && addr < 0xffff0000u &&
 		    s0 >= 1024u && s0 <= 16384u && (s0 & 63u) == 0);
+		dramWarm = dramWarm || smmuWarm;
 		if (dramWarm) {
 			slot = 0;
 			slotBase = addr;
@@ -1921,6 +2160,9 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 		}
 	}
 	IOLockUnlock(fLock);
+	if (gDirectReady && gDirectSmmu) {
+		(void) dpuSmmuSetup();
+	}
 	char scaleInfo[96] = "";
 	if (fHwScaleEnabled) {
 		snprintf(scaleInfo, sizeof(scaleInfo), " hwscale=%ux%u->%ux%u(qseed=%#x)",
@@ -1935,7 +2177,7 @@ IOMobileFramebuffer::dpuFlipProbe(void)
 		snprintf(fFlipDiag, sizeof(fFlipDiag), "ACTIVE %u pipe(s) (%s+%#x%s%s) CTL%d+%#x(intf=%#x) flush=%#x 3x bufs=%#x/%#x/%#x (front=%u)%s%s",
 		    matchCount, matchName[0], matchOff[0], matchCount > 1 ? "+" : "", matchCount > 1 ? matchName[1] : "",
 		    foundCtl, fFlipCtlOff, ctlActive, fFlipFlushBit, fFlipPhys[0], fFlipPhys[1], fFlipPhys[2], fFlipFront, scaleInfo,
-		    gDirectReady ? " direct=3x" : "");
+		    gDirectReady ? (gDpuSmmu.ready ? " direct=3x+smmu" : " direct=3x") : "");
 	} else {
 		snprintf(fFlipDiag, sizeof(fFlipDiag), "ACTIVE %u pipe(s) (%s+%#x%s%s) CTL%d+%#x(intf=%#x) flush=%#x 2x bufs=%#x/%#x (front=%u)%s",
 		    matchCount, matchName[0], matchOff[0], matchCount > 1 ? "+" : "", matchCount > 1 ? matchName[1] : "",
@@ -3132,10 +3374,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 	retireDirectPendingLocked(false);
 	bool directFlip = false;
 	MiniIOSurface * directSurf = NULL;
+	uint32_t directAddr = 0;
 	if (gDirectReady && fFlipEnabled && fHwScaleEnabled && fFlipSsppCount == 1) {
 		uint32_t sid0 = swapWord(swap, SWAP_SURFACE(0));
 		if (sid0 != 0 && swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 &&
-		    swapWord(swap, SWAP_SURFACE(3)) == 0 && surfaces[0] != NULL && surfaces[0]->scanoutPhys != 0 &&
+		    swapWord(swap, SWAP_SURFACE(3)) == 0 && surfaces[0] != NULL &&
+		    (surfaces[0]->scanoutPhys != 0 || (gDpuSmmu.ready && surfaces[0]->pixels() != NULL)) &&
 		    surfaces[0]->info.bytesPerElement == 4 && surfaces[0]->info.planeCount == 0 &&
 		    surfaces[0]->info.width == fWidth && surfaces[0]->info.height == fHeight &&
 		    (surfaces[0]->info.bytesPerRow & 63u) == 0 && (surfaces[0]->info.offset & 63u) == 0) {
@@ -3144,8 +3388,24 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 			memcpy(ddst, swap + SWAP_DEST(0), sizeof(ddst));
 			if (dsrc[0] == 0 && dsrc[1] == 0 && dsrc[2] == (int32_t) fWidth && dsrc[3] == (int32_t) fHeight &&
 			    ddst[0] == 0 && ddst[1] == 0 && ddst[2] == (int32_t) fWidth && ddst[3] == (int32_t) fHeight) {
-				directFlip = true;
-				directSurf = surfaces[0];
+				if (surfaces[0]->scanoutPhys != 0) {
+					directAddr = surfaces[0]->scanoutPhys + surfaces[0]->info.offset;
+				} else {
+					const uint8_t * px = surfaces[0]->pixels() + surfaces[0]->info.offset;
+					uint32_t bytes = (uint32_t)((uint64_t)(surfaces[0]->info.height - 1) * surfaces[0]->info.bytesPerRow +
+					    (uint64_t)surfaces[0]->info.width * 4u);
+					if (surfaces[0]->drawn == 0) {
+						dpuSmmuClean(px, bytes);
+					}
+					uint64_t iova = dpuSmmuMap(px, bytes);
+					if (iova != 0 && (iova >> 32) == 0) {
+						directAddr = (uint32_t)iova;
+					}
+				}
+				if (directAddr != 0) {
+					directFlip = true;
+					directSurf = surfaces[0];
+				}
 			}
 		}
 	}
@@ -3250,7 +3510,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 				}
 				__asm__ volatile ("dsb sy" ::: "memory");
 				*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC_YSTRIDE0) = directSurf->info.bytesPerRow;
-				*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR) = directSurf->scanoutPhys + directSurf->info.offset;
+				*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR) = directAddr;
 				__asm__ volatile ("dsb sy" ::: "memory");
 				*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
 				__asm__ volatile ("dsb sy" ::: "memory");
@@ -3275,7 +3535,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 			}
 			__asm__ volatile ("dsb sy" ::: "memory");
 			*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC_YSTRIDE0) = directSurf->info.bytesPerRow;
-			*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR) = directSurf->scanoutPhys;
+			*(volatile uint32_t *)(fFlipMdp + fFlipSsppOff[0] + SSPP_SRC0_ADDR) = directAddr;
 			*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) = fFlipFlushBit;
 			if (switching) {
 				if (fDirectPrev != NULL) {

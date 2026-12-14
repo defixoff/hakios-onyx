@@ -601,6 +601,218 @@ struct gpu_surf_kept {
 #define GPU_SURF_CACHE_SECONDS  8
 static TUNABLE(uint32_t, gGPUSurfCache, "gpu_surf_cache", 1);
 
+/*
+ * Background GPU buffer pre-allocator ("spares", ported from ios-hyper BoardGPU.cpp):
+ * Pre-allocates, zeroes, cache-cleans, and SMMU-maps recently seen 1-32 MB buffer sizes on a
+ * background thread so first-time allocations (opening apps, Safari tabs, keyboard) never stall a 120 Hz frame.
+ */
+#define GPU_SPARE_SIZES         6u
+#define GPU_SPARE_EACH          2u
+#define GPU_SPARES              (GPU_SPARE_SIZES * GPU_SPARE_EACH)
+#define GPU_SPARE_FROM          (1ull << 20)
+#define GPU_SPARE_TO            (32ull << 20)
+#define GPU_SPARE_BYTES         (96ull << 20)
+#define GPU_SPARE_SECONDS       45u
+#define GPU_SPARE_RUN           64u             /* pages mapped per lock acquisition */
+static TUNABLE(uint32_t, gGPUSpare, "gpu_spare", 1);
+static TUNABLE(uint32_t, gGPUFairMs, "gpu_fair_ms", 8);
+
+struct gpu_spare_size {
+	uint64_t        size;
+	uint64_t        last;
+	uint32_t        asked;
+};
+struct gpu_spare {
+	IOBufferMemoryDescriptor * memory;
+	uint8_t *       kernel;
+	uint64_t        address;
+	uint64_t        size;
+	bool            making;
+};
+static struct gpu_spare_size gSpareSizes[GPU_SPARE_SIZES];
+static struct gpu_spare      gSpares[GPU_SPARES];
+static uint64_t              gSpareBytes;
+static uint32_t              gSpareMade, gSpareGiven, gSpareMissed;
+static bool                  gSpareThreadStarted;
+static volatile uint64_t     gGPUCompositorLastSubmit;
+static uint64_t              gGPUFairWaits;
+
+static void
+spareAskedLocked(uint64_t size, bool missed)
+{
+	if (gGPUSpare == 0 || size < GPU_SPARE_FROM || size > GPU_SPARE_TO) {
+		return;
+	}
+	struct gpu_spare_size * e = NULL, * least = NULL;
+	for (uint32_t i = 0; i < GPU_SPARE_SIZES && e == NULL; i++) {
+		struct gpu_spare_size * s = &gSpareSizes[i];
+		if (s->size == size) {
+			e = s;
+		} else if (least == NULL || (least->size != 0 && (s->size == 0 || s->last < least->last))) {
+			least = s;
+		}
+	}
+	if (e == NULL) {
+		if (!missed) {
+			return;
+		}
+		e = least;
+		e->size = size;
+		e->asked = 0;
+	}
+	e->last = mach_absolute_time();
+	if (missed) {
+		e->asked++;
+		gSpareMissed++;
+	}
+	IOLockWakeup(gGPULock, &gSpares, false);
+}
+
+static void
+spareDropLocked(struct gpu_spare * s)
+{
+	if (hakios_gpu_ready()) {
+		hakios_gpu_unmap(s->address, s->size);
+		hakios_gpu_address_free(s->address, s->size);
+	}
+	if (s->memory != NULL) {
+		s->memory->release();
+		s->memory = NULL;
+	}
+	s->kernel = NULL;
+	gSpareBytes -= s->size;
+	s->size = 0;
+}
+
+static void
+spareThread(__unused void * parameter, __unused wait_result_t result)
+{
+	IOLockLock(gGPULock);
+	for (;;) {
+		uint64_t now = mach_absolute_time(), old = 0, size = 0;
+		AbsoluteTime deadline;
+		struct gpu_spare * slot = NULL;
+
+		nanoseconds_to_absolutetime((uint64_t)GPU_SPARE_SECONDS * NSEC_PER_SEC, &old);
+		for (uint32_t i = 0; i < GPU_SPARE_SIZES; i++) {
+			if (gSpareSizes[i].size != 0 && now - gSpareSizes[i].last > old) {
+				bzero(&gSpareSizes[i], sizeof(gSpareSizes[i]));
+			}
+		}
+		for (uint32_t i = 0; i < GPU_SPARES; i++) {
+			if (gSpares[i].memory == NULL || gSpares[i].making) {
+				continue;
+			}
+			bool wanted = false;
+			for (uint32_t j = 0; j < GPU_SPARE_SIZES; j++) {
+				if (gSpareSizes[j].size == gSpares[i].size) {
+					wanted = true;
+					break;
+				}
+			}
+			if (!wanted) {
+				spareDropLocked(&gSpares[i]);
+			}
+		}
+		for (uint32_t j = 0; size == 0 && j < GPU_SPARE_SIZES && hakios_gpu_ready(); j++) {
+			struct gpu_spare_size * e = &gSpareSizes[j];
+			if (e->size == 0 || gSpareBytes + e->size > GPU_SPARE_BYTES) {
+				continue;
+			}
+			uint32_t have = 0;
+			for (uint32_t i = 0; i < GPU_SPARES; i++) {
+				if ((gSpares[i].memory != NULL || gSpares[i].making) && gSpares[i].size == e->size) {
+					have++;
+				}
+			}
+			uint32_t want = e->asked < GPU_SPARE_EACH ? e->asked : GPU_SPARE_EACH;
+			if (have < want) {
+				size = e->size;
+			}
+		}
+		for (uint32_t i = 0; size != 0 && slot == NULL && i < GPU_SPARES; i++) {
+			if (gSpares[i].memory == NULL && !gSpares[i].making) {
+				slot = &gSpares[i];
+			}
+		}
+		if (slot == NULL) {
+			clock_interval_to_deadline(30, NSEC_PER_SEC, &deadline);
+			(void) IOLockSleepDeadline(gGPULock, &gSpares, deadline, THREAD_UNINT);
+			continue;
+		}
+		slot->making = true;
+		slot->size = size;
+		gSpareBytes += size;
+		IOLockUnlock(gGPULock);
+
+		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(
+		    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
+		    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+		uint8_t * kernel = NULL;
+		if (memory != NULL) {
+			if (memory->prepare() != kIOReturnSuccess) {
+				memory->release();
+				memory = NULL;
+			} else {
+				kernel = (uint8_t *) memory->getBytesNoCopy();
+				if (kernel != NULL) {
+					if (gGPUCached) {
+						hakios_gpu_to_memory(kernel, size);
+					} else {
+						__asm__ volatile ("dsb sy" ::: "memory");
+					}
+				}
+			}
+		}
+		uint64_t address = 0;
+		bool mapped = (memory != NULL && kernel != NULL);
+
+		IOLockLock(gGPULock);
+		if (mapped && (!hakios_gpu_ready() || (address = hakios_gpu_address(size)) == 0)) {
+			mapped = false;
+		}
+		uint32_t pagesInChunk = 0;
+		for (uint64_t offset = 0; mapped && offset < size; ) {
+			IOByteCount got = 0;
+			addr64_t phys = memory->getPhysicalSegment(offset, &got, kIOMemoryMapperNone);
+			uint64_t run = got > 0 ? MIN((uint64_t) got, size - offset) : PAGE_SIZE;
+			run &= ~((uint64_t) PAGE_SIZE - 1);
+			if (run == 0) run = PAGE_SIZE;
+			mapped = (phys != 0) && hakios_gpu_map_range(address + offset, phys, run, false, false);
+			offset += run;
+			pagesInChunk += (uint32_t)(run >> 12);
+			if (mapped && pagesInChunk >= GPU_SPARE_RUN && offset < size) {
+				hakios_gpu_mapped();
+				pagesInChunk = 0;
+				IOLockUnlock(gGPULock);
+				IOLockLock(gGPULock);
+				mapped = hakios_gpu_ready();
+			}
+		}
+		if (mapped) {
+			hakios_gpu_mapped();
+			slot->memory = memory;
+			slot->kernel = kernel;
+			slot->address = address;
+			slot->making = false;
+			gSpareMade++;
+		} else {
+			if (address != 0 && hakios_gpu_ready()) {
+				hakios_gpu_unmap(address, size);
+				hakios_gpu_address_free(address, size);
+			}
+			if (memory != NULL) {
+				memory->release();
+			}
+			slot->size = 0;
+			slot->making = false;
+			gSpareBytes -= size;
+			clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
+			(void) IOLockSleepDeadline(gGPULock, &gSpareMade, deadline, THREAD_UNINT);
+		}
+	}
+}
+
 class HakiosGPUUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(HakiosGPUUserClient);
@@ -717,6 +929,13 @@ HakiosGPUUserClient::start(IOService * provider)
 			}
 			gZeroCall = thread_call_allocate(&HakiosGPUUserClient::zeroKeptFired, NULL);
 			gZeroScheduled = false;
+		}
+	}
+	if (gGPUSpare != 0 && !gSpareThreadStarted) {
+		thread_t sth = THREAD_NULL;
+		if (kernel_thread_start(spareThread, NULL, &sth) == KERN_SUCCESS) {
+			gSpareThreadStarted = true;
+			thread_deallocate(sth);
 		}
 	}
 	gGPUActiveClients++;
@@ -1348,6 +1567,40 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		}
 	}
 	struct gpu_kept * found = exact != NULL ? exact : bestFit;
+	if (found == NULL && gGPUSpare != 0 && (request->flags & (MSM_BO_GPU_READONLY | MSM_BO_SCANOUT_UNCACHED)) == 0 &&
+	    size >= GPU_SPARE_FROM && size <= GPU_SPARE_TO) {
+		for (uint32_t i = 0; i < GPU_SPARES; i++) {
+			if (gSpares[i].memory != NULL && !gSpares[i].making && gSpares[i].size == size) {
+				for (uint32_t n = 0; n < GPU_BUFFERS; n++) {
+					uint32_t h = (fNextBuffer + n) % GPU_BUFFERS;
+					if (fBuffers[h].memory == NULL) {
+						b = &fBuffers[h];
+						bzero(b, sizeof(*b));
+						b->memory = gSpares[i].memory;
+						b->kernel = gSpares[i].kernel;
+						b->address = gSpares[i].address;
+						b->size = gSpares[i].size;
+						b->flags = request->flags;
+						b->createdFence = fLastFence;
+						fNextBuffer = h + 1;
+						fBufferCount++;
+						fBufferBytes += b->size;
+						request->handle = h + 1;
+						gSpares[i].memory = NULL;
+						gSpares[i].kernel = NULL;
+						gSpareBytes -= gSpares[i].size;
+						gSpares[i].size = 0;
+						gSpareGiven++;
+						spareAskedLocked(size, false);
+						IOLockUnlock(gGPULock);
+						return kIOReturnSuccess;
+					}
+				}
+				break;
+			}
+		}
+		spareAskedLocked(size, true);
+	}
 	if (found == NULL) {
 		if (!sawAny) gGPUStat.kept_miss_empty++;
 		else if (sawFlagMismatch) gGPUStat.kept_miss_flags++;
@@ -1812,7 +2065,18 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	}
 	/* Prevent GPU from overwriting the live direct-scanout surface while DPU is still scanning it. */
 	if (fHasScanoutSurface) {
+		__atomic_store_n(&gGPUCompositorLastSubmit, mach_absolute_time(), __ATOMIC_RELAXED);
 		MiniFBWaitDirectFlipDone();
+	} else if (gGPUFairMs != 0 && fLastFence != 0 && !hakios_gpu_done(fLastFence)) {
+		uint64_t compLast = __atomic_load_n(&gGPUCompositorLastSubmit, __ATOMIC_RELAXED);
+		uint64_t compWindow = 0;
+		nanoseconds_to_absolutetime(25ULL * NSEC_PER_MSEC, &compWindow);
+		if (compLast != 0 && mach_absolute_time() - compLast < compWindow) {
+			IOLockLock(gGPULock);
+			(void) gpuWait(fLastFence, MIN(gGPUFairMs, 50u));
+			gGPUFairWaits++;
+			IOLockUnlock(gGPULock);
+		}
 	}
 	IOLockLock(fSubmitLock);
 	cmds = fSubmitCmds;

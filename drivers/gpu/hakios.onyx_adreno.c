@@ -1905,6 +1905,26 @@ static volatile bool gmu_idle_armed = false;
 static thread_call_t gmu_idle_call = NULL;
 static uint64_t gmu_idle_entries = 0;
 
+/* Load + frame-budget dynamic GPU governor (ported from ios-hyper adreno_gen8.c gov_thread).
+ * Keeps GPU cool on light UI frames (644-873 MHz) and instantly boosts to OPP 11 (1150 MHz)
+ * whenever load >= 85% or a single submission exceeds gpu_frame_us (4500 us for 120 Hz) or on touch.
+ * Preserves SM8735 0-hang invariant: HFI OPP votes are only sent when GX ring is idle. */
+#define GOV_LOOK_MS             50u
+#define GOV_LOAD                65u
+#define GOV_JUMP                85u
+#define GOV_DOWN_LOOKS          3u
+#define GOV_LEAST               4u      /* 644 MHz active floor */
+#define GOV_WAKE                8u      /* 937 MHz wake from idle */
+#define GOV_SAY_MS              30000u
+
+static uint32_t gmu_gov_on = 1;
+static uint32_t gmu_gov_frame_us = 4500;
+static volatile uint32_t gmu_gov_opp = GMU_OPP_MAX;
+static volatile uint64_t gmu_gov_busy_ticks = 0;
+static volatile uint64_t gmu_gov_longest_ticks = 0;
+static volatile uint32_t gmu_gov_submits = 0;
+static bool gmu_gov_started = false;
+
 static bool
 hfi_send_quiet(uint32_t id, uint32_t *message, uint32_t words)
 {
@@ -1956,7 +1976,15 @@ gmu_active_opp(void)
 {
 	uint32_t target = gmu_target_opp;
 	uint32_t cap = __atomic_load_n(&gmu_thermal_cap_opp, __ATOMIC_ACQUIRE);
-	return target < cap ? target : cap;
+	uint32_t top = target < cap ? target : cap;
+	if (gmu_gov_on) {
+		uint32_t gov = __atomic_load_n(&gmu_gov_opp, __ATOMIC_ACQUIRE);
+		if (gov < 1u) gov = 1u;
+		if (gov < top) {
+			return gov;
+		}
+	}
+	return top;
 }
 
 extern bool hakios_gpu_done(uint32_t fence);
@@ -1999,6 +2027,7 @@ gmu_note_submit(void)
 {
 	uint64_t now = mach_absolute_time();
 	__atomic_store_n(&gmu_last_submit_at, now, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&gmu_gov_submits, 1u, __ATOMIC_RELAXED);
 	bool need_wake = __atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE);
 	bool need_opp = __atomic_load_n(&gmu_opp_dirty, __ATOMIC_ACQUIRE);
 	bool need_arm = (gmu_idle_opp != 0 && !__atomic_load_n(&gmu_idle_armed, __ATOMIC_RELAXED));
@@ -2082,6 +2111,15 @@ hakios_adreno_touch_boost(void)
 	uint64_t hold = 0;
 	nanoseconds_to_absolutetime(400ULL * NSEC_PER_MSEC, &hold);
 	__atomic_store_n(&gmu_boost_until, now + hold, __ATOMIC_RELEASE);
+	if (gmu_gov_on) {
+		uint32_t cap = __atomic_load_n(&gmu_thermal_cap_opp, __ATOMIC_ACQUIRE);
+		uint32_t top = gmu_target_opp < cap ? gmu_target_opp : cap;
+		if (__atomic_load_n(&gmu_gov_opp, __ATOMIC_ACQUIRE) < top) {
+			__atomic_store_n(&gmu_gov_opp, top, __ATOMIC_RELEASE);
+			__atomic_store_n(&gmu_opp_dirty_since, now, __ATOMIC_RELEASE);
+			__atomic_store_n(&gmu_opp_dirty, true, __ATOMIC_RELEASE);
+		}
+	}
 	if (!__atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE)) {
 		return;
 	}
@@ -2098,6 +2136,142 @@ hakios_adreno_touch_boost(void)
 		}
 	}
 	lck_mtx_unlock(&gmu_dvfs_lock);
+}
+
+static void
+gmu_gov_apply(uint32_t want)
+{
+	uint32_t prev = __atomic_load_n(&gmu_gov_opp, __ATOMIC_ACQUIRE);
+	if (want == prev) {
+		return;
+	}
+	__atomic_store_n(&gmu_gov_opp, want, __ATOMIC_RELEASE);
+	lck_mtx_lock(&gmu_dvfs_lock);
+	if (core_is_on && gmu_talks && !__atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE)) {
+		uint32_t target = gmu_active_opp();
+		if (target != gmu_cur_opp) {
+			if (hakios_gpu_done(hakios_gpu_last())) {
+				gmu_vote_opp_locked(target);
+				__atomic_store_n(&gmu_opp_dirty, false, __ATOMIC_RELEASE);
+			} else {
+				/* Defer HFI OPP vote to next GX-idle submit/idle boundary (0-hang invariant). */
+				__atomic_store_n(&gmu_opp_dirty_since, mach_absolute_time(), __ATOMIC_RELEASE);
+				__atomic_store_n(&gmu_opp_dirty, true, __ATOMIC_RELEASE);
+			}
+		}
+	}
+	lck_mtx_unlock(&gmu_dvfs_lock);
+}
+
+static void
+gmu_gov_thread(__unused void * param, __unused wait_result_t result)
+{
+	uint64_t then = mach_absolute_time(), said = then;
+	uint64_t prev_busy = __atomic_load_n(&gmu_gov_busy_ticks, __ATOMIC_RELAXED);
+	uint32_t prev_submits = __atomic_load_n(&gmu_gov_submits, __ATOMIC_RELAXED);
+	uint32_t down = 0, down_most = 0, votes = 0, frame_raised = 0;
+	uint64_t worked_us = 0;
+	uint32_t ms_at[GMU_OPP_MAX + 1] = { 0 };
+
+	for (;;) {
+		delay_for_interval(GOV_LOOK_MS, NSEC_PER_MSEC);
+		if (!core_is_on || !gmu_talks) {
+			continue;
+		}
+		uint64_t now = mach_absolute_time(), ns = 0;
+		absolutetime_to_nanoseconds(now - then, &ns);
+		then = now;
+		uint64_t us = ns / 1000u;
+		uint32_t cur = gmu_cur_opp;
+		if (cur <= GMU_OPP_MAX) {
+			ms_at[cur] += (uint32_t)(us / 1000u);
+		}
+		uint64_t busy_now = __atomic_load_n(&gmu_gov_busy_ticks, __ATOMIC_RELAXED);
+		uint64_t took_ticks = busy_now - prev_busy;
+		prev_busy = busy_now;
+		uint64_t took_us = took_ticks * 10u / 192u;
+		worked_us += took_us;
+		uint64_t longest_ticks = __atomic_exchange_n(&gmu_gov_longest_ticks, 0ULL, __ATOMIC_RELAXED);
+		uint64_t longest_us = longest_ticks * 10u / 192u;
+		uint32_t submits_now = __atomic_load_n(&gmu_gov_submits, __ATOMIC_RELAXED);
+		uint32_t cap = __atomic_load_n(&gmu_thermal_cap_opp, __ATOMIC_ACQUIRE);
+		uint32_t top = gmu_target_opp < cap ? gmu_target_opp : cap;
+		uint32_t least = top < GOV_LEAST ? top : GOV_LEAST;
+		uint32_t boost_until = (now < __atomic_load_n(&gmu_boost_until, __ATOMIC_ACQUIRE)) ? 1u : 0u;
+
+		if (__atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE)) {
+			/* While idle, pre-arm wake OPP so first submit wakes fast. */
+			__atomic_store_n(&gmu_gov_opp, top < GOV_WAKE ? top : GOV_WAKE, __ATOMIC_RELEASE);
+			down = down_most = 0;
+		} else if (boost_until) {
+			down = down_most = 0;
+			if (__atomic_load_n(&gmu_gov_opp, __ATOMIC_ACQUIRE) != top) {
+				gmu_gov_apply(top);
+				votes++;
+			}
+		} else if (submits_now == prev_submits && took_us == 0) {
+			if (!hakios_gpu_done(hakios_gpu_last())) {
+				down = down_most = 0;
+				if (__atomic_load_n(&gmu_gov_opp, __ATOMIC_ACQUIRE) != top) {
+					gmu_gov_apply(top);
+					votes++;
+				}
+			}
+		} else {
+			uint32_t cur_mhz = (cur >= 1u && cur <= GMU_OPP_MAX) ? (gmu_opp_khz[cur] / 1000u) : 644u;
+			uint32_t load = (us != 0) ? (uint32_t)((took_us * 100u) / us) : 0u;
+			if (load > 100u) load = 100u;
+			uint32_t need = (uint32_t)(((uint64_t)cur_mhz * load) / GOV_LOAD);
+			if (gmu_gov_frame_us != 0 && longest_us > gmu_gov_frame_us) {
+				uint32_t fneed = (uint32_t)(((uint64_t)cur_mhz * longest_us) / gmu_gov_frame_us);
+				if (fneed > need) {
+					need = fneed;
+					frame_raised++;
+				}
+			}
+			uint32_t want = least;
+			while (want < top && (gmu_opp_khz[want] / 1000u) < need) {
+				want++;
+			}
+			if (load >= GOV_JUMP) {
+				want = top;
+			}
+			uint32_t at = __atomic_load_n(&gmu_gov_opp, __ATOMIC_ACQUIRE);
+			if (want >= at || at > top) {
+				down = down_most = 0;
+			} else {
+				if (want > down_most) down_most = want;
+				if (++down < GOV_DOWN_LOOKS) {
+					want = at;
+				} else {
+					want = down_most;
+					down = down_most = 0;
+				}
+			}
+			if (want != at) {
+				gmu_gov_apply(want);
+				votes++;
+			}
+		}
+		prev_submits = submits_now;
+		absolutetime_to_nanoseconds(now - said, &ns);
+		if (ns >= (uint64_t)GOV_SAY_MS * NSEC_PER_MSEC) {
+			char line[160] = "";
+			size_t n = 0;
+			for (uint32_t i = 1u; i <= GMU_OPP_MAX && n + 16 < sizeof(line); i++) {
+				if (ms_at[i] != 0) {
+					n += (size_t)snprintf(line + n, sizeof(line) - n, " %u:%u", gmu_opp_khz[i] / 1000u, ms_at[i]);
+				}
+			}
+			printf("adreno: gov: %llus worked %llums votes=%u frame_up=%u(%uus) cap=OPP%u MHz:ms%s\n",
+			    ns / NSEC_PER_SEC, worked_us / 1000u, votes, frame_raised, gmu_gov_frame_us, cap, line);
+			bzero(ms_at, sizeof(ms_at));
+			worked_us = 0;
+			votes = 0;
+			frame_raised = 0;
+			said = now;
+		}
+	}
 }
 
 static bool
@@ -2217,8 +2391,22 @@ step_core_power(void)
 		if (PE_parse_boot_argn("gpu_idle_ms", &v, sizeof(v)) && v >= 10 && v <= 5000) {
 			gmu_idle_ms = v;
 		}
+		if (PE_parse_boot_argn("gpu_gov", &v, sizeof(v))) {
+			gmu_gov_on = v != 0 ? 1u : 0u;
+		}
+		if (PE_parse_boot_argn("gpu_frame_us", &v, sizeof(v)) && v <= 50000u) {
+			gmu_gov_frame_us = v;
+		}
+		gmu_gov_opp = vote[2];
 		if (gmu_idle_call == NULL) {
 			gmu_idle_call = thread_call_allocate(gmu_idle_tick, NULL);
+		}
+		if (gmu_gov_on && !gmu_gov_started) {
+			thread_t gth = THREAD_NULL;
+			if (kernel_thread_start(gmu_gov_thread, NULL, &gth) == KERN_SUCCESS) {
+				gmu_gov_started = true;
+				thread_deallocate(gth);
+			}
 		}
 	}
 	printf("adreno: %u: voting perf index %u (%u kHz, gfx.lvl %u, idle_opp=%u/%ums)\n",
@@ -3193,6 +3381,10 @@ gpu_times(void)
 			gpu_timed_by[by]++;
 			gpu_ticks += ticks;
 			gpu_timed_count++;
+			__atomic_add_fetch(&gmu_gov_busy_ticks, ticks, __ATOMIC_RELAXED);
+			if (ticks > __atomic_load_n(&gmu_gov_longest_ticks, __ATOMIC_RELAXED)) {
+				__atomic_store_n(&gmu_gov_longest_ticks, ticks, __ATOMIC_RELAXED);
+			}
 		}
 	}
 }
