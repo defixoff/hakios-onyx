@@ -914,6 +914,12 @@ input_thread(__unused void *arg)
 	int device;
 
 	pthread_setname_np("redwood input");
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+	{
+		thread_precedence_policy_data_t pol = { .importance = 63 };
+		thread_policy_set(mach_thread_self(), THREAD_PRECEDENCE_POLICY,
+		    (thread_policy_t)&pol, THREAD_PRECEDENCE_POLICY_COUNT);
+	}
 	{
 		char arguments[1024] = "";
 		size_t size = sizeof(arguments) - 1;
@@ -948,7 +954,7 @@ input_thread(__unused void *arg)
 			say("hakios: input: no HID client of type %d\n", types[i]);
 			continue;
 		}
-		IOHIDEventSystemClientScheduleWithDispatchQueue(client, dispatch_queue_create("redwood.input", NULL));
+		IOHIDEventSystemClientScheduleWithDispatchQueue(client, dispatch_queue_create("redwood.input", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)));
 		screen = make_service(client, "HakiOS touch screen", HID_PAGE_DIGITIZER, HID_USAGE_TOUCH_SCREEN, true);
 		if (screen == NULL) {
 			say("hakios: input: a HID client of type %d may not create services\n", types[i]);

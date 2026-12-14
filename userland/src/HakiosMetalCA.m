@@ -5832,9 +5832,13 @@ hm_shadow_targets(MTLRenderPassDescriptor *d, id<MTLCommandBuffer> cb)
 {
 	for (NSUInteger i = 0; i < 8; i++) {
 		id t = [[[d colorAttachments] objectAtIndexedSubscript:i] texture];
+		id r = [[[d colorAttachments] objectAtIndexedSubscript:i] resolveTexture];
 
 		if (t != nil) {
 			[(HakiosMetalCommandBuffer *)cb hakiosTrackTargetSurface:t];
+		}
+		if (r != nil) {
+			[(HakiosMetalCommandBuffer *)cb hakiosTrackTargetSurface:r];
 		}
 		if (t != nil && [t isKindOfClass:[HakiosMetalTexture class]] && [(HakiosMetalTexture *)t hakiosIsTurned]) {
 			[(HakiosMetalCommandBuffer *)cb hakiosTurnAtCommit:t];
@@ -7047,6 +7051,10 @@ hm_blit_texture(hakios_metal_cb *cb, id object, const char *what)
 	hakios_metal_cb *cb = [_commandBuffer hakiosCommandBuffer];
 	hakios_metal_texture *t = hm_blit_texture(cb, texture, "texture");
 
+	if (t != NULL) {
+		[_commandBuffer hakiosTrackTargetSurface:texture];
+	}
+
 	if (t != NULL && hakios_metal_cb_generate_mipmaps(cb, t) != 0) {
 		hm_print("refused: generateMipmaps of a %lux%lu texture of %lu levels: %s\n", (unsigned long)[texture width],
 			 (unsigned long)[texture height], (unsigned long)[texture mipmapLevelCount], hakios_metal_error());
@@ -7121,6 +7129,7 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	if (to == NULL) {
 		return;
 	}
+	[_commandBuffer hakiosTrackTargetSurface:destinationTexture];
 	/* a layer of an array or cube, or planes of a 3D texture: the processor copies them out of the buffer's shared memory
 	 * when the copy is encoded, as for block formats below -- the 2D copy writes one 2D image, and Resident Evil 4 fills
 	 * its 64-layer and 3D tables so */
@@ -7447,6 +7456,9 @@ hm_rows_texture(HakiosMetalBlitCommandEncoder *self, hakios_metal_cb *cb, hakios
 	[texture retain];
 	[_textures[index] release];
 	_textures[index] = texture;
+	if (texture != nil) {
+		[_commandBuffer hakiosTrackTargetSurface:texture];
+	}
 	/* a surface read through a copy: the copy as the surface is now, and what a kernel writes back into the surface
 	 * once the command buffer is done */
 	[(HakiosMetalTexture *)texture hakiosRefreshShadow];

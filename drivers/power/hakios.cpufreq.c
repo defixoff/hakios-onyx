@@ -12,6 +12,9 @@
  * Register layout: Linux drivers/cpufreq/qcom-cpufreq-hw.c ("epss" variant).
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
+#include <kern/thread_call.h>
+extern bool hakios_adreno_is_idle(void) __attribute__((weak));
 #include <kern/thread.h>
 #include <os/atomic_private.h>
 #include <libkern/libkern.h>
@@ -199,13 +202,14 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 	}
 	uint32_t dstate_pre = *(volatile uint32_t *)(base + EPSS_DOMAIN_STATE);
 	uint32_t cur_mhz_pre = ((dstate_pre & 0xffu) * XO_KHZ) / 1000u;
-	if (dry_run || (was >= top && cur_mhz_pre + 50u >= top_khz / 1000u)) {
+	bool lowering = (was > top);
+	if (dry_run || (was == top && cur_mhz_pre + 50u >= top_khz / 1000u && cur_mhz_pre <= top_khz / 1000u + 50u)) {
 		tell("cpufreq: group %u (%u of our cores, max=%u): row %u (%u MHz) target %u (%u MHz) [%s], dstate=%#x (%u MHz)\n",
 		    domain, cores, domain_max_cores, was, was_khz / 1000, top, top_khz / 1000,
-		    dry_run ? "dry-run" : (was == top ? "unchanged" : "kept-higher"), dstate_pre, cur_mhz_pre);
+		    dry_run ? "dry-run" : "unchanged", dstate_pre, cur_mhz_pre);
 		return;
 	}
-	/* Force EPSS write even when PERF_STATE == top if live dstate PLL is below target (e.g. X4 stuck at 2956 MHz). */
+	/* Force EPSS write even when PERF_STATE == top if live dstate PLL is off target. */
 	if (was == top && top > 0) {
 		*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top - 1;
 		delay_for_interval(1, NSEC_PER_MSEC);
@@ -216,7 +220,7 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 		delay_for_interval(1, NSEC_PER_MSEC);
 		dstate = *(volatile uint32_t *)(base + EPSS_DOMAIN_STATE);
 		cur_mhz = ((dstate & 0xffu) * XO_KHZ) / 1000u;
-		if (cur_mhz + 50u >= top_khz / 1000u) {
+		if (lowering ? (cur_mhz <= top_khz / 1000u + 50u) : (cur_mhz + 50u >= top_khz / 1000u)) {
 			break;
 		}
 	}
@@ -247,7 +251,7 @@ hakios_cpufreq_set_thermal_cap(int zone)
 		return;
 	}
 	epss_thermal_zone = zone;
-	epss_cap_pct = (zone == 0) ? 100 : (zone == 1) ? 80 : 60;
+	epss_cap_pct = (zone == 0) ? 100 : (zone == 1) ? 85 : 75;
 	/* Never throttle domain 0 (Silver / CPU0 Wi-Fi). On SM8735: 1,3 = Gold A720, 2 = Prime X4. */
 	for (uint32_t d = 1; d < 4; d++) {
 		if (epss_saved_base[d] == 0) {
@@ -257,7 +261,7 @@ hakios_cpufreq_set_thermal_cap(int zone)
 		if (zone == 1 && d == 2) {
 			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], 2400000u);
 		} else if (zone >= 2) {
-			uint32_t cap_khz = (d == 2) ? 1800000u : 2300000u;
+			uint32_t cap_khz = (d == 2) ? 2100000u : 2500000u;
 			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], cap_khz);
 		}
 		*(volatile uint32_t *)(epss_saved_base[d] + EPSS_PERF_STATE) = target;
@@ -640,7 +644,16 @@ ddr_slots(void)
 
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv, ddr_tcs;
+static uint32_t ddr_active_vote = 0x3fff;
+static uint32_t ddr_idle_vote = 4096;
+static uint32_t ddr_idle_enabled = 1;
 static bool ddr_voted;
+static volatile bool ddr_in_idle;
+static volatile uint64_t ddr_boost_until;
+static LCK_GRP_DECLARE(ddr_lck_grp, "hakios-ddr");
+static LCK_MTX_DECLARE(ddr_lock, &ddr_lck_grp);
+static thread_call_t ddr_idle_call;
+static thread_call_t ddr_wake_call;
 
 static uint32_t
 cmd_db_address(const char *name)
@@ -724,6 +737,46 @@ ddr_vote(uint32_t vote)
 }
 
 static void
+ddr_idle_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	if (!ddr_voted || ddr_idle_enabled == 0) {
+		return;
+	}
+	uint64_t now = mach_absolute_time();
+	uint64_t until = __atomic_load_n(&ddr_boost_until, __ATOMIC_ACQUIRE);
+	bool gpu_idle = (hakios_adreno_is_idle != NULL) ? hakios_adreno_is_idle() : false;
+	lck_mtx_lock(&ddr_lock);
+	if (ddr_voted && now >= until && gpu_idle) {
+		if (!__atomic_load_n(&ddr_in_idle, __ATOMIC_ACQUIRE)) {
+			if (ddr_vote(ddr_idle_vote)) {
+				__atomic_store_n(&ddr_in_idle, true, __ATOMIC_RELEASE);
+			}
+		}
+	}
+	lck_mtx_unlock(&ddr_lock);
+	if (ddr_voted && ddr_idle_call != NULL) {
+		uint64_t deadline;
+		clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
+		thread_call_enter_delayed(ddr_idle_call, deadline);
+	}
+}
+
+static void
+ddr_wake_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	if (!ddr_voted) {
+		return;
+	}
+	lck_mtx_lock(&ddr_lock);
+	if (ddr_voted && __atomic_load_n(&ddr_in_idle, __ATOMIC_ACQUIRE)) {
+		if (ddr_vote(ddr_active_vote)) {
+			__atomic_store_n(&ddr_in_idle, false, __ATOMIC_RELEASE);
+		}
+	}
+	lck_mtx_unlock(&ddr_lock);
+}
+
+static void
 ddr_raise(void)
 {
 	uint32_t vote = 0x3fff;
@@ -749,8 +802,40 @@ ddr_raise(void)
 			ddr_voted = ddr_vote(vote);
 		}
 	}
-	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x) [RSC v%u TCS %u]%s\n", vote, ddr_mc0, ddr_sh0,
-	    ddr_rsc_v3 ? 3u : 2u, ddr_tcs, ddr_voted ? "" : ": FAILED");
+	ddr_active_vote = vote;
+	PE_parse_boot_argn("ddr_idle", &ddr_idle_enabled, sizeof(ddr_idle_enabled));
+	PE_parse_boot_argn("ddr_idle_vote", &ddr_idle_vote, sizeof(ddr_idle_vote));
+	if (ddr_idle_vote > ddr_active_vote) ddr_idle_vote = ddr_active_vote;
+	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x) [RSC v%u TCS %u, idle=%u/%u]%s\n", vote, ddr_mc0, ddr_sh0,
+	    ddr_rsc_v3 ? 3u : 2u, ddr_tcs, ddr_idle_enabled, ddr_idle_vote, ddr_voted ? "" : ": FAILED");
+	if (ddr_voted && ddr_idle_enabled != 0 && ddr_idle_vote < ddr_active_vote) {
+		if (ddr_idle_call == NULL) {
+			ddr_idle_call = thread_call_allocate(ddr_idle_tick, NULL);
+		}
+		if (ddr_wake_call == NULL) {
+			ddr_wake_call = thread_call_allocate(ddr_wake_tick, NULL);
+		}
+		if (ddr_idle_call != NULL) {
+			uint64_t deadline;
+			clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+			thread_call_enter_delayed(ddr_idle_call, deadline);
+		}
+	}
+}
+
+void
+hakios_cpufreq_touch_boost(void)
+{
+	if (!ddr_voted || ddr_idle_enabled == 0) {
+		return;
+	}
+	uint64_t now = mach_absolute_time();
+	uint64_t hold = 0;
+	nanoseconds_to_absolutetime(450ULL * NSEC_PER_MSEC, &hold);
+	__atomic_store_n(&ddr_boost_until, now + hold, __ATOMIC_RELEASE);
+	if (__atomic_load_n(&ddr_in_idle, __ATOMIC_ACQUIRE) && ddr_wake_call != NULL) {
+		thread_call_enter(ddr_wake_call);
+	}
 }
 
 /* On the way back to the loader (osfmk/arm64/loader_return.c: loader_return(), whatever the reason; the other processors are stopped) */

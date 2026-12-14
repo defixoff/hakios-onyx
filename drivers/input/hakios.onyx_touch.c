@@ -1819,7 +1819,7 @@ static int32_t onyx_thp_max_v;
 
 static bool
 onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *seq_init,
-    uint32_t *touches_seen)
+    uint32_t *touches_seen, uint64_t sample_ts)
 {
 	uint16_t seq, crc, crc_inv;
 	uint32_t magic, sum16 = 0;
@@ -2018,7 +2018,7 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 					printf("onyx-touch: thp MOVE id=%u cell=(%u,%u) val=%d norm=(%u,%u)\n",
 					    id, peak_x[bi], peak_y[bi], peak_val[bi], fx, fy);
 				}
-				hakios_touch_post(HAKIOS_TOUCH_MOVE, id, fx, fy);
+				hakios_touch_post_at(HAKIOS_TOUCH_MOVE, id, fx, fy, sample_ts);
 				onyx_contact[id].x = fx;
 				onyx_contact[id].y = fy;
 			}
@@ -2044,7 +2044,7 @@ onyx_thp_process(const uint8_t *buf, int32_t thresh, uint16_t *last_seq, bool *s
 					    id, peak_x[i], peak_y[i], peak_val[i], new_x[i], new_y[i]);
 				}
 				(*touches_seen)++;
-				hakios_touch_post(HAKIOS_TOUCH_DOWN, id, new_x[i], new_y[i]);
+				hakios_touch_post_at(HAKIOS_TOUCH_DOWN, id, new_x[i], new_y[i], sample_ts);
 				break;
 			}
 		}
@@ -2102,7 +2102,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 	if (onyx_max_x < 2) onyx_max_x = 1280;
 	if (onyx_max_y < 2) onyx_max_y = 2772;
 	PE_parse_boot_argn("touch_dump", &onyx_touch_dump, sizeof(onyx_touch_dump));
-	int touch_cpu = -1;
+	int touch_cpu = (real_ncpus >= 4) ? 3 : -1;
 	PE_parse_boot_argn("touch_cpu", &touch_cpu, sizeof(touch_cpu));
 	if (touch_cpu >= 0 && (unsigned)touch_cpu < real_ncpus && processor_array[touch_cpu] != NULL) {
 		thread_bind(processor_array[touch_cpu]);
@@ -2112,11 +2112,14 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 	    poll_us, thresh, onyx_posted_active ? 1u : 0u);
 	uint8_t thp_hdr[18];
 	uint64_t active_until = 0;
+	uint64_t last_new_seq_us = 0;
+	uint32_t frame_period_us = 8333;
 	uint64_t spi_full_us_sum = 0;
 	uint32_t spi_full_cnt = 0;
 	uint32_t coord_silent_while_thp = 0;
 	onyx_nvt_invalidate_page_cache();
 	for (;;) {
+		uint64_t sample_ts = mach_absolute_time();
 		uint64_t looked = onyx_micros_now();
 		/* GPIO78 is shared with MDP TE/vsync: read-only hint, never rely on edge alone. */
 		bool asserted = !onyx_gpio_get(ONYX_PIN_IRQ);
@@ -2196,7 +2199,14 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 				spi_full_cnt++;
 			}
 			if (got_thp &&
-			    onyx_thp_process(thp_pkt + 1, thresh, &last_seq, &seq_init, &touches)) {
+			    onyx_thp_process(thp_pkt + 1, thresh, &last_seq, &seq_init, &touches, sample_ts)) {
+				if (last_new_seq_us != 0 && looked > last_new_seq_us) {
+					uint64_t dt = looked - last_new_seq_us;
+					if (dt >= 3500 && dt <= 18000) {
+						frame_period_us = (uint32_t)((frame_period_us * 3u + (uint32_t)dt) / 4u);
+					}
+				}
+				last_new_seq_us = looked;
 				reads++;
 				if (!thp_announced) {
 					thp_announced = true;
@@ -2248,13 +2258,25 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 				active_until = now_us + 250000ULL;
 			}
 			bool hot = any_down || (now_us < active_until);
-			uint32_t target_us = hot ? (poll_us > 1000u ? 1000u : poll_us) : poll_us;
-			if (skip_full) {
-				/* Header-only skip took ~20-40 us; short backoff catches next NT38771 frame with <=0.3 ms phase jitter. */
-				target_us = hot ? 300u : (target_us > 2000u ? 2000u : target_us);
+			uint32_t sleep_us;
+			if (hot) {
+				if (!skip_full && last_new_seq_us != 0 && frame_period_us >= 3500) {
+					/* Phase-lock to NT38771 frame cadence: wake ~600 us before next seq to cut wasted same_seq polls. */
+					uint64_t next_due = last_new_seq_us + (frame_period_us > 600u ? frame_period_us - 600u : 200u);
+					sleep_us = (next_due > now_us) ? (uint32_t)(next_due - now_us) : 150u;
+					if (sleep_us > 3500u) sleep_us = 3500u;
+				} else if (skip_full) {
+					sleep_us = 500u;
+				} else {
+					uint64_t elapsed = now_us - looked;
+					sleep_us = elapsed < 1000u ? (uint32_t)(1000u - elapsed) : 150u;
+				}
+			} else {
+				/* Idle (no finger > 250 ms): 7 ms cadence (~140 Hz) catches touch-down within 1 frame while slashing idle SPI/CPU burn. */
+				uint32_t idle_target = poll_us > 7000u ? poll_us : 7000u;
+				uint64_t elapsed = now_us - looked;
+				sleep_us = elapsed < idle_target ? (uint32_t)(idle_target - elapsed) : 500u;
 			}
-			uint64_t elapsed = now_us - looked;
-			uint32_t sleep_us = elapsed < target_us ? (uint32_t)(target_us - elapsed) : (hot ? 50u : 250u);
 
 			delay_for_interval(sleep_us, NSEC_PER_USEC);
 		}

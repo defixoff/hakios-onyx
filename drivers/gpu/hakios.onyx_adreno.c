@@ -1896,7 +1896,8 @@ static LCK_MTX_DECLARE(gmu_dvfs_lock, &gmu_dvfs_grp);
 static uint32_t gmu_target_opp = 5;
 static uint32_t gmu_thermal_cap_opp = GMU_OPP_MAX;
 static uint32_t gmu_cur_opp = 5;
-static uint32_t gmu_idle_opp = 2;       /* 362 MHz when idle > gpu_idle_ms (0 = disabled) */
+static uint32_t gmu_idle_opp = 1;       /* 264 MHz when idle > gpu_idle_ms (0 = disabled) */
+static volatile uint64_t gmu_boost_until = 0;
 static uint32_t gmu_idle_ms = 200;
 static volatile bool gmu_in_idle = false;
 static volatile uint64_t gmu_last_submit_at = 0;
@@ -1959,6 +1960,7 @@ gmu_active_opp(void)
 }
 
 extern bool hakios_gpu_done(uint32_t fence);
+extern void hakios_cpufreq_touch_boost(void) __attribute__((weak));
 extern uint32_t hakios_gpu_last(void);
 static bool gmu_opp_dirty;
 static uint64_t gmu_opp_dirty_since;
@@ -1976,7 +1978,8 @@ gmu_idle_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 	uint64_t last = __atomic_load_n(&gmu_last_submit_at, __ATOMIC_ACQUIRE);
 	uint64_t idle_ticks = 0;
 	nanoseconds_to_absolutetime((uint64_t)gmu_idle_ms * NSEC_PER_MSEC, &idle_ticks);
-	if (last != 0 && now >= last && (now - last) >= idle_ticks && hakios_gpu_done(hakios_gpu_last())) {
+	uint64_t boost_until = __atomic_load_n(&gmu_boost_until, __ATOMIC_ACQUIRE);
+	if (last != 0 && now >= last && (now - last) >= idle_ticks && now >= boost_until && hakios_gpu_done(hakios_gpu_last())) {
 		uint32_t low = gmu_idle_opp < gmu_active_opp() ? gmu_idle_opp : gmu_active_opp();
 		gmu_vote_opp_locked(low);
 		__atomic_store_n(&gmu_opp_dirty, false, __ATOMIC_RELEASE);
@@ -2005,6 +2008,9 @@ gmu_note_submit(void)
 			gmu_vote_opp_locked(gmu_active_opp());
 			__atomic_store_n(&gmu_opp_dirty, false, __ATOMIC_RELEASE);
 			__atomic_store_n(&gmu_in_idle, false, __ATOMIC_RELEASE);
+			if (hakios_cpufreq_touch_boost != NULL) {
+				hakios_cpufreq_touch_boost();
+			}
 		} else if (__atomic_load_n(&gmu_opp_dirty, __ATOMIC_ACQUIRE)) {
 			/* Only send HFI OPP vote when GX ring is idle to avoid Adreno 825 mid-IB clock-switch hangs. */
 			bool idle = hakios_gpu_done(hakios_gpu_last());
@@ -2061,6 +2067,37 @@ uint32_t
 hakios_adreno_cur_opp(void)
 {
 	return gmu_cur_opp;
+}
+
+bool
+hakios_adreno_is_idle(void)
+{
+	return __atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE);
+}
+
+void
+hakios_adreno_touch_boost(void)
+{
+	uint64_t now = mach_absolute_time();
+	uint64_t hold = 0;
+	nanoseconds_to_absolutetime(400ULL * NSEC_PER_MSEC, &hold);
+	__atomic_store_n(&gmu_boost_until, now + hold, __ATOMIC_RELEASE);
+	if (!__atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	lck_mtx_lock(&gmu_dvfs_lock);
+	if (core_is_on && gmu_talks && __atomic_load_n(&gmu_in_idle, __ATOMIC_ACQUIRE)) {
+		gmu_vote_opp_locked(gmu_active_opp());
+		__atomic_store_n(&gmu_opp_dirty, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&gmu_in_idle, false, __ATOMIC_RELEASE);
+		if (gmu_idle_opp != 0 && gmu_idle_call != NULL && !gmu_idle_armed) {
+			uint64_t deadline;
+			clock_interval_to_deadline(400, NSEC_PER_MSEC, &deadline);
+			gmu_idle_armed = true;
+			thread_call_enter_delayed(gmu_idle_call, deadline);
+		}
+	}
+	lck_mtx_unlock(&gmu_dvfs_lock);
 }
 
 static bool

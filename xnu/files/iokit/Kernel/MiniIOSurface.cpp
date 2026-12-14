@@ -718,11 +718,22 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			s->kbase = s->kpixels + alloc;
 			s->scanoutSlotPhys = slotPhys;
 			s->scanoutPhys = (uint32_t) slotPhys;
-			/* Avoid bzero (dc zva faults on Normal-NC/WC memory). */
-			volatile uint64_t * zp = (volatile uint64_t *) s->kpixels;
-			size_t zwords = ((size_t) PAGE_SIZE + alloc) / sizeof(uint64_t);
-			for (size_t zi = 0; zi < zwords; zi++) {
-				zp[zi] = 0;
+			/* Fast WC-safe zeroing via 64B stnp xzr, xzr (avoids dc zva faults on Normal-NC/WC). */
+			uint8_t * zp = s->kpixels;
+			size_t zbytes = (size_t) PAGE_SIZE + alloc;
+			uint8_t * zend = zp + (zbytes & ~(size_t) 63u);
+			while (zp < zend) {
+				__asm__ volatile (
+				    "stnp xzr, xzr, [%0, #0]\n"
+				    "stnp xzr, xzr, [%0, #16]\n"
+				    "stnp xzr, xzr, [%0, #32]\n"
+				    "stnp xzr, xzr, [%0, #48]\n"
+				    :: "r"(zp) : "memory");
+				zp += 64;
+			}
+			volatile uint64_t * ztail = (volatile uint64_t *) zp;
+			for (size_t rem = (zbytes & 63u) / 8u; rem > 0; rem--) {
+				*ztail++ = 0;
 			}
 			__asm__ volatile ("dsb sy" ::: "memory");
 			IOLog("MiniIOSurface: direct-scanout surface (%ux%u 'BGRA', stride %u) at cont_splash %#llx (pixels %#x)\n",

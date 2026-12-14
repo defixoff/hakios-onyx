@@ -365,7 +365,7 @@ app_backdrop_blur_scale(void)
 {
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
-	int pct = 50;
+	int pct = 35;
 
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 		const char *at = strstr(arguments, "blur_scale=");

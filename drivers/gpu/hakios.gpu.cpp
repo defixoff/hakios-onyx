@@ -200,7 +200,7 @@ static TUNABLE(uint32_t, gSurfaceCleanOnly, "gpu_surf_clean", 1);
 static TUNABLE(uint32_t, gClientCleanOnly, "gpu_client_clean", 1);
 /* Boot-arg gpu_client_hash=1: skip dc cvac for small <=64KB client BOs whose 128-bit content hash is unchanged. */
 static TUNABLE(uint32_t, gClientHashSkip, "gpu_client_hash", 0);
-static TUNABLE(uint32_t, gClientAdaptive, "gpu_client_adaptive", 0);
+static TUNABLE(uint32_t, gClientAdaptive, "gpu_client_adaptive", 1);
 
 static inline void
 gpuHashRange(const void * start, uint64_t size, uint64_t * out0, uint64_t * out1)
@@ -596,8 +596,8 @@ struct gpu_surf_kept {
 	uint64_t                        address, size, since;
 };
 #define GPU_SURF_CACHE          256
-#define GPU_SURF_CACHE_BYTES    (256ull << 20)
-#define GPU_SURF_CACHE_SECONDS  30
+#define GPU_SURF_CACHE_BYTES    (64ull << 20)
+#define GPU_SURF_CACHE_SECONDS  8
 static TUNABLE(uint32_t, gGPUSurfCache, "gpu_surf_cache", 1);
 
 class HakiosGPUUserClient : public IOUserClient
@@ -786,13 +786,17 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 	fBufferCount--;
 	fBufferBytes -= b->size;
 
-	bool busy = hakios_gpu_ready() && b->fence != 0 && !hakios_gpu_done(b->fence);
+	uint32_t fence = b->fence;
+	if (fence == 0 && fLastFence != 0 && fLastFence != b->createdFence) {
+		fence = fLastFence;
+	}
+	bool busy = hakios_gpu_ready() && fence != 0 && !hakios_gpu_done(fence);
 	/* Only stall synchronously if pages are wired directly in fTask's vm_map (fallback path when kremap == 0). */
 	bool must_unwire = (b->client && b->kremap == 0) ||
 	    (b->surface != NULL && b->surface->client != NULL && b->surface->clientKRemap == 0);
 
 	if (busy && (must_unwire || fLeftCount == GPU_LEFT)) {
-		busy = !gpuWait(b->fence, 1000);        /* (nowhere to keep it, or client vm_map wiring must drop now) */
+		busy = !gpuWait(fence, 1000);           /* (nowhere to keep it, or client vm_map wiring must drop now) */
 	}
 	if (busy && !must_unwire && fLeftCount < GPU_LEFT) {
 		struct gpu_left * left = &fLeft[fLeftCount++];
@@ -803,7 +807,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 		left->kremap = b->kremap;
 		left->address = b->address;
 		left->size = b->size;
-		left->fence = b->fence;
+		left->fence = fence;
 		left->flags = b->flags;
 	} else {
 		if (busy) {
@@ -1939,6 +1943,12 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	if (request->fence != 0) {
 		if (fastList) {
 			fLastFence = request->fence;
+			for (uint32_t i = 0; i < request->nr_cmds; i++) {
+				struct gpu_buffer * cb = cmdHandles[i] != 0 ? buffer(cmdHandles[i]) : NULL;
+				if (cb != NULL) {
+					cb->fence = request->fence;
+				}
+			}
 			for (uint32_t i = 0; i < fFlushCount; i++) {
 				struct gpu_buffer * b = &fBuffers[fFlushBos[i]];
 

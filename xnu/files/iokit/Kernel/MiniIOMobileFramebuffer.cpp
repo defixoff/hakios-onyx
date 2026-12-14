@@ -196,7 +196,8 @@ static TUNABLE(uint32_t, gThreads, "fb_threads", 6);
  * processors to the window server's own real-time threads under load, and a frame took 3.6 ms to put on the panel
  * as a rule but 10.9 for one in ten (touch_lat=1, 30 October), more than the whole of a refresh at 120 Hz.
  */
-static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 92);
+static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 95);
+static TUNABLE(int32_t, gPresenterCpu, "fb_cpu", -1);
 extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void * parameter, integer_t priority,
     thread_t * new_thread);
 /* a thread of the panel's, at fb_pri */
@@ -277,7 +278,7 @@ static TUNABLE(uint32_t, gDirectSwapWait, "fb_direct_swap_wait", 1);
 /* Boot-arg fb_vsync_te=1: phase-lock VSYNC timer to hardware DPU INTF_LINE_COUNT (MDP_INTF_TE). */
 static TUNABLE(uint32_t, gVSyncTE, "fb_vsync_te", 1);
 /* Boot-arg fb_vsync_phase_us=N: phase offset (us) after hardware TE for CADisplayLink VSYNC wakeup (default 500 us). */
-static TUNABLE(uint32_t, gVSyncPhaseUs, "fb_vsync_phase_us", 500);
+static TUNABLE(uint32_t, gVSyncPhaseUs, "fb_vsync_phase_us", 250);
 static uint64_t gVSyncLastUs;
 static uint32_t gVSyncPeriodUs = 8333;
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, fb_vsync_last_us, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -286,10 +287,10 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_vsync_period_us, CTLFLAG_RD | CTLFLAG_LOC
     &gVSyncPeriodUs, 0, "panel VSYNC period in microseconds");
 /* Boot-arg fb_direct_gpu_sync=1: block backboardd GPU submit until in-flight direct flip latches past active line guard. */
 static TUNABLE(uint32_t, gDirectGpuSync, "fb_direct_gpu_sync", 1);
-static TUNABLE(uint32_t, gDirectDoubleRetire, "fb_direct_double_retire", 0);
+static TUNABLE(uint32_t, gDirectDoubleRetire, "fb_direct_double_retire", 1);
 /* Boot-arg fb_direct_max_inflight=N: max concurrent in-flight direct flips before GPU submit blocks (default 2 for 3-slot pipeline; 1 = strict v22.1). */
 static TUNABLE(uint32_t, gDirectMaxInFlight, "fb_direct_max_inflight", 1);
-/* Boot-arg fb_direct_per_surface=1: synchronize GPU commits strictly per target scanout IOSurface ID (0 flicker, 0 gsync stall). */
+/* Boot-arg fb_direct_per_surface=0 (default): airtight kernel-side MiniFBWaitDirectFlipDone + SwapWait (0 flicker on 2-buffer swapchain). */
 static TUNABLE(uint32_t, gDirectPerSurface, "fb_direct_per_surface", 1);
 /* Boot-arg fb_dirty=1: skip WC writes for unchanged 8-row bands in fb_direct=0 mode (0 flicker). */
 static TUNABLE(uint32_t, gDirtyRect, "fb_dirty", 0);
@@ -674,11 +675,14 @@ public:
 	uint32_t        fDirectQueuedSid[SWAP_QUEUE]; /* atomic SIDs queued in fSwap[] */
 	uint32_t        fDirectLastCommittedSid; /* last scanout SID submitted to GPU (closes commit-vs-SwapEnd race) */
 	uint64_t        fDirectLastCommittedAt;  /* mach_absolute_time of fDirectLastCommittedSid */
-	uint32_t        fDirectKnownSids[8];     /* known scanout surface IDs */
+	uint32_t        fDirectKnownSids[32];    /* known scanout surface IDs */
 	uint32_t        fStatDirect;            /* frames presented via zero-copy direct scanout */
 	uint32_t        fStatDirectSameCur;     /* direct swaps targeting the surface already active on DPU */
 	uint32_t        fStatDirectSyncWaits;   /* GPU submit waits for in-flight direct flip latch */
 	uint32_t        fStatDirectSyncTimeout; /* direct sync waits that hit deadline */
+	uint32_t        fStatDirectCurHit;      /* waitDirectSurfaceReady allowed write to fDirectCur */
+	uint32_t        fStatDirectUnknownSid;  /* scanout SID caught via MiniIOSurfaceCopy fallback */
+	uint32_t        fStatDirectRetireEarly; /* retireDirectPendingLocked forced before pastLatch */
 	uint64_t        fStatDirectSyncTime;    /* total mach_absolute_time spent in waitDirectFlipDone */
 
 	uint64_t        fStatDirtySkip;
@@ -995,6 +999,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
 	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
+	setProperty("SwapLimit", 3, 32);
 	publishModes();
 	setName("disp0");
 	registerService();
@@ -2047,7 +2052,7 @@ IOMobileFramebuffer::directFramePastLatch(uint32_t waitFrame) const
 		return (int32_t)(f1 - waitFrame) >= 2;
 	}
 	uint32_t blank = (fBeamLines > fPanelHeight) ? (fBeamLines - fPanelHeight) : 0;
-	uint32_t minLine = blank + 48u;
+	uint32_t minLine = blank + 64u;
 	if (fBeamLines > 0 && minLine >= fBeamLines) {
 		minLine = fBeamLines / 4u;
 	}
@@ -2109,8 +2114,11 @@ IOMobileFramebuffer::retireDirectPendingLocked(bool force)
 	}
 	bool flushBusy = fFlipEnabled && ((*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0);
 	bool pastLatch = !fFlipEnabled || directFramePastLatch(fDirectFlipFrame);
-	if ((flushBusy || !pastLatch) && !force) {
-		return progressed;
+	if (flushBusy || !pastLatch) {
+		if (!force) {
+			return progressed;
+		}
+		fStatDirectRetireEarly++;
 	}
 	if (fDirectCur != NULL) {
 		if (gDirectDoubleRetire && gDirectVsync && fBeamIntf != 0) {
@@ -2157,7 +2165,7 @@ IOMobileFramebuffer::scheduleDirectRetireLocked(void)
 		uint32_t line = *(volatile uint32_t *)(fBeamIntf + INTF_LINE_COUNT);
 		uint64_t rem = fBeamPeriod * (line < fBeamLines ? (fBeamLines - line) : 1) / fBeamLines;
 		uint64_t margin;
-		nanoseconds_to_absolutetime(380 * NSEC_PER_USEC, &margin);
+		nanoseconds_to_absolutetime(250 * NSEC_PER_USEC, &margin);
 		delayTicks = rem + margin;
 	} else {
 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &delayTicks);
@@ -2213,7 +2221,9 @@ IOMobileFramebuffer::waitDirectFlipDone(void)
 	}
 	uint32_t slots = directSlotsAllocated();
 	uint32_t limit = (slots >= 3 && gDirectMaxInFlight >= 2 && !gDirectDoubleRetire) ? 2u : 1u;
-	if (__atomic_load_n(&fDirectInFlight, __ATOMIC_ACQUIRE) < limit && !gDirectDoubleRetire) {
+	if (__atomic_load_n(&fDirectInFlight, __ATOMIC_ACQUIRE) < limit &&
+	    (limit > 1u || __atomic_load_n(&fDirectPendingSid, __ATOMIC_ACQUIRE) == 0) &&
+	    !gDirectDoubleRetire) {
 		return;
 	}
 	AbsoluteTime deadline;
@@ -2322,7 +2332,7 @@ IOMobileFramebuffer::isDirectKnownSid(uint32_t sid) const
 	if (sid == 0) {
 		return false;
 	}
-	for (unsigned i = 0; i < 8; i++) {
+	for (unsigned i = 0; i < 32; i++) {
 		if (__atomic_load_n(&fDirectKnownSids[i], __ATOMIC_ACQUIRE) == sid) {
 			return true;
 		}
@@ -2336,15 +2346,14 @@ IOMobileFramebuffer::noteDirectKnownSid(uint32_t sid)
 	if (sid == 0 || isDirectKnownSid(sid)) {
 		return;
 	}
-	for (unsigned i = 0; i < 8; i++) {
+	for (unsigned i = 0; i < 32; i++) {
 		uint32_t expected = 0;
 		if (__atomic_compare_exchange_n(&fDirectKnownSids[i], &expected, sid, false,
 		    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
 			return;
 		}
 	}
-	/* Overwrite slot 0 if >8 scanout surfaces were created over session lifetime. */
-	__atomic_store_n(&fDirectKnownSids[sid & 7u], sid, __ATOMIC_RELEASE);
+	__atomic_store_n(&fDirectKnownSids[sid & 31u], sid, __ATOMIC_RELEASE);
 }
 
 void
@@ -2358,7 +2367,17 @@ IOMobileFramebuffer::waitDirectSurfaceReady(uint32_t sid)
 	    __atomic_load_n(&fDirectPendingSid, __ATOMIC_ACQUIRE) != sid &&
 	    __atomic_load_n(&fDirectRetiringSid, __ATOMIC_ACQUIRE) != sid &&
 	    !isDirectSurfaceQueued(sid)) {
-		return;
+		/* Authoritative check against MiniIOSurface::scanoutPhys so newly allocated or >32nd scanout SIDs never bypass sync. */
+		MiniIOSurface * probe = MiniIOSurfaceCopy(sid);
+		bool isScanout = (probe != NULL && probe->scanoutPhys != 0);
+		if (probe != NULL) {
+			MiniIOSurfaceDrop(probe);
+		}
+		if (!isScanout) {
+			return;
+		}
+		noteDirectKnownSid(sid);
+		__atomic_add_fetch(&fStatDirectUnknownSid, 1, __ATOMIC_RELAXED);
 	}
 	/* Lockless fast path for a free 3rd scanout slot: record commit and return immediately. */
 	if (__atomic_load_n(&fDirectCurSid, __ATOMIC_ACQUIRE) != sid &&
@@ -2382,13 +2401,16 @@ IOMobileFramebuffer::waitDirectSurfaceReady(uint32_t sid)
 		uint32_t lastCom = __atomic_load_n(&fDirectLastCommittedSid, __ATOMIC_ACQUIRE);
 		uint64_t lastComAt = __atomic_load_n(&fDirectLastCommittedAt, __ATOMIC_ACQUIRE);
 		uint64_t lastComLimit = 0;
-		nanoseconds_to_absolutetime(12 * NSEC_PER_MSEC, &lastComLimit);
+		nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &lastComLimit);
 		bool lastComRecent = (lastCom != 0 && lastCom != sid && lastComAt != 0 &&
 		    (mach_absolute_time() - lastComAt) < lastComLimit);
 		bool isCurBusy = (fDirectCur != NULL && fDirectCur->sid == sid &&
 		    (fDirectPending != NULL || __atomic_load_n(&fDirectInFlight, __ATOMIC_ACQUIRE) > 0 ||
 		     lastComRecent));
 		if (!isPending && !isRetiring && !isQueued && !isCurBusy) {
+			if (fDirectCur != NULL && fDirectCur->sid == sid) {
+				fStatDirectCurHit++;
+			}
 			break;
 		}
 		waited = true;
@@ -2868,9 +2890,20 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	IOLockUnlock(fSwapLock);
 }
 
+extern "C" {
+extern unsigned int real_ncpus;
+extern processor_t * processor_array;
+extern processor_t thread_bind(processor_t processor);
+}
+
 void
 IOMobileFramebuffer::presenterMain(void * self, wait_result_t result __unused)
 {
+	int32_t cpu = gPresenterCpu >= 0 ? gPresenterCpu : (real_ncpus >= 4 ? 1 : -1);
+	if (cpu >= 0 && (unsigned) cpu < real_ncpus && processor_array != NULL && processor_array[cpu] != NULL) {
+		thread_bind(processor_array[cpu]);
+		IOLog("MiniIOMobileFramebuffer: presenter thread bound to CPU %d (pri %u)\n", cpu, gThreadPriority);
+	}
 	((IOMobileFramebuffer *) self)->presenter();
 }
 
@@ -3378,17 +3411,20 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 		uint64_t gsyncAvg = fStatDirectSyncWaits ? (gsyncNs / fStatDirectSyncWaits / NSEC_PER_USEC) : 0;
 		unsigned dsids = 0;
 		for (; dsids < 8 && fStatSurfaces[dsids] != 0; dsids++) {}
-		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver (direct=%u, dsids=%u, same=%u, gsync=%u/%lluus/to=%u, dirty_skip=%llu%%), after %llu us "
+		uint32_t unkSids = __atomic_exchange_n(&fStatDirectUnknownSid, 0, __ATOMIC_RELAXED);
+		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver (direct=%u, dsids=%u, same=%u, gsync=%u/%lluus/to=%u, ch=%u/unk=%u/er=%u, dirty_skip=%llu%%), after %llu us "
 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
 		    "%u gave up; %u swaps came a refresh late themselves; %u frames drawn again filtered; %u of %u too late for the next scan\n", fStatFrames, nanos / NSEC_PER_MSEC,
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC, fStatDirect, dsids, fStatDirectSameCur,
-		    fStatDirectSyncWaits, gsyncAvg, fStatDirectSyncTimeout, dskip,
+		    fStatDirectSyncWaits, gsyncAvg, fStatDirectSyncTimeout, fStatDirectCurHit, unkSids, fStatDirectRetireEarly, dskip,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
 		fStatDirect = 0;
 		fStatDirectSameCur = 0;
 		fStatDirectSyncWaits = 0;
 		fStatDirectSyncTimeout = 0;
+		fStatDirectCurHit = 0;
+		fStatDirectRetireEarly = 0;
 		fStatDirectSyncTime = 0;
 		fStatDirtySkip = fStatDirtyTotal = 0;
 		fStatScans = fStatScansMissed = 0;

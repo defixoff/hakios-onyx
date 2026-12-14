@@ -302,22 +302,22 @@ look(void)
 
 	if (thermal_dvfs != 0) {
 		int batt_c = (hakios_battery_temperature != NULL) ? hakios_battery_temperature() : 25;
-		bool soft_z1 = (ddr_hot != INT32_MIN && ddr_hot >= 840) || (batt_c >= 40 && batt_c < 100);
-		bool soft_z2 = (ddr_hot != INT32_MIN && ddr_hot >= 880) || (batt_c >= 42 && batt_c < 100);
-		bool soft_clear_z1 = (ddr_hot == INT32_MIN || ddr_hot < 790) && (batt_c < 39 || batt_c >= 100);
-		bool soft_clear_z2 = (ddr_hot == INT32_MIN || ddr_hot < 830) && (batt_c < 41 || batt_c >= 100);
+		bool soft_z1 = (ddr_hot != INT32_MIN && ddr_hot >= 850) || (batt_c >= 44 && batt_c < 100);
+		bool soft_z2 = (ddr_hot != INT32_MIN && ddr_hot >= 880) || (batt_c >= 46 && batt_c < 100);
+		bool soft_clear_z1 = (ddr_hot == INT32_MIN || ddr_hot < 810) && (batt_c < 42 || batt_c >= 100);
+		bool soft_clear_z2 = (ddr_hot == INT32_MIN || ddr_hot < 840) && (batt_c < 44 || batt_c >= 100);
 
 		int new_gpu_z = thermal_gpu_zone;
 		if (gpu_hot != INT32_MIN || soft_z1 || soft_z2) {
 			if (thermal_gpu_zone == 0) {
 				if ((gpu_hot != INT32_MIN && gpu_hot >= 880) || soft_z2) new_gpu_z = 2;
-				else if ((gpu_hot != INT32_MIN && gpu_hot >= 820) || soft_z1) new_gpu_z = 1;
+				else if ((gpu_hot != INT32_MIN && gpu_hot >= 840) || soft_z1) new_gpu_z = 1;
 			} else if (thermal_gpu_zone == 1) {
 				if ((gpu_hot != INT32_MIN && gpu_hot >= 880) || soft_z2) new_gpu_z = 2;
-				else if ((gpu_hot == INT32_MIN || gpu_hot < 760) && soft_clear_z1) new_gpu_z = 0;
+				else if ((gpu_hot == INT32_MIN || gpu_hot < 790) && soft_clear_z1) new_gpu_z = 0;
 			} else {
-				if ((gpu_hot == INT32_MIN || gpu_hot < 760) && soft_clear_z1) new_gpu_z = 0;
-				else if ((gpu_hot == INT32_MIN || gpu_hot < 820) && soft_clear_z2) new_gpu_z = 1;
+				if ((gpu_hot == INT32_MIN || gpu_hot < 790) && soft_clear_z1) new_gpu_z = 0;
+				else if ((gpu_hot == INT32_MIN || gpu_hot < 830) && soft_clear_z2) new_gpu_z = 1;
 			}
 		}
 		uint64_t gpu_dwell_ticks = 0, cpu_dwell_ticks = 0;
@@ -325,11 +325,13 @@ look(void)
 		nanoseconds_to_absolutetime((uint64_t)cpu_dwell_ms * NSEC_PER_MSEC, &cpu_dwell_ticks);
 		uint64_t now_dvfs = mach_absolute_time();
 		bool gpu_emerg = (new_gpu_z == 2 && gpu_hot != INT32_MIN && gpu_hot >= 920);
-		if (new_gpu_z != thermal_gpu_zone &&
+		uint32_t want_gpu_cap = (new_gpu_z == 0) ? 11u : (new_gpu_z == 1) ? 10u :
+		    ((gpu_hot != INT32_MIN && gpu_hot >= 910) || (ddr_hot != INT32_MIN && ddr_hot >= 880) ? 8u : 9u);
+		if ((new_gpu_z != thermal_gpu_zone || (int)want_gpu_cap != thermal_gpu_cap_opp) &&
 		    (gpu_emerg || last_gpu_zone_at == 0 || (now_dvfs - last_gpu_zone_at) >= gpu_dwell_ticks)) {
 			last_gpu_zone_at = now_dvfs;
 			thermal_gpu_zone = new_gpu_z;
-			uint32_t cap = (new_gpu_z == 0) ? 11u : (new_gpu_z == 1) ? 9u : 7u;
+			uint32_t cap = want_gpu_cap;
 			thermal_gpu_cap_opp = (int)cap;
 			if (hakios_adreno_set_thermal_cap != NULL) {
 				hakios_adreno_set_thermal_cap(cap);
@@ -342,22 +344,22 @@ look(void)
 		int new_cpu_z = thermal_cpu_zone;
 		if (cpu_hot != INT32_MIN || soft_z1 || soft_z2) {
 			if (thermal_cpu_zone == 0) {
-				if ((cpu_hot != INT32_MIN && cpu_hot >= 860) || soft_z2) new_cpu_z = 2;
-				else if ((cpu_hot != INT32_MIN && cpu_hot >= 800) || soft_z1) new_cpu_z = 1;
+				if ((cpu_hot != INT32_MIN && cpu_hot >= 900) || soft_z2) new_cpu_z = 2;
+				else if ((cpu_hot != INT32_MIN && cpu_hot >= 850) || soft_z1) new_cpu_z = 1;
 			} else if (thermal_cpu_zone == 1) {
-				if ((cpu_hot != INT32_MIN && cpu_hot >= 860) || soft_z2) new_cpu_z = 2;
-				else if ((cpu_hot == INT32_MIN || cpu_hot < 760) && soft_clear_z1) new_cpu_z = 0;
+				if ((cpu_hot != INT32_MIN && cpu_hot >= 900) || soft_z2) new_cpu_z = 2;
+				else if ((cpu_hot == INT32_MIN || cpu_hot < 800) && soft_clear_z1) new_cpu_z = 0;
 			} else {
-				if ((cpu_hot == INT32_MIN || cpu_hot < 760) && soft_clear_z1) new_cpu_z = 0;
-				else if ((cpu_hot == INT32_MIN || cpu_hot < 820) && soft_clear_z2) new_cpu_z = 1;
+				if ((cpu_hot == INT32_MIN || cpu_hot < 800) && soft_clear_z1) new_cpu_z = 0;
+				else if ((cpu_hot == INT32_MIN || cpu_hot < 850) && soft_clear_z2) new_cpu_z = 1;
 			}
 		}
-		bool cpu_emerg = (new_cpu_z == 2 && cpu_hot != INT32_MIN && cpu_hot >= 900);
+		bool cpu_emerg = (new_cpu_z == 2 && cpu_hot != INT32_MIN && cpu_hot >= 940);
 		if (new_cpu_z != thermal_cpu_zone &&
 		    (cpu_emerg || last_cpu_zone_at == 0 || (now_dvfs - last_cpu_zone_at) >= cpu_dwell_ticks)) {
 			last_cpu_zone_at = now_dvfs;
 			thermal_cpu_zone = new_cpu_z;
-			thermal_cpu_cap_pct = (new_cpu_z == 0) ? 100 : (new_cpu_z == 1) ? 80 : 60;
+			thermal_cpu_cap_pct = (new_cpu_z == 0) ? 100 : (new_cpu_z == 1) ? 85 : 75;
 			if (hakios_cpufreq_set_thermal_cap != NULL) {
 				hakios_cpufreq_set_thermal_cap(new_cpu_z);
 			}

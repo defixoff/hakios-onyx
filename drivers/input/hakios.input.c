@@ -11,7 +11,11 @@
 #include <sys/proc.h>
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
+#include <sys/select.h>
 #include <sys/uio.h>
+
+extern void hakios_adreno_touch_boost(void) __attribute__((weak));
+extern void hakios_cpufreq_touch_boost(void) __attribute__((weak));
 #include <pexpert/pexpert.h>
 
 #define TOUCH_QUEUE     512             /* records; a power of two */
@@ -60,6 +64,7 @@ static LCK_GRP_DECLARE(touch_lck_grp, "hakios-touch");
 static LCK_MTX_DECLARE(touch_lock, &touch_lck_grp);
 static struct hakios_touch touch_queue[TOUCH_QUEUE];
 static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
+static struct selinfo touch_selinfo;
 
 /*
  * The way out when nothing else is at hand: five fingers held on the screen for a second and a
@@ -160,16 +165,24 @@ touch_feel_add(uint32_t type, uint32_t finger, uint64_t now)
 }
 
 static void
-touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_driver)
+touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t ts, bool from_driver)
 {
 	struct hakios_touch *t;
 
+	if (from_driver && (type == HAKIOS_TOUCH_DOWN || type == HAKIOS_TOUCH_MOVE)) {
+		if (hakios_adreno_touch_boost != NULL) {
+			hakios_adreno_touch_boost();
+		}
+		if (hakios_cpufreq_touch_boost != NULL) {
+			hakios_cpufreq_touch_boost();
+		}
+	}
 	lck_mtx_lock(&touch_lock);
 	if (touch_tail - touch_head == TOUCH_QUEUE) {
 		touch_head++;                   /* nobody reads: drop the oldest */
 	}
 	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
-	t->time = mach_absolute_time();
+	t->time = ts != 0 ? ts : mach_absolute_time();
 	if (from_driver) {
 		touch_feel_add(type, finger, t->time);
 	}
@@ -188,12 +201,19 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	}
 	lck_mtx_unlock(&touch_lock);
 	wakeup(&touch_queue);
+	selwakeup(&touch_selinfo);
+}
+
+void
+hakios_touch_post_at(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, uint64_t time)
+{
+	touch_post(type, finger, x, y, time, true);
 }
 
 void
 hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
-	touch_post(type, finger, x, y, true);
+	touch_post(type, finger, x, y, 0, true);
 }
 
 static int
@@ -261,14 +281,31 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if (t.type < HAKIOS_TOUCH_DOWN || t.type > HAKIOS_BUTTON_UP) {
 			return EINVAL;
 		}
-		touch_post(t.type, t.finger, t.x, t.y, false);
+		touch_post(t.type, t.finger, t.x, t.y, 0, false);
 	}
 	return error;
 }
 
+static int
+touch_select(__unused dev_t dev, int which, void *wql, struct proc *p)
+{
+	int revents = 0;
+
+	if (which == FREAD) {
+		lck_mtx_lock(&touch_lock);
+		if (touch_head != touch_tail) {
+			revents = 1;
+		} else {
+			selrecord(p, &touch_selinfo, wql);
+		}
+		lck_mtx_unlock(&touch_lock);
+	}
+	return revents;
+}
+
 static const struct cdevsw touch_cdevsw = {
 	.d_open = touch_open, .d_close = touch_close, .d_read = touch_read, .d_write = touch_write,
-	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = touch_select,
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
 
