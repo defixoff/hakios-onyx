@@ -129,3 +129,6 @@ __pycache__/
 /tools/macos-bin/platform-tools
 !/README.ru.md
 !/performance.md
+HANDOFF.md
+PERFORMANCE.md
+performance.md
