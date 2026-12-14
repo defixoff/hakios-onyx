@@ -1913,12 +1913,12 @@ static uint64_t gmu_idle_entries = 0;
 #define GOV_LOAD                65u
 #define GOV_JUMP                85u
 #define GOV_DOWN_LOOKS          3u
-#define GOV_LEAST               4u      /* 644 MHz active floor */
+#define GOV_LEAST               3u      /* 510 MHz active floor (cooler light frames) */
 #define GOV_WAKE                8u      /* 937 MHz wake from idle */
 #define GOV_SAY_MS              30000u
 
 static uint32_t gmu_gov_on = 1;
-static uint32_t gmu_gov_frame_us = 4500;
+static uint32_t gmu_gov_frame_us = 4000;
 static volatile uint32_t gmu_gov_opp = GMU_OPP_MAX;
 static volatile uint64_t gmu_gov_busy_ticks = 0;
 static volatile uint64_t gmu_gov_longest_ticks = 0;

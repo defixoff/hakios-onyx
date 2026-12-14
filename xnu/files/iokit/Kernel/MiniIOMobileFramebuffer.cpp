@@ -288,7 +288,7 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_vsync_period_us, CTLFLAG_RD | CTLFLAG_LOC
 /* Boot-arg fb_direct_gpu_sync=1: block backboardd GPU submit until in-flight direct flip latches past active line guard. */
 static TUNABLE(uint32_t, gDirectGpuSync, "fb_direct_gpu_sync", 1);
 /* Boot-arg fb_direct_double_retire: 0=off, 1=auto (only active when dsids>=3 & >=3 slots), 2=force always. */
-static TUNABLE(uint32_t, gDirectDoubleRetire, "fb_direct_double_retire", 1);
+static TUNABLE(uint32_t, gDirectDoubleRetire, "fb_direct_double_retire", 0);
 /* Boot-arg fb_direct_max_inflight=N: max concurrent in-flight direct flips before GPU submit blocks (default 2 for 3-slot pipeline; 1 = strict v22.1). */
 static TUNABLE(uint32_t, gDirectMaxInFlight, "fb_direct_max_inflight", 1);
 /* Boot-arg fb_direct_per_surface=0 (default): airtight kernel-side MiniFBWaitDirectFlipDone + SwapWait (0 flicker on 2-buffer swapchain). */
@@ -2628,7 +2628,9 @@ IOMobileFramebuffer::waitDirectSurfaceReady(uint32_t sid)
 	    !isDirectSurfaceQueued(sid)) {
 		/* Authoritative check against MiniIOSurface::scanoutPhys so newly allocated or >32nd scanout SIDs never bypass sync. */
 		MiniIOSurface * probe = MiniIOSurfaceCopy(sid);
-		bool isScanout = (probe != NULL && probe->scanoutPhys != 0);
+		bool isScanout = (probe != NULL && (probe->scanoutPhys != 0 ||
+		    (gDpuSmmu.ready && probe->pixels() != NULL && probe->info.bytesPerElement == 4 &&
+		     probe->info.planeCount == 0 && probe->info.width == fWidth && probe->info.height == fHeight)));
 		if (probe != NULL) {
 			MiniIOSurfaceDrop(probe);
 		}
@@ -3143,7 +3145,11 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	}
 	fSwapDirectPinned[slot] = false;
 	__atomic_store_n(&fDirectQueuedSid[slot], 0u, __ATOMIC_RELEASE);
-	if (gDirectReady && gDirectVsync && fSwapSurfaces[slot][0] != NULL && fSwapSurfaces[slot][0]->scanoutPhys != 0) {
+	if (gDirectReady && gDirectVsync && fSwapSurfaces[slot][0] != NULL &&
+	    (fSwapSurfaces[slot][0]->scanoutPhys != 0 ||
+	     (gDpuSmmu.ready && fSwapSurfaces[slot][0]->pixels() != NULL &&
+	      fSwapSurfaces[slot][0]->info.bytesPerElement == 4 && fSwapSurfaces[slot][0]->info.planeCount == 0 &&
+	      fSwapSurfaces[slot][0]->info.width == fWidth && fSwapSurfaces[slot][0]->info.height == fHeight))) {
 		MiniIOSurfaceUseCount(fSwapSurfaces[slot][0], +1);
 		fSwapDirectPinned[slot] = true;
 		noteDirectKnownSid(fSwapSurfaces[slot][0]->sid);
@@ -3702,11 +3708,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 		for (; dsids < 8 && fStatSurfaces[dsids] != 0; dsids++) {}
 		__atomic_store_n(&fDirectActiveDsids, dsids, __ATOMIC_RELEASE);
 		uint32_t unkSids = __atomic_exchange_n(&fStatDirectUnknownSid, 0, __ATOMIC_RELAXED);
-		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver (direct=%u, dsids=%u, dbl=%u, same=%u, gsync=%u/%lluus/to=%u, ch=%u/unk=%u/er=%u, dirty_skip=%llu%%), after %llu us "
+		IOLog("MiniIOMobileFramebuffer: %u frames in %llu ms (%llu a second), %llu us each in the driver (direct=%u, dsids=%u, dbl=%u, same=%u, gsync=%u/%lluus/to=%u, ch=%u/unk=%u/er=%u, smmu=%u/%u, dirty_skip=%llu%%), after %llu us "
 		    "waiting for the GPU and, %u of them, %llu us for the next refresh; %u swaps waited for the frame before, "
 		    "%u gave up; %u swaps came a refresh late themselves; %u frames drawn again filtered; %u of %u too late for the next scan\n", fStatFrames, nanos / NSEC_PER_MSEC,
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC, fStatDirect, dsids, directDoubleRetireActive() ? 1u : 0u, fStatDirectSameCur,
-		    fStatDirectSyncWaits, gsyncAvg, fStatDirectSyncTimeout, fStatDirectCurHit, unkSids, fStatDirectRetireEarly, dskip,
+		    fStatDirectSyncWaits, gsyncAvg, fStatDirectSyncTimeout, fStatDirectCurHit, unkSids, fStatDirectRetireEarly, gDpuSmmu.ready ? 1u : 0u, gDpuSmmu.maps, dskip,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
 		fStatDirect = 0;
