@@ -227,17 +227,6 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 	uint32_t now = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
 	tell("cpufreq: group %u (%u of our cores): row %u (%u MHz) -> %u (%u MHz), readback row=%u hwrow=%u dstate=%#x (%u MHz)\n",
 	    domain, cores, was, was_khz / 1000, top, top_khz / 1000, now, (dstate >> 8) & 0xffu, dstate, cur_mhz);
-	if (domain == 2 && lowering && cur_mhz > top_khz / 1000u + 50u) {
-		uint32_t r0 = *(volatile uint32_t *)(base + 0x320);
-		uint32_t r1 = *(volatile uint32_t *)(base + 0x324);
-		uint32_t r2 = *(volatile uint32_t *)(base + 0x328);
-		uint32_t r3 = *(volatile uint32_t *)(base + 0x32c);
-		uint32_t c0 = *(volatile uint32_t *)(base + 0x004);
-		uint32_t c1 = *(volatile uint32_t *)(base + 0x010);
-		uint32_t c2 = *(volatile uint32_t *)(base + 0x018);
-		tell("cpufreq: group 2 stuck above target: 0x320=%#x 0x324=%#x 0x328=%#x 0x32c=%#x 0x04=%#x 0x10=%#x 0x18=%#x\n",
-		    r0, r1, r2, r3, c0, c1, c2);
-	}
 }
 
 static uint32_t epss_row_for_max_khz(vm_offset_t base, uint32_t top, uint32_t max_khz);
