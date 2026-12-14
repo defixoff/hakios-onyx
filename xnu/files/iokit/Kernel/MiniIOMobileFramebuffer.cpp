@@ -2628,9 +2628,7 @@ IOMobileFramebuffer::waitDirectSurfaceReady(uint32_t sid)
 	    !isDirectSurfaceQueued(sid)) {
 		/* Authoritative check against MiniIOSurface::scanoutPhys so newly allocated or >32nd scanout SIDs never bypass sync. */
 		MiniIOSurface * probe = MiniIOSurfaceCopy(sid);
-		bool isScanout = (probe != NULL && (probe->scanoutPhys != 0 ||
-		    (gDpuSmmu.ready && probe->pixels() != NULL && probe->info.bytesPerElement == 4 &&
-		     probe->info.planeCount == 0 && probe->info.width == fWidth && probe->info.height == fHeight)));
+		bool isScanout = (probe != NULL && probe->scanoutPhys != 0);
 		if (probe != NULL) {
 			MiniIOSurfaceDrop(probe);
 		}
