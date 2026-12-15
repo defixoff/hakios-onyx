@@ -1909,10 +1909,11 @@ static uint64_t gmu_idle_entries = 0;
  * Keeps GPU cool on light UI frames (644-873 MHz) and instantly boosts to OPP 11 (1150 MHz)
  * whenever load >= 85% or a single submission exceeds gpu_frame_us (4500 us for 120 Hz) or on touch.
  * Preserves SM8735 0-hang invariant: HFI OPP votes are only sent when GX ring is idle. */
-#define GOV_LOOK_MS             50u
-#define GOV_LOAD                65u
+static uint32_t gmu_gov_look_ms = 16u;  /* ios-hyper a05035a: 16 ms (2 frames at 120 Hz) */
+#define GOV_LOOK_MS             (gmu_gov_look_ms >= 4u && gmu_gov_look_ms <= 200u ? gmu_gov_look_ms : 16u)
+#define GOV_LOAD                55u
 #define GOV_JUMP                85u
-#define GOV_DOWN_LOOKS          3u
+#define GOV_DOWN_LOOKS          ((200u + GOV_LOOK_MS - 1u) / GOV_LOOK_MS)
 #define GOV_LEAST               3u      /* 510 MHz active floor (cooler light frames) */
 #define GOV_WAKE                8u      /* 937 MHz wake from idle */
 #define GOV_SAY_MS              30000u
@@ -2396,6 +2397,9 @@ step_core_power(void)
 		}
 		if (PE_parse_boot_argn("gpu_frame_us", &v, sizeof(v)) && v <= 50000u) {
 			gmu_gov_frame_us = v;
+		}
+		if (PE_parse_boot_argn("gpu_gov_look_ms", &v, sizeof(v)) && v >= 4u && v <= 200u) {
+			gmu_gov_look_ms = v;
 		}
 		gmu_gov_opp = vote[2];
 		if (gmu_idle_call == NULL) {

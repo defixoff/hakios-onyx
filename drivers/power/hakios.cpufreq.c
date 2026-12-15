@@ -124,6 +124,12 @@ domain_of(uint32_t phys_id)
 static vm_offset_t epss_saved_base[4];
 static uint32_t epss_saved_top[4];
 static uint32_t epss_saved_rows[4];
+static uint32_t epss_cur_row[4];
+static uint32_t epss_gov_on = 1;
+static uint32_t epss_gov_main_min_mhz = 1200;
+static uint32_t epss_gov_prime_min_mhz = 1200;
+static uint32_t epss_gov_silver_min_mhz = 1100;
+static volatile uint64_t cpu_boost_until = 0;
 static int epss_thermal_zone = 0;
 static int epss_cap_pct = 100;
 
@@ -199,6 +205,7 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 		epss_saved_base[domain] = base;
 		epss_saved_top[domain] = top;
 		epss_saved_rows[domain] = top + 1;
+		epss_cur_row[domain] = top;
 	}
 	uint32_t dstate_pre = *(volatile uint32_t *)(base + EPSS_DOMAIN_STATE);
 	uint32_t cur_mhz_pre = ((dstate_pre & 0xffu) * XO_KHZ) / 1000u;
@@ -294,6 +301,7 @@ hakios_cpufreq_set_thermal_cap(int zone)
 			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], cap_khz);
 		}
 		*(volatile uint32_t *)(epss_saved_base[d] + EPSS_PERF_STATE) = target;
+		epss_cur_row[d] = target;
 		uint32_t ds = *(volatile uint32_t *)(epss_saved_base[d] + EPSS_DOMAIN_STATE);
 		live_mhz[d] = ((ds & 0xffu) * XO_KHZ) / 1000u;
 	}
@@ -304,6 +312,152 @@ int
 hakios_cpufreq_cap_pct(void)
 {
 	return epss_cap_pct;
+}
+
+static uint32_t
+epss_domain_cap_row(uint32_t d)
+{
+	uint32_t top = epss_saved_top[d];
+	if (epss_saved_base[d] == 0) {
+		return 0;
+	}
+	if (epss_thermal_zone == 1 && d == 2) {
+		return epss_row_for_max_khz(epss_saved_base[d], top, 2200000u);
+	}
+	if (epss_thermal_zone >= 2 && d >= 1) {
+		uint32_t cap_khz = (d == 2) ? 1900000u : 2500000u;
+		return epss_row_for_max_khz(epss_saved_base[d], top, cap_khz);
+	}
+	return top;
+}
+
+static uint32_t
+epss_domain_floor_row(uint32_t d, uint32_t cap_row)
+{
+	uint32_t min_mhz = (d == 0) ? epss_gov_silver_min_mhz :
+	    (d == 2) ? epss_gov_prime_min_mhz : epss_gov_main_min_mhz;
+	uint32_t row = epss_row_for_max_khz(epss_saved_base[d], cap_row, min_mhz * 1000u);
+	return row <= cap_row ? row : cap_row;
+}
+
+/* Dynamic load-based EPSS CPU governor (modeled on ios-hyper scmi_perf.c ef33be6).
+ * Scales A720/X4 down to floor after 100 ms of quiet (4 x 25 ms looks), jumps up
+ * immediately on load >= 60%/75% or on touch boost. Reduces idle CPU heat so gpu-2 stays cool. */
+#define CPU_GOV_LOOK_MS         25u
+#define CPU_GOV_DOWN_LOOKS      4u      /* 100 ms quiet before stepping down */
+#define CPU_GOV_SAY_MS          30000u
+
+static void
+epss_gov_thread(__unused void *param, __unused wait_result_t result)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint64_t idle_was[16] = { 0 };
+	uint64_t then = mach_absolute_time(), said = then;
+	uint32_t down[4] = { 0 }, down_most[4] = { 0 }, sets[4] = { 0 };
+	uint32_t min_mhz_seen[4] = { 99999, 99999, 99999, 99999 };
+	uint32_t max_mhz_seen[4] = { 0 };
+
+	for (unsigned int i = 0; i < topology->num_cpus && i < 16; i++) {
+		ml_cpu_idle_time((int)i, &idle_was[i]);
+	}
+	tell("cpufreq: dynamic EPSS governor started (look=%ums, down=%ums, min=%u/%u/%u MHz)\n",
+	    CPU_GOV_LOOK_MS, CPU_GOV_LOOK_MS * CPU_GOV_DOWN_LOOKS,
+	    epss_gov_silver_min_mhz, epss_gov_main_min_mhz, epss_gov_prime_min_mhz);
+
+	for (;;) {
+		delay_for_interval(CPU_GOV_LOOK_MS, NSEC_PER_MSEC);
+		uint64_t now = mach_absolute_time();
+		uint64_t dt = now - then;
+		then = now;
+		if (dt == 0) {
+			continue;
+		}
+		uint32_t busiest[4] = { 0 };
+		bool present[4] = { false, false, false, false };
+		for (unsigned int i = 0; i < topology->num_cpus && i < 16; i++) {
+			uint32_t d = domain_of(topology->cpus[i].phys_id);
+			if (d >= 4 || epss_saved_base[d] == 0) {
+				continue;
+			}
+			present[d] = true;
+			uint64_t idle = 0;
+			if (!ml_cpu_idle_time((int)i, &idle)) {
+				continue;
+			}
+			uint64_t didle = idle >= idle_was[i] ? (idle - idle_was[i]) : 0;
+			idle_was[i] = idle;
+			uint64_t busy = dt > didle ? (dt - didle) : 0;
+			uint32_t pct = (uint32_t)((busy * 100ULL) / dt);
+			if (pct > busiest[d]) {
+				busiest[d] = pct;
+			}
+		}
+		bool boosted = (now < __atomic_load_n(&cpu_boost_until, __ATOMIC_ACQUIRE));
+		for (uint32_t d = 0; d < 4; d++) {
+			if (!present[d] || epss_saved_base[d] == 0) {
+				continue;
+			}
+			uint32_t cap = epss_domain_cap_row(d);
+			uint32_t floor = epss_domain_floor_row(d, cap);
+			uint32_t at = epss_cur_row[d];
+			if (at > epss_saved_top[d]) {
+				at = cap;
+			}
+			uint32_t want;
+			if (boosted) {
+				want = cap;
+			} else {
+				uint32_t jump = (d == 2) ? 75u : 60u;
+				if (busiest[d] >= jump) {
+					want = cap;
+				} else {
+					uint32_t cur_khz = epss_row_khz(epss_saved_base[d], at);
+					uint32_t need_khz = (uint32_t)(((uint64_t)cur_khz * busiest[d] * 130ULL) / 10000ULL);
+					want = floor;
+					while (want < cap && epss_row_khz(epss_saved_base[d], want) < need_khz) {
+						want++;
+					}
+				}
+			}
+			if (want >= at || at > cap) {
+				if (want > cap) want = cap;
+				down[d] = 0;
+				down_most[d] = 0;
+			} else {
+				if (want > down_most[d]) down_most[d] = want;
+				if (++down[d] < CPU_GOV_DOWN_LOOKS) {
+					want = at;
+				} else {
+					want = down_most[d];
+					down[d] = 0;
+					down_most[d] = 0;
+				}
+			}
+			if (want != at) {
+				*(volatile uint32_t *)(epss_saved_base[d] + EPSS_PERF_STATE) = want;
+				epss_cur_row[d] = want;
+				sets[d]++;
+			}
+			uint32_t mhz = epss_row_khz(epss_saved_base[d], epss_cur_row[d]) / 1000u;
+			if (mhz < min_mhz_seen[d]) min_mhz_seen[d] = mhz;
+			if (mhz > max_mhz_seen[d]) max_mhz_seen[d] = mhz;
+		}
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(now - said, &ns);
+		if (ns >= (uint64_t)CPU_GOV_SAY_MS * NSEC_PER_MSEC) {
+			tell("cpufreq gov: d0=%u-%u(%u) d1=%u-%u(%u) d2=%u-%u(%u) d3=%u-%u(%u) MHz\n",
+			    min_mhz_seen[0] < 99999 ? min_mhz_seen[0] : 0, max_mhz_seen[0], sets[0],
+			    min_mhz_seen[1] < 99999 ? min_mhz_seen[1] : 0, max_mhz_seen[1], sets[1],
+			    min_mhz_seen[2] < 99999 ? min_mhz_seen[2] : 0, max_mhz_seen[2], sets[2],
+			    min_mhz_seen[3] < 99999 ? min_mhz_seen[3] : 0, max_mhz_seen[3], sets[3]);
+			for (uint32_t d = 0; d < 4; d++) {
+				min_mhz_seen[d] = 99999;
+				max_mhz_seen[d] = 0;
+				sets[d] = 0;
+			}
+			said = now;
+		}
+	}
 }
 
 /*
@@ -858,10 +1012,24 @@ ddr_raise(void)
 void
 hakios_cpufreq_touch_boost(void)
 {
+	uint64_t now = mach_absolute_time();
+	if (epss_gov_on) {
+		uint64_t chold = 0;
+		nanoseconds_to_absolutetime(250ULL * NSEC_PER_MSEC, &chold);
+		__atomic_store_n(&cpu_boost_until, now + chold, __ATOMIC_RELEASE);
+		for (uint32_t d = 1; d < 4; d++) {
+			if (epss_saved_base[d] != 0) {
+				uint32_t cap = epss_domain_cap_row(d);
+				if (epss_cur_row[d] < cap) {
+					*(volatile uint32_t *)(epss_saved_base[d] + EPSS_PERF_STATE) = cap;
+					epss_cur_row[d] = cap;
+				}
+			}
+		}
+	}
 	if (!ddr_voted || ddr_idle_enabled == 0) {
 		return;
 	}
-	uint64_t now = mach_absolute_time();
 	uint64_t hold = 0;
 	nanoseconds_to_absolutetime(450ULL * NSEC_PER_MSEC, &hold);
 	__atomic_store_n(&ddr_boost_until, now + hold, __ATOMIC_RELEASE);
@@ -936,6 +1104,16 @@ hakios_cpufreq_init(void)
 			uint64_t dl;
 			clock_interval_to_deadline(4000, NSEC_PER_MSEC, &dl);
 			thread_call_enter_delayed(epss_prime_retry_call, dl);
+		}
+	}
+	PE_parse_boot_argn("cpufreq_gov", &epss_gov_on, sizeof(epss_gov_on));
+	PE_parse_boot_argn("cpufreq_main_min_mhz", &epss_gov_main_min_mhz, sizeof(epss_gov_main_min_mhz));
+	PE_parse_boot_argn("cpufreq_prime_min_mhz", &epss_gov_prime_min_mhz, sizeof(epss_gov_prime_min_mhz));
+	if (!dry_run && epss_gov_on) {
+		thread_t gthread = THREAD_NULL;
+		if (kernel_thread_start(epss_gov_thread, NULL, &gthread) == KERN_SUCCESS) {
+			thread_set_thread_name(gthread, "cpufreq epss governor");
+			thread_deallocate(gthread);
 		}
 	}
 	/* membench has its own variable: when the boot-arg is absent, the cpufreq value (2 means on) must not start the benchmark */

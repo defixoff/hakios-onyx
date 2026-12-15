@@ -2359,6 +2359,15 @@ hm_boot_arg_set(const char *what)
 					/* v19.5 default: route CoreAnimation passes to on-chip GMEM SRAM on Adreno 825. */
 					setenv("TU_AUTOTUNE_FLAGS", "big_gmem,tune_small", 0);
 				}
+				if ((at = strstr(args, "m2v_pools=")) != NULL) {
+					strlcpy(value, at + 10, sizeof(value));
+					value[strcspn(value, " ")] = 0;
+					if (value[0] != '\0' && strcmp(value, "0") != 0) {
+						setenv("METAL2VULKAN_SPARE_COMMAND_POOLS", value, 1);
+					}
+				} else {
+					setenv("METAL2VULKAN_SPARE_COMMAND_POOLS", "16", 0);
+				}
 			} else {
 				setenv("TU_AUTOTUNE_ALGO", "prefer_gmem", 0);
 				setenv("TU_BIG_GMEM_DRAWS", "2", 0);

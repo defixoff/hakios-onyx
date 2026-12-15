@@ -1416,6 +1416,133 @@ onyx_bitbang_thp_read(uint32_t address, uint8_t *out, uint32_t frame_bytes,
 	return true;
 }
 
+/* P0-4: Column-windowed THP bitbang read (18x39 column-major, 78B/col).
+ * Reads 16B header first; on same_seq returns in ~70 us. On new seq, reads only
+ * columns [x0..x1] (~390-546B = ~1.8-2.3 ms instead of 1468B = 6.3 ms) and zeroes
+ * outside columns so onyx_thp_process() runs unchanged. */
+static bool
+onyx_bitbang_thp_window_read(uint32_t address, uint8_t *out, uint32_t frame_bytes,
+    bool seq_init, uint16_t last_seq, uint32_t x0, uint32_t x1, bool *same_seq_out)
+{
+	*same_seq_out = false;
+	if (onyx_spi_transfer != onyx_bitbang_transfer || onyx_bb_delay_us != 0 || frame_bytes < ONYX_NVT_THP_HDR) {
+		return false;
+	}
+	if (x0 == 0 && x1 >= ONYX_NVT_THP_X - 1) {
+		return onyx_bitbang_thp_read(address, out, frame_bytes, seq_init, last_seq, same_seq_out);
+	}
+	if (!onyx_nvt_set_page(address)) {
+		return false;
+	}
+	vm_offset_t io_base = (onyx_posted_active && onyx_tlmm_fast != 0) ? onyx_tlmm_fast : onyx_tlmm;
+	volatile uint32_t *clk_reg = (volatile uint32_t *)GPIO_IO(io_base, ONYX_PIN_CLK);
+	volatile uint32_t *miso_reg = (volatile uint32_t *)GPIO_IO(io_base, ONYX_PIN_MISO);
+	volatile uint32_t *mosi_reg = (volatile uint32_t *)GPIO_IO(io_base, ONYX_PIN_MOSI);
+
+	onyx_gpio_set(ONYX_PIN_CS, false);
+	(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CS));
+
+	uint8_t addr_byte = (uint8_t)(address & 0x7f);
+	for (int bit = 7; bit >= 0; bit--) {
+		*mosi_reg = (addr_byte >> bit & 1u) ? 2u : 0u;
+		(void)*clk_reg;
+		*clk_reg = 2u;
+		(void)*clk_reg;
+		(void)*miso_reg;
+		*clk_reg = 0u;
+	}
+	*mosi_reg = 0u;
+	(void)*mosi_reg;
+	for (int bit = 0; bit < 8; bit++) {
+		*clk_reg = 2u; (void)*miso_reg; *clk_reg = 0u;
+	}
+	out[0] = addr_byte;
+	for (uint32_t i = 1; i <= 16; i++) {
+		uint32_t b = 0;
+		*clk_reg = 2u; b = (*miso_reg & 1u) << 7; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u) << 6; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u) << 5; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u) << 4; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u) << 3; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u) << 2; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u) << 1; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u);      *clk_reg = 0u;
+		out[i] = (uint8_t)b;
+	}
+	if (seq_init && out[1] == 0xa5 && out[2] == 0x5c) {
+		uint16_t hdr_seq = (uint16_t)(out[3] | ((uint16_t)out[4] << 8));
+		if (hdr_seq == last_seq) {
+			onyx_gpio_set(ONYX_PIN_CS, true);
+			(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CS));
+			*same_seq_out = true;
+			return true;
+		}
+	}
+	const uint32_t col_bytes = ONYX_NVT_THP_Y * 2u;
+	uint32_t win_off = ONYX_NVT_THP_HDR + x0 * col_bytes;
+	uint32_t win_end = ONYX_NVT_THP_HDR + (x1 + 1u) * col_bytes;
+	if (win_end > frame_bytes) win_end = frame_bytes;
+	if (x0 == 0) {
+		for (uint32_t i = 17; i <= win_end; i++) {
+			uint32_t b = 0;
+			*clk_reg = 2u; b = (*miso_reg & 1u) << 7; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u) << 6; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u) << 5; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u) << 4; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u) << 3; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u) << 2; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u) << 1; *clk_reg = 0u;
+			*clk_reg = 2u; b |= (*miso_reg & 1u);      *clk_reg = 0u;
+			out[i] = (uint8_t)b;
+		}
+		onyx_gpio_set(ONYX_PIN_CS, true);
+		(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CS));
+		if (win_end < frame_bytes) {
+			memset(out + 1 + win_end, 0, frame_bytes - win_end);
+		}
+		return true;
+	}
+	onyx_gpio_set(ONYX_PIN_CS, true);
+	(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CS));
+
+	memset(out + 1 + ONYX_NVT_THP_HDR, 0, frame_bytes - ONYX_NVT_THP_HDR);
+	uint32_t sub_addr = address + win_off;
+	if (!onyx_nvt_set_page(sub_addr)) {
+		return false;
+	}
+	onyx_gpio_set(ONYX_PIN_CS, false);
+	(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CS));
+	uint8_t sub_byte = (uint8_t)(sub_addr & 0x7f);
+	for (int bit = 7; bit >= 0; bit--) {
+		*mosi_reg = (sub_byte >> bit & 1u) ? 2u : 0u;
+		(void)*clk_reg;
+		*clk_reg = 2u;
+		(void)*clk_reg;
+		(void)*miso_reg;
+		*clk_reg = 0u;
+	}
+	*mosi_reg = 0u;
+	(void)*mosi_reg;
+	for (int bit = 0; bit < 8; bit++) {
+		*clk_reg = 2u; (void)*miso_reg; *clk_reg = 0u;
+	}
+	for (uint32_t i = win_off; i < win_end; i++) {
+		uint32_t b = 0;
+		*clk_reg = 2u; b = (*miso_reg & 1u) << 7; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u) << 6; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u) << 5; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u) << 4; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u) << 3; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u) << 2; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u) << 1; *clk_reg = 0u;
+		*clk_reg = 2u; b |= (*miso_reg & 1u);      *clk_reg = 0u;
+		out[1 + i] = (uint8_t)b;
+	}
+	onyx_gpio_set(ONYX_PIN_CS, true);
+	(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CS));
+	return true;
+}
+
 /* Match CTP_SPI_READ: writes (length + 1) bytes and skips command + dummy byte in rx[2..]. */
 static bool
 onyx_nvt_read(uint32_t address, uint8_t *data, uint32_t length)
@@ -2117,6 +2244,10 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 	uint32_t same_streak = 0;
 	uint64_t spi_full_us_sum = 0;
 	uint32_t spi_full_cnt = 0;
+	uint32_t spi_win_cnt = 0;
+	uint32_t win_streak = 0;
+	uint32_t touch_window = 1;
+	PE_parse_boot_argn("onyx_touch_window", &touch_window, sizeof(touch_window));
 	uint32_t coord_silent_while_thp = 0;
 	onyx_nvt_invalidate_page_cache();
 	for (;;) {
@@ -2157,11 +2288,34 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 				}
 			}
 		}
-		/* Streaming THP fallback path (16B header check + in-place payload stream if new seq). */
+		/* Streaming THP path (P0-4: column-windowed read during active touch, full scan every 4th frame). */
 		if (!skip_full && onyx_spi_transfer == onyx_bitbang_transfer && onyx_bb_delay_us == 0) {
 			bool same_seq = false;
-			if (onyx_bitbang_thp_read(ONYX_NVT_THP_BUF, thp_pkt, ONYX_NVT_THP_FRAME_BYTES,
-			    seq_init, last_seq, &same_seq)) {
+			uint32_t wx0 = 0, wx1 = ONYX_NVT_THP_X - 1u;
+			bool use_win = false;
+			if (touch_window && seq_init && win_streak < 3u) {
+				uint32_t cmin = ONYX_NVT_THP_X, cmax = 0;
+				unsigned nact = 0;
+				for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
+					if (onyx_contact[id].down) {
+						uint32_t col = (onyx_contact[id].x * (ONYX_NVT_THP_X - 1u) + 32767u) / 65535u;
+						if (col < cmin) cmin = col;
+						if (col > cmax) cmax = col;
+						nact++;
+					}
+				}
+				if (nact > 0) {
+					uint32_t lo = cmin >= 2u ? cmin - 2u : 0u;
+					uint32_t hi = (cmax + 2u < ONYX_NVT_THP_X) ? (cmax + 2u) : (ONYX_NVT_THP_X - 1u);
+					if (hi - lo + 1u <= 10u) {
+						wx0 = lo;
+						wx1 = hi;
+						use_win = true;
+					}
+				}
+			}
+			if (onyx_bitbang_thp_window_read(ONYX_NVT_THP_BUF, thp_pkt, ONYX_NVT_THP_FRAME_BYTES,
+			    seq_init, last_seq, wx0, wx1, &same_seq)) {
 				used_stream = true;
 				if (same_seq) {
 					onyx_thp_same_seq++;
@@ -2171,6 +2325,12 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 				} else {
 					spi_full_us_sum += onyx_micros_now() - looked;
 					spi_full_cnt++;
+					if (use_win) {
+						spi_win_cnt++;
+						win_streak++;
+					} else {
+						win_streak = 0;
+					}
 				}
 			}
 		} else if (!skip_full && seq_init && onyx_nvt_read(ONYX_NVT_THP_BUF, thp_hdr, 17)) {
@@ -2240,12 +2400,13 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 		before = looked;
 		if (polls % (60 * (1000000 / poll_us)) == 0) {
 			uint32_t spi_avg = spi_full_cnt ? (uint32_t)(spi_full_us_sum / spi_full_cnt) : 0;
-			printf("onyx-touch: %u reads in %u polls, %u pts, irq=%u (ok=%u same=%u crc_bad=%u hdr_bad=%u max_v=%d spi=%uus seq=%#x)\n",
+			printf("onyx-touch: %u reads in %u polls, %u pts, irq=%u (ok=%u same=%u win=%u crc_bad=%u hdr_bad=%u max_v=%d spi=%uus seq=%#x)\n",
 			    reads, polls, touches, onyx_gpio_get(ONYX_PIN_IRQ),
-			    onyx_thp_ok, onyx_thp_same_seq, onyx_thp_crc_bad, onyx_thp_hdr_bad, onyx_thp_max_v, spi_avg, last_seq);
+			    onyx_thp_ok, onyx_thp_same_seq, spi_win_cnt, onyx_thp_crc_bad, onyx_thp_hdr_bad, onyx_thp_max_v, spi_avg, last_seq);
 			onyx_thp_max_v = 0;
 			spi_full_us_sum = 0;
 			spi_full_cnt = 0;
+			spi_win_cnt = 0;
 		}
 		{
 			/* Adaptive 240Hz+ polling: 1000 us target while touching + 250 ms tail, 400 us backoff on same-seq. */
@@ -2264,21 +2425,28 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 			uint32_t sleep_us;
 			if (hot) {
 				if (!skip_full && last_new_seq_us != 0 && frame_period_us >= 3500) {
-					/* Phase-lock just AFTER next NT38771 seq update (+150 us) to slash wasted same_seq polls. */
-					uint64_t next_due = last_new_seq_us + frame_period_us + 150u;
+					/* Phase-lock just AFTER next NT38771 seq update (+200 us) to slash wasted same_seq polls. */
+					uint64_t next_due = last_new_seq_us + frame_period_us + 200u;
 					sleep_us = (next_due > now_us) ? (uint32_t)(next_due - now_us) : 150u;
-					if (sleep_us > 4500u) sleep_us = 4500u;
+					if (sleep_us > frame_period_us) sleep_us = frame_period_us;
 				} else if (skip_full) {
-					sleep_us = (same_streak >= 2u) ? 1100u : 700u;
+					sleep_us = (same_streak >= 2u) ? 1100u : 650u;
 				} else {
 					uint64_t elapsed = now_us - looked;
 					sleep_us = elapsed < 1000u ? (uint32_t)(1000u - elapsed) : 150u;
 				}
 			} else {
-				/* Idle (no finger > 250 ms): 8 ms cadence (125 Hz) catches touch-down within 1 frame while slashing idle SPI/CPU burn. */
-				uint32_t idle_target = poll_us > 8000u ? poll_us : 8000u;
-				uint64_t elapsed = now_us - looked;
-				sleep_us = elapsed < idle_target ? (uint32_t)(idle_target - elapsed) : 500u;
+				/* Idle (no finger > 250 ms): phase-locked 1-2x frame_period (~12-16 ms) cuts same_seq & idle CPU burn. */
+				if (!skip_full && last_new_seq_us != 0 && frame_period_us >= 3500) {
+					uint32_t mult = (frame_period_us < 10000u) ? 2u : 1u;
+					uint64_t next_due = last_new_seq_us + (uint64_t)frame_period_us * mult + 250u;
+					sleep_us = (next_due > now_us) ? (uint32_t)(next_due - now_us) : 500u;
+					if (sleep_us > 16500u) sleep_us = 16500u;
+				} else {
+					uint32_t idle_target = poll_us > 8000u ? poll_us : 8000u;
+					uint64_t elapsed = now_us - looked;
+					sleep_us = elapsed < idle_target ? (uint32_t)(idle_target - elapsed) : 500u;
+				}
 			}
 
 			delay_for_interval(sleep_us, NSEC_PER_USEC);
