@@ -4,18 +4,20 @@ English · [Русский](README.ru.md)
 
 **iOS 16.5 (Apple's open-source Darwin / XNU 8796.121.2) running natively on Xiaomi Redmi Turbo 4 Pro / POCO F7 (`onyx`, Qualcomm SM8735, Adreno 825)** — 100% RAM-only via `fastboot boot`, nothing is flashed to the phone, and a reboot returns cleanly to Android.
 
-## Onyx Port Highlights (verified on live hardware, 2026-12-06 — `v17`)
+## Onyx Port Highlights (verified on live hardware, 2026-12-15 — `v33–v35`)
 
 | Subsystem | Status | Verified Details |
 |---|---|---|
-| **Boot & Loader** | Working | U-Boot (`onyx-boot.img`) → `xnuloader` → XNU 8796 (`hakios-kernel`) → `launchd` → `backboardd` → **iOS 16.5 SpringBoard**; 756-file pre-baked shader cache (`m2v-cache-a825`, ~31s cold start) |
-| **GPU (Adreno 825, `gen8_6_0`)** | Working | `drivers/gpu/hakios.onyx_adreno.c` (**1150 MHz**, `adreno_speed=11`, **`hub_clk=600 MHz`**, **LLCC**, **UBWC**) + `HakiosGPU` (O(1) BO buckets, 15 µs IRQ micro-spin) + `metal2vulkan` → Mesa Turnip (**100% GMEM** via `prefer_gmem` + `big_gmem,tune_small`); **peak `GPU work` 10.28 ms**, **0 GPU faults/hangs** (`9 341` IRQ, 86 ms GMU+GX+RSCC recovery) |
-| **Display (120 Hz + QSEED4 + 0 Flicker)** | Working | DPU v10 `VIG0` + hardware **QSEED4 v3.4** (`1125×2436 → 1280×2772`), triple-buffered `cont_splash` (`fb_flip=1 fb_hwscale=1 fb_direct=0`, **`fb_threads=6`**, `832 µs` avg / `918 µs` peak, **0 flicker / 0 tearing**); **66.4 avg FPS** (`8 153` frames in 3 min, **82.7% `< 18 ms`**, only `46` frames `>= 35 ms`) |
-| **CPU & Memory** | Working | **7 cores**: 6× Cortex-A720 + prime **Cortex-X4** (`bootcpu=1 cpus=7 small_cores=0`), SM8735 4-domain EPSS (`drivers/power/hakios.cpufreq.c`, **2016 / 2803 / 2956–3206 / 3014 MHz**), LPDDR5X max RPMh vote (`ddr=2`, **55.3 GB/s**) |
-| **Touchscreen (Novatek NT38771)** | Working | `drivers/input/hakios.onyx_touch.c` — CSOT firmware reload on warm boot, **header-first 16B `seq` check + 8×-unrolled register-pinned SPI** + adaptive **250 Hz** polling (**7 ms** avg latency, `crc_bad=0`, TE/GPIO78 preserved), `EINTR`-safe `inject.c` |
-| **Hardware Buttons** | Working | `drivers/input/hakios.buttons.c` (`buttons_board=onyx`) — Power, Vol+, Vol- via SPMI arbiter v7 (`125 Hz`, `7 µs`/read) |
+| **Boot & Loader** | Working | U-Boot (`onyx-boot.img`) → `xnuloader` → XNU 8796 (`hakios-kernel`) → `launchd` → `backboardd` (RT `THREAD_TIME_CONSTRAINT_POLICY`) → **iOS 16.5 SpringBoard**; 756-file pre-baked shader cache (`m2v-cache-a825`), **0 shutdown panic** (`ath12k` clean unload) |
+| **Display (120 Hz + APPS SMMU Direct Scanout)** | Working | DPU v10 `VIG0` + **QSEED4 v3.4** (`1125×2436 → 1280×2772`) + **APPS SMMU Direct Scanout** (`fb_direct=1`, `smmu=1/0`, `11–14 µs` driver time, **0 CPU copies / 0 flicker / 0 SMMU faults**), triple-buffered `QuartzCore` via `swapWaitPoll` (**`dsids=3`**, **`gsync=0.00 ms`** on 100% of windows); up to **89.4 avg / 109 peak FPS**, **97.7% `< 18 ms`** |
+| **GPU (Adreno 825, `gen8_6_0`)** | Working | `drivers/gpu/hakios.onyx_adreno.c` (**1150 MHz**, `adreno_speed=11`, `hub_clk=600 MHz`, **A8XX 6-bit LLCC**, **UBWC 87%+**, load + frame-budget governor `gpu_gov=1`) + `HakiosGPU` (pre-warmed O(1) `gKept` + 128 MB background `spareThread`, `gpu_fair_ms=8`) + `metal2vulkan` (`DontCare::Discarded`, `BatchOrderPolicy::Ends`, `AtCall`) → Mesa Turnip (100% GMEM, IB coalescing); **`GPU work` 3.96 ms avg**, **0 GPU faults/hangs** |
+| **Wi-Fi 7 (Qualcomm WCN7750 `peach`)** | Working | Linux 7.0.14 `ath12k` (`QCC2072` profile) over WPSS `PAS_ID=6`, APPS SMMU SID `0x1400`, hardware **MSI IRQ** (GIC SPI `768..799`), pinned to CPU 0 (`wifi_cpu=0`) — scan, WPA2-PSK 4-way handshake, CCMP, DHCP, live Safari browsing (`en0` + `HakiosWLAN`) |
+| **CPU, Memory & Thermals** | Working | **7 cores** (6× Cortex-A720 + prime Cortex-X4, `bootcpu=1 cpus=7`), 4-domain EPSS (`cpufreq_main_mhz=2550`, `prime=2000`, `silver=1800`), LPDDR5X max RPMh vote (`ddr=2`, **55.3 GB/s**), **TSENS 39/39** (`thermal=1`, hysteresis GPU/CPU DVFS: **`gpu-2 ≤ 86.4 °C`**, **`ddr-0 ≤ 77.2 °C`**, 0 `thermal_stop`) |
+| **Battery (TI BQ27Z561)** | Working | Native `IOPMPowerSource` via `TI BQ27Z561` (`0x55`, `battery=1`) — live SoC %, voltage, current, temperature |
+| **Touchscreen (Novatek NT38771)** | Working | `drivers/input/hakios.onyx_touch.c` — CSOT firmware reload, **header-first + 24-frame column-windowed streaming SPI** (`±2` single-finger window, **3.49 ms** avg SPI latency, `crc_bad=0`), adaptive 240+ Hz polling, `EINTR`-safe `inject.c` |
+| **Hardware Buttons** | Working | `drivers/input/hakios.buttons.c` (`buttons_board=onyx`) — Power, Vol+, Vol− via SPMI arbiter v7 (`125 Hz`, `7 µs`/read) |
 
-Full device documentation, SoC address map, and RAM-only boot guide: **[devices/onyx/README.md](devices/onyx/README.md)** · **[devices/onyx/device.conf](devices/onyx/device.conf)**.
+Full device documentation, SoC address map, and RAM-only boot guide: **[devices/onyx/README.md](devices/onyx/README.md)** · **[devices/onyx/device.conf](devices/onyx/device.conf)** · **[WIFI-BRINGUP.md](WIFI-BRINGUP.md)**.
 
 ### Quick Build & RAM-Only Boot
 
@@ -27,7 +29,7 @@ EPOCH=$(date +%s)
 python3 xnuloader/mkpayload.py -o run-onyx.bin \
   kernel=hakios-kernel \
   ramdisk=userland/root.apfs \
-  --cmdline "rd=md0 bootcpu=1 cpus=7 small_cores=0 cpufreq=1 ddr=2 fb_flip=1 fb_hwscale=1 fb_direct=0 fb_threads=6 gpu_hub_mhz=600 tu_autotune_algo=prefer_gmem tu_autotune_flags=big_gmem,tune_small tu_big_gmem=2 loader_return_after=300 epoch=${EPOCH} gpu=1 adreno_speed=11 metal=1 metal_m2v=1 gpu_recover=1 anim_max=1 fb_hz=120 fb_ca_hz=120 ca_metallib=/redwood/share/ca-share/QuartzCore-default.metallib buttons=1 buttons_board=onyx touchscreen=1"
+  --cmdline "rd=md0 bootcpu=1 cpus=7 cpufreq=1 ddr=2 gpu=1 adreno_speed=11 metal=1 metal_m2v=1 gpu_recover=1 gpu_hub_mhz=600 fb_direct=1 fb_measure=1 fb_hz=120 fb_ca_hz=120 ca_vbl=1 anim_max=1 buttons=1 buttons_board=onyx touchscreen=1 wifi=1 wifi_again=1 thermal=1 battery=1 launchd_quiet=1 wallpaper_freeze=1 loader_return_after=300 epoch=${EPOCH} caenv=CA_BACKDROP_SCALE=0p25 ca_metallib=/redwood/share/ca-share/QuartzCore-default.metallib"
 
 fastboot boot onyx-boot.img          # wait ~6s for product: xnuloader
 fastboot oem ramdisk
@@ -35,7 +37,6 @@ fastboot stage userland/system.apfs
 fastboot stage run-onyx.bin
 fastboot oem run
 ```
-
 ---
 
 # HakiOS
