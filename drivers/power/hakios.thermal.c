@@ -359,18 +359,22 @@ look(void)
 			    ddr_hot != INT32_MIN ? (ddr_hot < 0 ? -ddr_hot % 10 : ddr_hot % 10) : 0, batt_c, cap);
 		}
 		int new_cpu_z = thermal_cpu_zone;
-		/* v41: SM8735 vendor passive trip is 105 C (emerg 118-120 C in onyx-live.dtb).
-		 * Avoid throttling a cool phone (batt 28-30 C) on brief 88-95 C silicon junction spikes. */
-		if (cpu_hot != INT32_MIN || soft_z1 || soft_z2) {
+		/* v42: Decouple CPU thermal zone from DDR temperature (DDR stays on GPU zone);
+		 * CPU is governed strictly by CPU junction (98/103 C) and battery (44/46 C). */
+		bool batt_z1 = (batt_c >= 44 && batt_c < 100);
+		bool batt_z2 = (batt_c >= 46 && batt_c < 100);
+		bool batt_clear_z1 = (batt_c < 42 || batt_c >= 100);
+		bool batt_clear_z2 = (batt_c < 44 || batt_c >= 100);
+		if (cpu_hot != INT32_MIN || batt_z1 || batt_z2) {
 			if (thermal_cpu_zone == 0) {
-				if ((cpu_hot != INT32_MIN && cpu_hot >= 1030) || soft_z2) new_cpu_z = 2;
-				else if ((cpu_hot != INT32_MIN && cpu_hot >= 980) || soft_z1) new_cpu_z = 1;
+				if ((cpu_hot != INT32_MIN && cpu_hot >= 1030) || batt_z2) new_cpu_z = 2;
+				else if ((cpu_hot != INT32_MIN && cpu_hot >= 980) || batt_z1) new_cpu_z = 1;
 			} else if (thermal_cpu_zone == 1) {
-				if ((cpu_hot != INT32_MIN && cpu_hot >= 1030) || soft_z2) new_cpu_z = 2;
-				else if ((cpu_hot == INT32_MIN || cpu_hot < 920) && soft_clear_z1) new_cpu_z = 0;
+				if ((cpu_hot != INT32_MIN && cpu_hot >= 1030) || batt_z2) new_cpu_z = 2;
+				else if ((cpu_hot == INT32_MIN || cpu_hot < 920) && batt_clear_z1) new_cpu_z = 0;
 			} else {
-				if ((cpu_hot == INT32_MIN || cpu_hot < 920) && soft_clear_z1) new_cpu_z = 0;
-				else if ((cpu_hot == INT32_MIN || cpu_hot < 970) && soft_clear_z2) new_cpu_z = 1;
+				if ((cpu_hot == INT32_MIN || cpu_hot < 920) && batt_clear_z1) new_cpu_z = 0;
+				else if ((cpu_hot == INT32_MIN || cpu_hot < 970) && batt_clear_z2) new_cpu_z = 1;
 			}
 		}
 		bool cpu_emerg = (new_cpu_z == 2 && cpu_hot != INT32_MIN && cpu_hot >= 1060);
