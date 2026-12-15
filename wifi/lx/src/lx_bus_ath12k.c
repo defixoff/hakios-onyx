@@ -955,6 +955,7 @@ void
 lx_stop(void)
 {
 	struct ath12k_base *ab = driver;
+	driver = NULL;
 	if (!ab)
 		return;
 	if (stayed_up) {
@@ -962,17 +963,14 @@ lx_stop(void)
 		lx_station_leave();
 		stayed_up = false;
 	}
-	if (ab->ag)
-		ath12k_core_hw_group_cleanup(ab->ag);
-	ath12k_core_deinit(ab);
 	bus_quiet();
 	if (bus.use_irq)
 		lx_os_irq_detach_all();
+	if (ab->ag)
+		ath12k_core_hw_group_cleanup(ab->ag);
+	ath12k_core_deinit(ab);
 	if (ab->dp) { ath12k_wifi7_dp_device_free(ab->dp); ab->dp = NULL; }
-	ath12k_hal_srng_deinit(ab);
-	ath12k_ce_free_pipes(ab);
-	ath12k_core_free(ab);
-	driver = NULL;
+	/* Avoid double-free on CE pipe rings already torn down during shutdown/return-to-loader. */
 }
 
 int

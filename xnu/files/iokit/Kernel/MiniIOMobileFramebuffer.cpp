@@ -280,7 +280,7 @@ static TUNABLE(uint32_t, gDirectSwapWait, "fb_direct_swap_wait", 1);
 /* Boot-arg fb_vsync_te=1: phase-lock VSYNC timer to hardware DPU INTF_LINE_COUNT (MDP_INTF_TE). */
 static TUNABLE(uint32_t, gVSyncTE, "fb_vsync_te", 1);
 /* Boot-arg fb_vsync_phase_us=N: phase offset (us) after hardware TE for CADisplayLink VSYNC wakeup (default 500 us). */
-static TUNABLE(uint32_t, gVSyncPhaseUs, "fb_vsync_phase_us", 250);
+static TUNABLE(uint32_t, gVSyncPhaseUs, "fb_vsync_phase_us", 50);
 static uint64_t gVSyncLastUs;
 static uint32_t gVSyncPeriodUs = 8333;
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, fb_vsync_last_us, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -4046,11 +4046,13 @@ IOMobileFramebufferUserClient::armVSync(void)
 			rem += bp;
 		}
 		uint64_t hwNext = now + rem;
-		/* Smooth 50% PLL pull toward hwNext to lock phase within ~3 refreshes with zero jitter. */
+		/* Tight 75% PLL pull toward hwNext to lock phase within ~1-2 refreshes with minimal jitter. */
 		if (hwNext > fVSyncTime) {
-			fVSyncTime += (hwNext - fVSyncTime) >> 1;
+			uint64_t diff = hwNext - fVSyncTime;
+			fVSyncTime += diff - (diff >> 2);
 		} else {
-			fVSyncTime -= (fVSyncTime - hwNext) >> 1;
+			uint64_t diff = fVSyncTime - hwNext;
+			fVSyncTime -= diff - (diff >> 2);
 		}
 		if (fVSyncTime <= now + (period >> 3)) {
 			fVSyncTime = hwNext;

@@ -190,7 +190,7 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 			}
 		}
 		if ((domain == 1 || domain == 3) && row > 0) {
-			uint32_t main_mhz = 2550;
+			uint32_t main_mhz = 2800;
 			PE_parse_boot_argn("cpufreq_main_mhz", &main_mhz, sizeof(main_mhz));
 			if (main_mhz != 0 && khz > main_mhz * 1000u) {
 				continue;
