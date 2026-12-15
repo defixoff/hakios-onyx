@@ -2335,7 +2335,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 			uint32_t wx0 = 0, wx1 = ONYX_NVT_THP_X - 1u;
 			uint32_t wy0 = 0, wy1 = ONYX_NVT_THP_Y - 1u;
 			bool use_win = false;
-			if (touch_window && seq_init && win_streak < 32u) {
+			if (touch_window && seq_init && win_streak < 64u) {
 				uint32_t cmin = ONYX_NVT_THP_X, cmax = 0;
 				uint32_t rmin = ONYX_NVT_THP_Y, rmax = 0;
 				unsigned nact = 0;
@@ -2352,7 +2352,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 				}
 				if (nact > 0) {
 					uint32_t pad = (nact == 1u) ? 2u : 3u;
-					uint32_t ypad = (nact == 1u) ? 4u : 5u;
+					uint32_t ypad = (nact == 1u) ? 3u : 5u;
 					uint32_t lo = cmin >= pad ? cmin - pad : 0u;
 					uint32_t hi = (cmax + pad < ONYX_NVT_THP_X) ? (cmax + pad) : (ONYX_NVT_THP_X - 1u);
 					uint32_t ylo = rmin >= ypad ? rmin - ypad : 0u;
@@ -2362,7 +2362,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 						wy0 = ylo; wy1 = yhi;
 						last_wx0 = lo; last_wx1 = hi;
 						last_wy0 = ylo; last_wy1 = yhi;
-						win_tail = 5u;
+						win_tail = 8u;
 						use_win = true;
 					}
 				} else if (win_tail > 0 && last_wx1 > last_wx0) {

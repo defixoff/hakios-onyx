@@ -2416,6 +2416,9 @@ hm_boot_arg_set(const char *what)
 			}
 		}
 		/* boot-arg m2v_utrace=1: Turnip's GPU trace of every render pass (u_trace) into a file, printed during the run */
+		if (hm_boot_arg_set("m2v_render_worker=1")) {
+			setenv("M2V_RENDER_WORKER", "1", 1);
+		}
 		if (hm_boot_arg_set("m2v_utrace=1")) {
 			setenv("MESA_GPU_TRACES", "print", 1);
 			setenv("MESA_GPU_TRACEFILE", "/private/var/tmp/m2v-utrace.txt", 1);
@@ -2529,7 +2532,7 @@ hm_boot_arg_set(const char *what)
 					native_bridge_metal_formats(formats, sizeof(formats));
 					hm_print("metal2vulkan: %s | %s\n", status, formats);
 					if (native_bridge_metal_timing_delta != NULL) {
-						char tbuf[320] = "";
+						char tbuf[640] = "";
 						if (native_bridge_metal_timing_delta(tbuf, sizeof(tbuf)) > 0)
 							hm_print("metal2vulkan: timing %s\n", tbuf);
 					}

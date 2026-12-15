@@ -300,7 +300,7 @@ hakios_cpufreq_set_thermal_cap(int zone)
 		return;
 	}
 	epss_thermal_zone = zone;
-	epss_cap_pct = (zone == 0) ? 100 : (zone == 1) ? 85 : 75;
+	epss_cap_pct = (zone == 0) ? 100 : (zone == 1) ? 90 : 80;
 	/* Never throttle domain 0 (Silver / CPU0 Wi-Fi). On SM8735: 1,3 = Gold A720, 2 = Prime X4. */
 	uint32_t live_mhz[4] = { 0, 0, 0, 0 };
 	for (uint32_t d = 1; d < 4; d++) {
@@ -309,9 +309,9 @@ hakios_cpufreq_set_thermal_cap(int zone)
 		}
 		uint32_t target = epss_saved_top[d];
 		if (zone == 1 && d == 2) {
-			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], 2200000u);
+			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], 2000000u);
 		} else if (zone >= 2) {
-			uint32_t cap_khz = (d == 2) ? 1900000u : 2500000u;
+			uint32_t cap_khz = (d == 2) ? 1800000u : 2300000u;
 			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], cap_khz);
 		}
 		*(volatile uint32_t *)(epss_saved_base[d] + EPSS_PERF_STATE) = target;

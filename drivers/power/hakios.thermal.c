@@ -361,22 +361,22 @@ look(void)
 		int new_cpu_z = thermal_cpu_zone;
 		if (cpu_hot != INT32_MIN || soft_z1 || soft_z2) {
 			if (thermal_cpu_zone == 0) {
-				if ((cpu_hot != INT32_MIN && cpu_hot >= 900) || soft_z2) new_cpu_z = 2;
-				else if ((cpu_hot != INT32_MIN && cpu_hot >= 850) || soft_z1) new_cpu_z = 1;
+				if ((cpu_hot != INT32_MIN && cpu_hot >= 930) || soft_z2) new_cpu_z = 2;
+				else if ((cpu_hot != INT32_MIN && cpu_hot >= 880) || soft_z1) new_cpu_z = 1;
 			} else if (thermal_cpu_zone == 1) {
-				if ((cpu_hot != INT32_MIN && cpu_hot >= 900) || soft_z2) new_cpu_z = 2;
-				else if ((cpu_hot == INT32_MIN || cpu_hot < 800) && soft_clear_z1) new_cpu_z = 0;
+				if ((cpu_hot != INT32_MIN && cpu_hot >= 930) || soft_z2) new_cpu_z = 2;
+				else if ((cpu_hot == INT32_MIN || cpu_hot < 830) && soft_clear_z1) new_cpu_z = 0;
 			} else {
-				if ((cpu_hot == INT32_MIN || cpu_hot < 800) && soft_clear_z1) new_cpu_z = 0;
-				else if ((cpu_hot == INT32_MIN || cpu_hot < 850) && soft_clear_z2) new_cpu_z = 1;
+				if ((cpu_hot == INT32_MIN || cpu_hot < 830) && soft_clear_z1) new_cpu_z = 0;
+				else if ((cpu_hot == INT32_MIN || cpu_hot < 880) && soft_clear_z2) new_cpu_z = 1;
 			}
 		}
-		bool cpu_emerg = (new_cpu_z == 2 && cpu_hot != INT32_MIN && cpu_hot >= 940);
+		bool cpu_emerg = (new_cpu_z == 2 && cpu_hot != INT32_MIN && cpu_hot >= 960);
 		if (new_cpu_z != thermal_cpu_zone &&
 		    (cpu_emerg || last_cpu_zone_at == 0 || (now_dvfs - last_cpu_zone_at) >= cpu_dwell_ticks)) {
 			last_cpu_zone_at = now_dvfs;
 			thermal_cpu_zone = new_cpu_z;
-			thermal_cpu_cap_pct = (new_cpu_z == 0) ? 100 : (new_cpu_z == 1) ? 85 : 75;
+			thermal_cpu_cap_pct = (new_cpu_z == 0) ? 100 : (new_cpu_z == 1) ? 90 : 80;
 			if (hakios_cpufreq_set_thermal_cap != NULL) {
 				hakios_cpufreq_set_thermal_cap(new_cpu_z);
 			}
