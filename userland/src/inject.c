@@ -154,6 +154,26 @@ my_ignore_update_p(void *display, void *update)
 static uintptr_t
 my_begin_update(void *display, void *update)
 {
+	static int rt_set = 0;
+	if (!rt_set) {
+		rt_set = 1;
+		pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+		thread_precedence_policy_data_t prec = { .importance = 63 };
+		thread_policy_set(mach_thread_self(), THREAD_PRECEDENCE_POLICY,
+		    (thread_policy_t)&prec, THREAD_PRECEDENCE_POLICY_COUNT);
+		mach_timebase_info_data_t tb = { 1, 1 };
+		mach_timebase_info(&tb);
+		uint64_t us_to_abs = (1000ULL * tb.denom) / (tb.numer ? tb.numer : 1);
+		if (us_to_abs == 0) us_to_abs = 24;
+		thread_time_constraint_policy_data_t tc;
+		tc.period = (uint32_t)(8333ULL * us_to_abs);
+		tc.computation = (uint32_t)(3000ULL * us_to_abs);
+		tc.constraint = (uint32_t)(6000ULL * us_to_abs);
+		tc.preemptible = 1;
+		kern_return_t kr = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+		    (thread_policy_t)&tc, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+		say("hakios: backboardd render-server RT policy applied (kr=%d, period=8.33ms comp=3ms constr=6ms)\n", kr);
+	}
 	uintptr_t r = orig_begin_update(display, update);
 
 	if (calls_begin++ < 6) {

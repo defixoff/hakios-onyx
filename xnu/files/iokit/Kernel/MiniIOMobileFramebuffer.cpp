@@ -2394,13 +2394,13 @@ IOMobileFramebuffer::directFramePastLatch(uint32_t waitFrame) const
 bool
 IOMobileFramebuffer::waitDirectFlushUnlocked(uint32_t waitFrame, uint32_t maxUs)
 {
-	unsigned steps = maxUs / 25u;
+	unsigned steps = maxUs / 15u;
 	for (unsigned w = 0; w < steps; w++) {
 		bool flushBusy = (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0;
 		if (!flushBusy && directFramePastLatch(waitFrame)) {
 			return true;
 		}
-		delay_for_interval(25, NSEC_PER_USEC);
+		delay_for_interval(15, NSEC_PER_USEC);
 	}
 	bool flushBusy = (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0;
 	return !flushBusy && directFramePastLatch(waitFrame);

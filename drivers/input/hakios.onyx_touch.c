@@ -2288,12 +2288,13 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 				}
 			}
 		}
-		/* Streaming THP path (P0-4: column-windowed read during active touch, full scan every 4th frame). */
+		/* Streaming THP path (P0-5: column-windowed read [c-3..c+3] up to 15 frames in a row + 3-frame lift tail). */
 		if (!skip_full && onyx_spi_transfer == onyx_bitbang_transfer && onyx_bb_delay_us == 0) {
+			static uint32_t last_wx0 = 0, last_wx1 = 0, win_tail = 0;
 			bool same_seq = false;
 			uint32_t wx0 = 0, wx1 = ONYX_NVT_THP_X - 1u;
 			bool use_win = false;
-			if (touch_window && seq_init && win_streak < 3u) {
+			if (touch_window && seq_init && win_streak < 15u) {
 				uint32_t cmin = ONYX_NVT_THP_X, cmax = 0;
 				unsigned nact = 0;
 				for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
@@ -2305,13 +2306,21 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 					}
 				}
 				if (nact > 0) {
-					uint32_t lo = cmin >= 2u ? cmin - 2u : 0u;
-					uint32_t hi = (cmax + 2u < ONYX_NVT_THP_X) ? (cmax + 2u) : (ONYX_NVT_THP_X - 1u);
-					if (hi - lo + 1u <= 10u) {
+					uint32_t lo = cmin >= 3u ? cmin - 3u : 0u;
+					uint32_t hi = (cmax + 3u < ONYX_NVT_THP_X) ? (cmax + 3u) : (ONYX_NVT_THP_X - 1u);
+					if (hi - lo + 1u <= 11u) {
 						wx0 = lo;
 						wx1 = hi;
+						last_wx0 = lo;
+						last_wx1 = hi;
+						win_tail = 3u;
 						use_win = true;
 					}
+				} else if (win_tail > 0 && last_wx1 > last_wx0) {
+					wx0 = last_wx0;
+					wx1 = last_wx1;
+					win_tail--;
+					use_win = true;
 				}
 			}
 			if (onyx_bitbang_thp_window_read(ONYX_NVT_THP_BUF, thp_pkt, ONYX_NVT_THP_FRAME_BYTES,

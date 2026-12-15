@@ -612,7 +612,7 @@ static TUNABLE(uint32_t, gGPUSurfCache, "gpu_surf_cache", 1);
 #define GPU_SPARE_FROM          (1ull << 20)
 #define GPU_SPARE_TO            (32ull << 20)
 #define GPU_SPARE_BYTES         (128ull << 20)
-#define GPU_SPARE_SECONDS       45u
+#define GPU_SPARE_SECONDS       240u
 #define GPU_SPARE_RUN           64u             /* pages mapped per lock acquisition */
 static TUNABLE(uint32_t, gGPUSpare, "gpu_spare", 1);
 static TUNABLE(uint32_t, gGPUFairMs, "gpu_fair_ms", 8);
@@ -695,6 +695,12 @@ static void
 spareThread(__unused void * parameter, __unused wait_result_t result)
 {
 	IOLockLock(gGPULock);
+	/* P0-5: pre-warm one 32 MB BO at startup to prevent the first large-alloc stall (~t=155s). */
+	if (gSpareSizes[0].size == 0) {
+		gSpareSizes[0].size = 32ull << 20;
+		gSpareSizes[0].last = mach_absolute_time();
+		gSpareSizes[0].asked = 1;
+	}
 	for (;;) {
 		uint64_t now = mach_absolute_time(), old = 0, size = 0;
 		AbsoluteTime deadline;
@@ -2098,7 +2104,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		 * 1-4 command-buffer BO entries needed for IB addresses, and walk the compact
 		 * fFlushBos list (~20-80 surface/client BOs) for cache maintenance and fences.
 		 */
-		uint32_t cacheIdx[8], cacheHandle[8], cacheLen = 0;
+		uint32_t cacheIdx[16], cacheHandle[16], cacheLen = 0;
 		for (uint32_t i = 0; i < request->nr_cmds; i++) {
 			struct msm_gem_submit_bo cbo;
 			uint32_t sidx = cmds[i].submit_idx;
@@ -2123,7 +2129,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 				ret = kIOReturnVMError;
 				goto out;
 			}
-			if (cacheLen < 8) {
+			if (cacheLen < 16) {
 				cacheIdx[cacheLen] = sidx;
 				cacheHandle[cacheLen] = cbo.handle;
 				cacheLen++;

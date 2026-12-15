@@ -310,14 +310,14 @@ look(void)
 		int new_gpu_z = thermal_gpu_zone;
 		if (gpu_hot != INT32_MIN || soft_z1 || soft_z2) {
 			if (thermal_gpu_zone == 0) {
-				if ((gpu_hot != INT32_MIN && gpu_hot >= 880) || soft_z2) new_gpu_z = 2;
-				else if ((gpu_hot != INT32_MIN && gpu_hot >= 840) || soft_z1) new_gpu_z = 1;
+				if ((gpu_hot != INT32_MIN && gpu_hot >= 900) || soft_z2) new_gpu_z = 2;
+				else if ((gpu_hot != INT32_MIN && gpu_hot >= 850) || soft_z1) new_gpu_z = 1;
 			} else if (thermal_gpu_zone == 1) {
-				if ((gpu_hot != INT32_MIN && gpu_hot >= 880) || soft_z2) new_gpu_z = 2;
-				else if ((gpu_hot == INT32_MIN || gpu_hot < 790) && soft_clear_z1) new_gpu_z = 0;
+				if ((gpu_hot != INT32_MIN && gpu_hot >= 900) || soft_z2) new_gpu_z = 2;
+				else if ((gpu_hot == INT32_MIN || gpu_hot < 800) && soft_clear_z1) new_gpu_z = 0;
 			} else {
-				if ((gpu_hot == INT32_MIN || gpu_hot < 790) && soft_clear_z1) new_gpu_z = 0;
-				else if ((gpu_hot == INT32_MIN || gpu_hot < 830) && soft_clear_z2) new_gpu_z = 1;
+				if ((gpu_hot == INT32_MIN || gpu_hot < 800) && soft_clear_z1) new_gpu_z = 0;
+				else if ((gpu_hot == INT32_MIN || gpu_hot < 850) && soft_clear_z2) new_gpu_z = 1;
 			}
 		}
 		uint64_t gpu_dwell_ticks = 0, cpu_dwell_ticks = 0;
@@ -330,20 +330,20 @@ look(void)
 		} else if (new_gpu_z == 1) {
 			want_gpu_cap = 10u;
 		} else {
-			/* Hysteresis for OPP 8 <-> 9 inside zone 2: drop at >=92.0 C (or DDR >=88.5 C), recover only below 85.0 C / DDR 84.0 C. */
+			/* P0-4: keep OPP 9/10 longer; drop to OPP 8 only at >=94.0 C (or DDR >=90.0 C), recover below 87.0 C / DDR 85.0 C. */
 			if (thermal_gpu_cap_opp <= 8) {
-				bool cool_for_9 = (gpu_hot == INT32_MIN || gpu_hot < 850) &&
-				    (ddr_hot == INT32_MIN || ddr_hot < 840);
+				bool cool_for_9 = (gpu_hot == INT32_MIN || gpu_hot < 870) &&
+				    (ddr_hot == INT32_MIN || ddr_hot < 850);
 				want_gpu_cap = cool_for_9 ? 9u : 8u;
 			} else {
-				bool hot_for_8 = (gpu_hot != INT32_MIN && gpu_hot >= 920) ||
-				    (ddr_hot != INT32_MIN && ddr_hot >= 885);
+				bool hot_for_8 = (gpu_hot != INT32_MIN && gpu_hot >= 940) ||
+				    (ddr_hot != INT32_MIN && ddr_hot >= 900);
 				want_gpu_cap = hot_for_8 ? 8u : 9u;
 			}
 		}
 		/* Emergency bypass of dwell only applies when stepping DOWN to a lower OPP cap. */
 		bool gpu_emerg = ((int)want_gpu_cap < thermal_gpu_cap_opp) &&
-		    ((gpu_hot != INT32_MIN && gpu_hot >= 920) || (ddr_hot != INT32_MIN && ddr_hot >= 890));
+		    ((gpu_hot != INT32_MIN && gpu_hot >= 940) || (ddr_hot != INT32_MIN && ddr_hot >= 905));
 		if ((new_gpu_z != thermal_gpu_zone || (int)want_gpu_cap != thermal_gpu_cap_opp) &&
 		    (gpu_emerg || last_gpu_zone_at == 0 || (now_dvfs - last_gpu_zone_at) >= gpu_dwell_ticks)) {
 			last_gpu_zone_at = now_dvfs;

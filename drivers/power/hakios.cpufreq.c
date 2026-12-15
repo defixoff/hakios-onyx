@@ -181,11 +181,25 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 		if (!allow_turbo && domain_max_cores > 1 && EPSS_CORE_COUNT(entry) == 1 && row > 0) {
 			continue;               /* skip single-core turbo row unless cpufreq_turbo=1 */
 		}
-		/* Soft thermal ceiling on Prime X4 (domain 2): default 2000 MHz (boot-arg cpufreq_prime_mhz=N, 0=uncapped). */
+		/* Soft thermal ceilings (P0-4): Prime X4 (d=2) 2000 MHz, Main A720 (d=1,3) 2550 MHz, Silver/WiFi (d=0) 1800 MHz. */
 		if (domain == 2 && row > 0) {
 			uint32_t prime_mhz = 2000;
 			PE_parse_boot_argn("cpufreq_prime_mhz", &prime_mhz, sizeof(prime_mhz));
 			if (prime_mhz != 0 && khz > prime_mhz * 1000u) {
+				continue;
+			}
+		}
+		if ((domain == 1 || domain == 3) && row > 0) {
+			uint32_t main_mhz = 2550;
+			PE_parse_boot_argn("cpufreq_main_mhz", &main_mhz, sizeof(main_mhz));
+			if (main_mhz != 0 && khz > main_mhz * 1000u) {
+				continue;
+			}
+		}
+		if (domain == 0 && row > 0) {
+			uint32_t silver_mhz = 1800;
+			PE_parse_boot_argn("cpufreq_silver_mhz", &silver_mhz, sizeof(silver_mhz));
+			if (silver_mhz != 0 && khz > silver_mhz * 1000u) {
 				continue;
 			}
 		}
