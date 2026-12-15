@@ -606,10 +606,10 @@ static TUNABLE(uint32_t, gGPUSurfCache, "gpu_surf_cache", 1);
  * Pre-allocates, zeroes, cache-cleans, and SMMU-maps recently seen 1-32 MB buffer sizes on a
  * background thread so first-time allocations (opening apps, Safari tabs, keyboard) never stall a 120 Hz frame.
  */
-#define GPU_SPARE_SIZES         8u
+#define GPU_SPARE_SIZES         10u
 #define GPU_SPARE_EACH          3u
 #define GPU_SPARES              (GPU_SPARE_SIZES * GPU_SPARE_EACH)
-#define GPU_SPARE_FROM          (1ull << 20)
+#define GPU_SPARE_FROM          (256ull << 10)
 #define GPU_SPARE_TO            (32ull << 20)
 #define GPU_SPARE_BYTES         (128ull << 20)
 #define GPU_SPARE_SECONDS       240u
@@ -691,9 +691,72 @@ spareDropLocked(struct gpu_spare * s)
 	s->size = 0;
 }
 
+static bool keepGlobal(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags, bool alreadyZeroed);
+
+static void
+prewarmKeptPool(uint64_t size, uint32_t flags, uint32_t count)
+{
+	for (uint32_t k = 0; k < count; k++) {
+		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(
+		    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
+		    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+		if (memory == NULL) {
+			break;
+		}
+		if (memory->prepare() != kIOReturnSuccess) {
+			memory->release();
+			break;
+		}
+		uint8_t * kernel = (uint8_t *) memory->getBytesNoCopy();
+		if (kernel == NULL) {
+			memory->release();
+			break;
+		}
+		if (gGPUCached) {
+			hakios_gpu_to_memory(kernel, size);
+		} else {
+			__asm__ volatile ("dsb sy" ::: "memory");
+		}
+		IOLockLock(gGPULock);
+		uint64_t address = 0;
+		bool ok = hakios_gpu_ready() && (address = hakios_gpu_address(size)) != 0;
+		for (uint64_t offset = 0; ok && offset < size; ) {
+			IOByteCount got = 0;
+			addr64_t phys = memory->getPhysicalSegment(offset, &got, kIOMemoryMapperNone);
+			uint64_t run = got > 0 ? MIN((uint64_t) got, size - offset) : PAGE_SIZE;
+			run &= ~((uint64_t) PAGE_SIZE - 1);
+			if (run == 0) run = PAGE_SIZE;
+			ok = (phys != 0) && hakios_gpu_map_range(address + offset, phys, run,
+			    (flags & MSM_BO_GPU_READONLY) != 0, false);
+			offset += run;
+		}
+		if (ok) {
+			if (!keepGlobal(memory, kernel, address, size, flags, true)) {
+				hakios_gpu_unmap(address, size);
+				hakios_gpu_address_free(address, size);
+				memory->release();
+			}
+		} else {
+			if (address != 0 && hakios_gpu_ready()) {
+				hakios_gpu_unmap(address, size);
+				hakios_gpu_address_free(address, size);
+			}
+			memory->release();
+		}
+		IOLockUnlock(gGPULock);
+	}
+}
+
 static void
 spareThread(__unused void * parameter, __unused wait_result_t result)
 {
+	/* P0-3: pre-warm small CS/staging BOs in gKept off the critical path (~3.75 MB total) to eliminate miss e. */
+	if (gGPUKeep != 0) {
+		prewarmKeptPool(32ull << 10, MSM_BO_GPU_READONLY, 8);
+		prewarmKeptPool(64ull << 10, MSM_BO_GPU_READONLY, 16);
+		prewarmKeptPool(256ull << 10, MSM_BO_GPU_READONLY, 8);
+		prewarmKeptPool(64ull << 10, 0, 8);
+	}
 	IOLockLock(gGPULock);
 	/* P0-5: pre-warm one 32 MB BO at startup to prevent the first large-alloc stall (~t=155s). */
 	if (gSpareSizes[0].size == 0) {

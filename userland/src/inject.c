@@ -151,6 +151,19 @@ my_ignore_update_p(void *display, void *update)
 	return ignore;
 }
 
+static uint64_t ft_tb_numer = 0, ft_tb_denom = 1;
+static uint64_t ft_last_begin_enter = 0, ft_last_begin_exit = 0, ft_last_finish_exit = 0;
+static uint64_t ft_win_start = 0;
+static uint64_t ft_sum_period = 0, ft_sum_begin = 0, ft_sum_encode = 0, ft_sum_finish = 0, ft_sum_idle = 0;
+static uint64_t ft_max_encode = 0, ft_max_finish = 0, ft_max_idle = 0;
+static uint32_t ft_frames = 0, ft_active_idle = 0;
+
+static inline uint64_t
+ft_abs_to_us(uint64_t delta)
+{
+	return (delta * ft_tb_numer) / (ft_tb_denom * 1000ULL);
+}
+
 static uintptr_t
 my_begin_update(void *display, void *update)
 {
@@ -163,7 +176,9 @@ my_begin_update(void *display, void *update)
 		    (thread_policy_t)&prec, THREAD_PRECEDENCE_POLICY_COUNT);
 		mach_timebase_info_data_t tb = { 1, 1 };
 		mach_timebase_info(&tb);
-		uint64_t us_to_abs = (1000ULL * tb.denom) / (tb.numer ? tb.numer : 1);
+		ft_tb_numer = tb.numer ? tb.numer : 1;
+		ft_tb_denom = tb.denom ? tb.denom : 1;
+		uint64_t us_to_abs = (1000ULL * ft_tb_denom) / ft_tb_numer;
 		if (us_to_abs == 0) us_to_abs = 24;
 		thread_time_constraint_policy_data_t tc;
 		tc.period = (uint32_t)(8333ULL * us_to_abs);
@@ -174,7 +189,28 @@ my_begin_update(void *display, void *update)
 		    (thread_policy_t)&tc, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
 		say("hakios: backboardd render-server RT policy applied (kr=%d, period=8.33ms comp=3ms constr=6ms)\n", kr);
 	}
+	uint64_t t0 = mach_absolute_time();
+	if (ft_last_finish_exit != 0 && t0 > ft_last_finish_exit) {
+		uint64_t idle_us = ft_abs_to_us(t0 - ft_last_finish_exit);
+		if (idle_us < 100000ULL) { /* exclude long screen idle pauses > 100ms */
+			ft_sum_idle += idle_us;
+			if (idle_us > ft_max_idle) ft_max_idle = idle_us;
+			ft_active_idle++;
+		}
+	}
+	if (ft_last_begin_enter != 0 && t0 > ft_last_begin_enter) {
+		uint64_t per_us = ft_abs_to_us(t0 - ft_last_begin_enter);
+		if (per_us < 100000ULL) {
+			ft_sum_period += per_us;
+		}
+	}
+	ft_last_begin_enter = t0;
+	if (ft_win_start == 0) ft_win_start = t0;
+
 	uintptr_t r = orig_begin_update(display, update);
+	uint64_t t1 = mach_absolute_time();
+	ft_last_begin_exit = t1;
+	ft_sum_begin += ft_abs_to_us(t1 - t0);
 
 	if (calls_begin++ < 6) {
 		uint32_t swap_cur = *(uint32_t *)((char *)display + 856);
@@ -189,7 +225,40 @@ my_begin_update(void *display, void *update)
 static uintptr_t
 my_finish_update(void *display, void *update, unsigned flags)
 {
+	uint64_t t0 = mach_absolute_time();
+	if (ft_last_begin_exit != 0 && t0 > ft_last_begin_exit) {
+		uint64_t enc_us = ft_abs_to_us(t0 - ft_last_begin_exit);
+		ft_sum_encode += enc_us;
+		if (enc_us > ft_max_encode) ft_max_encode = enc_us;
+	}
 	uintptr_t r = orig_finish_update(display, update, flags);
+	uint64_t t1 = mach_absolute_time();
+	uint64_t fin_us = ft_abs_to_us(t1 - t0);
+	ft_sum_finish += fin_us;
+	if (fin_us > ft_max_finish) ft_max_finish = fin_us;
+	ft_last_finish_exit = t1;
+	ft_frames++;
+
+	if (ft_win_start != 0 && ft_abs_to_us(t1 - ft_win_start) >= 5000000ULL) {
+		if (ft_frames >= 10) {
+			uint32_t idn = ft_active_idle ? ft_active_idle : 1;
+			say("hakios: frame_timing (%u f): per=%llu begin=%llu enc=%llu fin=%llu idle=%llu us (max enc=%llu fin=%llu idle=%llu)\n",
+			    ft_frames,
+			    (unsigned long long)(ft_sum_period / idn),
+			    (unsigned long long)(ft_sum_begin / ft_frames),
+			    (unsigned long long)(ft_sum_encode / ft_frames),
+			    (unsigned long long)(ft_sum_finish / ft_frames),
+			    (unsigned long long)(ft_sum_idle / idn),
+			    (unsigned long long)ft_max_encode,
+			    (unsigned long long)ft_max_finish,
+			    (unsigned long long)ft_max_idle);
+		}
+		ft_win_start = t1;
+		ft_sum_period = ft_sum_begin = ft_sum_encode = ft_sum_finish = ft_sum_idle = 0;
+		ft_max_encode = ft_max_finish = ft_max_idle = 0;
+		ft_frames = 0;
+		ft_active_idle = 0;
+	}
 
 	if (calls_finish++ < 6) {
 		say("hakios: finish_update(%#x) -> %#lx\n", flags, r);

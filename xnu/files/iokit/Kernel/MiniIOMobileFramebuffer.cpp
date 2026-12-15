@@ -2819,7 +2819,6 @@ IOMobileFramebuffer::swapWaitPoll(uint32_t swapID, uint32_t flags)
 	if ((flags & 0x80000000u) == 0) {
 		return kIOReturnSuccess;
 	}
-	retireDirectPending();
 	IOLockLock(fLock);
 	retireDirectPendingLocked(false);
 	bool busy = false;

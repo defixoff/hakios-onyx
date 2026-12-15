@@ -9,6 +9,7 @@
  */
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <sys/time.h>
@@ -465,7 +466,9 @@ drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned cou
 			for (unsigned k = 0; k < s->pending; k++) {
 				if (s->on_the_way[k].point >= point) {
 					on_the_way = true;
-					if (!have_fence || (int32_t)(s->on_the_way[k].fence - wait_fence) < 0) wait_fence = s->on_the_way[k].fence;
+					uint32_t f = s->on_the_way[k].fence;
+					if (!have_fence || (all ? (int32_t)(f - wait_fence) > 0 : (int32_t)(f - wait_fence) < 0))
+						wait_fence = f;
 					have_fence = true;
 					break;
 				}
@@ -490,21 +493,34 @@ drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned cou
 			pthread_mutex_unlock(&syncobj_lock);
 			return -EINVAL;
 		}
-		if (now_ns() >= deadline) {
+		if (deadline == 0 || now_ns() >= deadline) {
 			break;
 		}
 		if (have_fence && unknown == 0) {
-			/* every point is on its way: the earliest submission among them waited for, without the lock */
+			/* every point is on its way: wait for latest (WAIT_ALL) or earliest (WAIT_ANY) without the lock */
 			pthread_mutex_unlock(&syncobj_lock);
 			fence_done(wait_fence, deadline);
 			pthread_mutex_lock(&syncobj_lock);
 		} else {
+			/* short adaptive yield before sleeping on condvar to avoid wakeup latency on quick submits */
+			static _Thread_local unsigned yield_spins = 0;
+			if (yield_spins < 8) {
+				yield_spins++;
+				pthread_mutex_unlock(&syncobj_lock);
+				sched_yield();
+				pthread_mutex_lock(&syncobj_lock);
+				continue;
+			}
+			yield_spins = 0;
 			/* some point not submitted yet: until a submission or a signal, in steps of a millisecond at most */
 			struct timespec until;
-			int64_t step = now_ns() + 1000000;
+			int64_t now = now_ns();
+			int64_t rem = deadline - now;
+			if (rem <= 0) break;
+			int64_t wait_ns = rem < 1000000 ? rem : 1000000;
 			struct timeval tv;
 			gettimeofday(&tv, NULL);
-			int64_t real = (int64_t)tv.tv_sec * 1000000000 + (int64_t)tv.tv_usec * 1000 + (step < deadline ? 1000000 : deadline - now_ns());
+			int64_t real = (int64_t)tv.tv_sec * 1000000000 + (int64_t)tv.tv_usec * 1000 + wait_ns;
 			until.tv_sec = real / 1000000000;
 			until.tv_nsec = real % 1000000000;
 			syncobj_waiters++;
@@ -632,16 +648,18 @@ submit_with_syncobjs(struct drm_msm_gem_submit *submit, unsigned long size)
 		if (error != 0) return -error;
 		__atomic_store_n(&last_fence, submit->fence, __ATOMIC_RELEASE);
 	}
-	pthread_mutex_lock(&syncobj_lock);
-	for (uint32_t i = 0; i < nout; i++) {
-		const struct drm_msm_syncobj *x = (const void *)((const uint8_t *)out + i * stride);
-		struct syncobj *s = syncobj_of(x->handle);
-		if (s == NULL) continue;
-		if (x->point == 0) s->reached = 0, s->pending = 0;   /* a binary one: what it holds now is this submission */
-		syncobj_add(s, x->point != 0 ? x->point : 1, submit->fence);
+	if (nout > 0) {
+		pthread_mutex_lock(&syncobj_lock);
+		for (uint32_t i = 0; i < nout; i++) {
+			const struct drm_msm_syncobj *x = (const void *)((const uint8_t *)out + i * stride);
+			struct syncobj *s = syncobj_of(x->handle);
+			if (s == NULL) continue;
+			if (x->point == 0) s->reached = 0, s->pending = 0;   /* a binary one: what it holds now is this submission */
+			syncobj_add(s, x->point != 0 ? x->point : 1, submit->fence);
+		}
+		if (syncobj_waiters > 0) pthread_cond_broadcast(&syncobj_submitted);
+		pthread_mutex_unlock(&syncobj_lock);
 	}
-	if (syncobj_waiters > 0) pthread_cond_broadcast(&syncobj_submitted);
-	pthread_mutex_unlock(&syncobj_lock);
 	return 0;
 }
 

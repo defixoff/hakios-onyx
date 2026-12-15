@@ -2294,7 +2294,7 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 			bool same_seq = false;
 			uint32_t wx0 = 0, wx1 = ONYX_NVT_THP_X - 1u;
 			bool use_win = false;
-			if (touch_window && seq_init && win_streak < 15u) {
+			if (touch_window && seq_init && win_streak < 24u) {
 				uint32_t cmin = ONYX_NVT_THP_X, cmax = 0;
 				unsigned nact = 0;
 				for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
@@ -2306,14 +2306,15 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 					}
 				}
 				if (nact > 0) {
-					uint32_t lo = cmin >= 3u ? cmin - 3u : 0u;
-					uint32_t hi = (cmax + 3u < ONYX_NVT_THP_X) ? (cmax + 3u) : (ONYX_NVT_THP_X - 1u);
+					uint32_t pad = (nact == 1u) ? 2u : 3u;
+					uint32_t lo = cmin >= pad ? cmin - pad : 0u;
+					uint32_t hi = (cmax + pad < ONYX_NVT_THP_X) ? (cmax + pad) : (ONYX_NVT_THP_X - 1u);
 					if (hi - lo + 1u <= 11u) {
 						wx0 = lo;
 						wx1 = hi;
 						last_wx0 = lo;
 						last_wx1 = hi;
-						win_tail = 3u;
+						win_tail = 5u;
 						use_win = true;
 					}
 				} else if (win_tail > 0 && last_wx1 > last_wx0) {
