@@ -727,7 +727,7 @@ prewarmKeptPool(uint64_t size, uint32_t flags, uint32_t count)
 			run &= ~((uint64_t) PAGE_SIZE - 1);
 			if (run == 0) run = PAGE_SIZE;
 			ok = (phys != 0) && hakios_gpu_map_range(address + offset, phys, run,
-			    (flags & MSM_BO_GPU_READONLY) != 0, false);
+			    false, false);
 			offset += run;
 		}
 		if (ok) {
@@ -750,12 +750,12 @@ prewarmKeptPool(uint64_t size, uint32_t flags, uint32_t count)
 static void
 spareThread(__unused void * parameter, __unused wait_result_t result)
 {
-	/* P0-3: pre-warm small CS/staging BOs in gKept off the critical path (~3.75 MB total) to eliminate miss e. */
+	/* P0-2: pre-warm unified RW small/medium CS & staging BOs in gKept off the critical path (~5.25 MB total) to eliminate miss e/f. */
 	if (gGPUKeep != 0) {
-		prewarmKeptPool(32ull << 10, MSM_BO_GPU_READONLY, 8);
-		prewarmKeptPool(64ull << 10, MSM_BO_GPU_READONLY, 16);
-		prewarmKeptPool(256ull << 10, MSM_BO_GPU_READONLY, 8);
-		prewarmKeptPool(64ull << 10, 0, 8);
+		prewarmKeptPool(32ull << 10, 0, 8);
+		prewarmKeptPool(64ull << 10, 0, 16);
+		prewarmKeptPool(128ull << 10, 0, 16);
+		prewarmKeptPool(256ull << 10, 0, 8);
 	}
 	IOLockLock(gGPULock);
 	/* P0-5: pre-warm one 32 MB BO at startup to prevent the first large-alloc stall (~t=155s). */
@@ -1314,7 +1314,8 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 			break;
 		}
 		uint64_t run = MIN((uint64_t) length, size - offset) & ~4095ULL;
-		mapped = hakios_gpu_map_range(b->address + offset, phys, run, (flags & MSM_BO_GPU_READONLY) != 0, (flags & MSM_BO_SCANOUT_UNCACHED) != 0);
+		bool mapReadOnly = (gGPUKeep == 0) && ((flags & MSM_BO_GPU_READONLY) != 0);
+		mapped = hakios_gpu_map_range(b->address + offset, phys, run, mapReadOnly, (flags & MSM_BO_SCANOUT_UNCACHED) != 0);
 		offset += run;
 	}
 	hakios_gpu_mapped();
@@ -1623,7 +1624,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		for (int32_t cur = gKeptBucketHead[c]; cur >= 0 && steps < 128; cur = gKept[cur].next, steps++) {
 			struct gpu_kept * k = &gKept[cur];
 			sawAny = true;
-			if (((k->flags ^ request->flags) & (MSM_BO_GPU_READONLY | MSM_BO_SCANOUT_UNCACHED)) != 0) {
+			if (((k->flags ^ request->flags) & MSM_BO_SCANOUT_UNCACHED) != 0) {
 				sawFlagMismatch = true;
 				continue;
 			}
@@ -1643,7 +1644,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		}
 	}
 	struct gpu_kept * found = exact != NULL ? exact : bestFit;
-	if (found == NULL && gGPUSpare != 0 && (request->flags & (MSM_BO_GPU_READONLY | MSM_BO_SCANOUT_UNCACHED)) == 0 &&
+	if (found == NULL && gGPUSpare != 0 && (request->flags & MSM_BO_SCANOUT_UNCACHED) == 0 &&
 	    size >= GPU_SPARE_FROM && size <= GPU_SPARE_TO) {
 		for (uint32_t i = 0; i < GPU_SPARES; i++) {
 			if (gSpares[i].memory != NULL && !gSpares[i].making && gSpares[i].size == size) {

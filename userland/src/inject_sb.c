@@ -2046,15 +2046,29 @@ backdrop_set_scale(id self, SEL sel, double scale)
 	}
 }
 
+static void
+backdrop_tune_layer(id self)
+{
+	if (self == NULL) {
+		return;
+	}
+	if (backdrop_scale_cap > 0.0) {
+		((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setScale:"), backdrop_scale_cap);
+	}
+	/* P0-4: 8-bit capture instead of 16F halves DDR/GMEM bandwidth on every backdrop blur pass. */
+	SEL sel_rcbd = sel_registerName("setReducesCaptureBitDepth:");
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_rcbd)) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_rcbd, YES);
+	}
+}
+
 static id
 backdrop_init(id self, SEL sel)
 {
 	if (original_backdrop_init) {
 		self = original_backdrop_init(self, sel);
 	}
-	if (self != NULL && backdrop_scale_cap > 0.0) {
-		((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setScale:"), backdrop_scale_cap);
-	}
+	backdrop_tune_layer(self);
 	return self;
 }
 
@@ -2064,9 +2078,7 @@ backdrop_init_with_layer(id self, SEL sel, id layer)
 	if (original_backdrop_init_with_layer) {
 		self = original_backdrop_init_with_layer(self, sel, layer);
 	}
-	if (self != NULL && backdrop_scale_cap > 0.0) {
-		((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setScale:"), backdrop_scale_cap);
-	}
+	backdrop_tune_layer(self);
 	return self;
 }
 

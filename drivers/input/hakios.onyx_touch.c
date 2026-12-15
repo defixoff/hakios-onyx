@@ -1422,13 +1422,13 @@ onyx_bitbang_thp_read(uint32_t address, uint8_t *out, uint32_t frame_bytes,
  * outside columns so onyx_thp_process() runs unchanged. */
 static bool
 onyx_bitbang_thp_window_read(uint32_t address, uint8_t *out, uint32_t frame_bytes,
-    bool seq_init, uint16_t last_seq, uint32_t x0, uint32_t x1, bool *same_seq_out)
+    bool seq_init, uint16_t last_seq, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1, bool *same_seq_out)
 {
 	*same_seq_out = false;
 	if (onyx_spi_transfer != onyx_bitbang_transfer || onyx_bb_delay_us != 0 || frame_bytes < ONYX_NVT_THP_HDR) {
 		return false;
 	}
-	if (x0 == 0 && x1 >= ONYX_NVT_THP_X - 1) {
+	if (x0 == 0 && x1 >= ONYX_NVT_THP_X - 1 && y0 == 0 && y1 >= ONYX_NVT_THP_Y - 1) {
 		return onyx_bitbang_thp_read(address, out, frame_bytes, seq_init, last_seq, same_seq_out);
 	}
 	if (!onyx_nvt_set_page(address)) {
@@ -1479,6 +1479,46 @@ onyx_bitbang_thp_window_read(uint32_t address, uint8_t *out, uint32_t frame_byte
 		}
 	}
 	const uint32_t col_bytes = ONYX_NVT_THP_Y * 2u;
+	const uint32_t y_span = (y1 >= y0 && y1 < ONYX_NVT_THP_Y) ? (y1 - y0 + 1u) : ONYX_NVT_THP_Y;
+	/* P0-6: 2D sub-window read when y_span <= 20 (~90-180B total vs 390B column-only = ~0.6-1.0 ms). */
+	if (y_span <= 20u) {
+		onyx_gpio_set(ONYX_PIN_CS, true);
+		(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CS));
+		memset(out + 1 + ONYX_NVT_THP_HDR, 0, frame_bytes - ONYX_NVT_THP_HDR);
+		uint32_t row_bytes = y_span * 2u;
+		for (uint32_t col = x0; col <= x1; col++) {
+			uint32_t off = ONYX_NVT_THP_HDR + col * col_bytes + y0 * 2u;
+			if (off + row_bytes > frame_bytes) break;
+			uint32_t sub_addr = address + off;
+			if (!onyx_nvt_set_page(sub_addr)) return false;
+			onyx_gpio_set(ONYX_PIN_CS, false);
+			(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CS));
+			uint8_t sub_byte = (uint8_t)(sub_addr & 0x7f);
+			for (int bit = 7; bit >= 0; bit--) {
+				*mosi_reg = (sub_byte >> bit & 1u) ? 2u : 0u;
+				(void)*clk_reg; *clk_reg = 2u; (void)*clk_reg; (void)*miso_reg; *clk_reg = 0u;
+			}
+			*mosi_reg = 0u; (void)*mosi_reg;
+			for (int bit = 0; bit < 8; bit++) {
+				*clk_reg = 2u; (void)*miso_reg; *clk_reg = 0u;
+			}
+			for (uint32_t i = 0; i < row_bytes; i++) {
+				uint32_t b = 0;
+				*clk_reg = 2u; b = (*miso_reg & 1u) << 7; *clk_reg = 0u;
+				*clk_reg = 2u; b |= (*miso_reg & 1u) << 6; *clk_reg = 0u;
+				*clk_reg = 2u; b |= (*miso_reg & 1u) << 5; *clk_reg = 0u;
+				*clk_reg = 2u; b |= (*miso_reg & 1u) << 4; *clk_reg = 0u;
+				*clk_reg = 2u; b |= (*miso_reg & 1u) << 3; *clk_reg = 0u;
+				*clk_reg = 2u; b |= (*miso_reg & 1u) << 2; *clk_reg = 0u;
+				*clk_reg = 2u; b |= (*miso_reg & 1u) << 1; *clk_reg = 0u;
+				*clk_reg = 2u; b |= (*miso_reg & 1u);      *clk_reg = 0u;
+				out[1 + off + i] = (uint8_t)b;
+			}
+			onyx_gpio_set(ONYX_PIN_CS, true);
+			(void)onyx_touch_rd(GPIO_IO(onyx_tlmm, ONYX_PIN_CS));
+		}
+		return true;
+	}
 	uint32_t win_off = ONYX_NVT_THP_HDR + x0 * col_bytes;
 	uint32_t win_end = ONYX_NVT_THP_HDR + (x1 + 1u) * col_bytes;
 	if (win_end > frame_bytes) win_end = frame_bytes;
@@ -2290,42 +2330,50 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 		}
 		/* Streaming THP path (P0-5: column-windowed read [c-3..c+3] up to 15 frames in a row + 3-frame lift tail). */
 		if (!skip_full && onyx_spi_transfer == onyx_bitbang_transfer && onyx_bb_delay_us == 0) {
-			static uint32_t last_wx0 = 0, last_wx1 = 0, win_tail = 0;
+			static uint32_t last_wx0 = 0, last_wx1 = 0, last_wy0 = 0, last_wy1 = ONYX_NVT_THP_Y - 1u, win_tail = 0;
 			bool same_seq = false;
 			uint32_t wx0 = 0, wx1 = ONYX_NVT_THP_X - 1u;
+			uint32_t wy0 = 0, wy1 = ONYX_NVT_THP_Y - 1u;
 			bool use_win = false;
-			if (touch_window && seq_init && win_streak < 24u) {
+			if (touch_window && seq_init && win_streak < 32u) {
 				uint32_t cmin = ONYX_NVT_THP_X, cmax = 0;
+				uint32_t rmin = ONYX_NVT_THP_Y, rmax = 0;
 				unsigned nact = 0;
 				for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
 					if (onyx_contact[id].down) {
 						uint32_t col = (onyx_contact[id].x * (ONYX_NVT_THP_X - 1u) + 32767u) / 65535u;
+						uint32_t row = (onyx_contact[id].y * (ONYX_NVT_THP_Y - 1u) + 32767u) / 65535u;
 						if (col < cmin) cmin = col;
 						if (col > cmax) cmax = col;
+						if (row < rmin) rmin = row;
+						if (row > rmax) rmax = row;
 						nact++;
 					}
 				}
 				if (nact > 0) {
 					uint32_t pad = (nact == 1u) ? 2u : 3u;
+					uint32_t ypad = (nact == 1u) ? 4u : 5u;
 					uint32_t lo = cmin >= pad ? cmin - pad : 0u;
 					uint32_t hi = (cmax + pad < ONYX_NVT_THP_X) ? (cmax + pad) : (ONYX_NVT_THP_X - 1u);
+					uint32_t ylo = rmin >= ypad ? rmin - ypad : 0u;
+					uint32_t yhi = (rmax + ypad < ONYX_NVT_THP_Y) ? (rmax + ypad) : (ONYX_NVT_THP_Y - 1u);
 					if (hi - lo + 1u <= 11u) {
-						wx0 = lo;
-						wx1 = hi;
-						last_wx0 = lo;
-						last_wx1 = hi;
+						wx0 = lo; wx1 = hi;
+						wy0 = ylo; wy1 = yhi;
+						last_wx0 = lo; last_wx1 = hi;
+						last_wy0 = ylo; last_wy1 = yhi;
 						win_tail = 5u;
 						use_win = true;
 					}
 				} else if (win_tail > 0 && last_wx1 > last_wx0) {
-					wx0 = last_wx0;
-					wx1 = last_wx1;
+					wx0 = last_wx0; wx1 = last_wx1;
+					wy0 = last_wy0; wy1 = last_wy1;
 					win_tail--;
 					use_win = true;
 				}
 			}
 			if (onyx_bitbang_thp_window_read(ONYX_NVT_THP_BUF, thp_pkt, ONYX_NVT_THP_FRAME_BYTES,
-			    seq_init, last_seq, wx0, wx1, &same_seq)) {
+			    seq_init, last_seq, wx0, wx1, wy0, wy1, &same_seq)) {
 				used_stream = true;
 				if (same_seq) {
 					onyx_thp_same_seq++;

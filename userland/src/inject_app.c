@@ -354,8 +354,14 @@ app_backdrop_init(id self, SEL sel)
 	if (app_orig_backdrop_init) {
 		self = app_orig_backdrop_init(self, sel);
 	}
-	if (self != NULL && app_backdrop_scale_cap > 0.0) {
-		((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setScale:"), app_backdrop_scale_cap);
+	if (self != NULL) {
+		if (app_backdrop_scale_cap > 0.0) {
+			((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setScale:"), app_backdrop_scale_cap);
+		}
+		SEL sel_rcbd = sel_registerName("setReducesCaptureBitDepth:");
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_rcbd)) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_rcbd, YES);
+		}
 	}
 	return self;
 }

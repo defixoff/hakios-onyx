@@ -2133,6 +2133,7 @@ extern id native_bridge_metal_open(const char *loader, const char *cache, uint64
 extern uint64_t native_bridge_metal_first_problem(char *out, size_t size) __attribute__((weak_import));
 extern size_t native_bridge_metal_status(char *out, size_t size) __attribute__((weak_import));
 extern size_t native_bridge_metal_formats(char *out, size_t size) __attribute__((weak_import));
+extern size_t native_bridge_metal_timing_delta(char *out, size_t size) __attribute__((weak_import));
 extern const void *(*native_bridge_metal_variant_hook)(const char *, const char *, const char *, int, size_t *) __attribute__((weak_import));
 static const void *hm_m2v_variant(const char *name, const char *label, const char *pipeline, int vertex, size_t *length);
 
@@ -2527,6 +2528,11 @@ hm_boot_arg_set(const char *what)
 					native_bridge_metal_status(status, sizeof(status));
 					native_bridge_metal_formats(formats, sizeof(formats));
 					hm_print("metal2vulkan: %s | %s\n", status, formats);
+					if (native_bridge_metal_timing_delta != NULL) {
+						char tbuf[320] = "";
+						if (native_bridge_metal_timing_delta(tbuf, sizeof(tbuf)) > 0)
+							hm_print("metal2vulkan: timing %s\n", tbuf);
+					}
 					if (hm_m2v_last_stderr[0] != 0) {
 						hm_print("metal2vulkan: last stderr: %s", hm_m2v_last_stderr);
 					}

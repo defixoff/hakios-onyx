@@ -155,6 +155,8 @@ static uint64_t ft_tb_numer = 0, ft_tb_denom = 1;
 static uint64_t ft_last_begin_enter = 0, ft_last_begin_exit = 0, ft_last_finish_exit = 0;
 static uint64_t ft_win_start = 0;
 static uint64_t ft_sum_period = 0, ft_sum_begin = 0, ft_sum_encode = 0, ft_sum_finish = 0, ft_sum_idle = 0;
+static uint64_t ft_sum_render = 0, ft_max_render = 0;
+static uint32_t ft_render_calls = 0;
 static uint64_t ft_max_encode = 0, ft_max_finish = 0, ft_max_idle = 0;
 static uint32_t ft_frames = 0, ft_active_idle = 0;
 
@@ -242,19 +244,23 @@ my_finish_update(void *display, void *update, unsigned flags)
 	if (ft_win_start != 0 && ft_abs_to_us(t1 - ft_win_start) >= 5000000ULL) {
 		if (ft_frames >= 10) {
 			uint32_t idn = ft_active_idle ? ft_active_idle : 1;
-			say("hakios: frame_timing (%u f): per=%llu begin=%llu enc=%llu fin=%llu idle=%llu us (max enc=%llu fin=%llu idle=%llu)\n",
+			say("hakios: frame_timing (%u f): per=%llu begin=%llu enc=%llu fin=%llu ren=%llu/%u idle=%llu us (max enc=%llu fin=%llu ren=%llu idle=%llu)\n",
 			    ft_frames,
 			    (unsigned long long)(ft_sum_period / idn),
 			    (unsigned long long)(ft_sum_begin / ft_frames),
 			    (unsigned long long)(ft_sum_encode / ft_frames),
 			    (unsigned long long)(ft_sum_finish / ft_frames),
+			    (unsigned long long)(ft_render_calls ? ft_sum_render / ft_render_calls : 0),
+			    ft_render_calls,
 			    (unsigned long long)(ft_sum_idle / idn),
 			    (unsigned long long)ft_max_encode,
 			    (unsigned long long)ft_max_finish,
+			    (unsigned long long)ft_max_render,
 			    (unsigned long long)ft_max_idle);
 		}
 		ft_win_start = t1;
 		ft_sum_period = ft_sum_begin = ft_sum_encode = ft_sum_finish = ft_sum_idle = 0;
+		ft_sum_render = ft_max_render = 0; ft_render_calls = 0;
 		ft_max_encode = ft_max_finish = ft_max_idle = 0;
 		ft_frames = 0;
 		ft_active_idle = 0;
@@ -294,7 +300,12 @@ my_renderer(void *server)
 static uintptr_t
 my_render_update(void *server, void *update, unsigned *flags)
 {
+	uint64_t rt0 = mach_absolute_time();
 	uintptr_t r = orig_render_update(server, update, flags);
+	uint64_t rus = ft_abs_to_us(mach_absolute_time() - rt0);
+	ft_sum_render += rus;
+	if (rus > ft_max_render) ft_max_render = rus;
+	ft_render_calls++;
 
 	if (calls_render++ < 6) {
 		say("hakios: render_update -> %#lx (flags %#x)\n", r, flags ? *flags : 0);
