@@ -2030,7 +2030,7 @@ display_link_rates(void)
  * while keeping 100% native 3x (1125x2436) sharpness for all text, icons, and UI layers.
  * blur_scale=100 or blur_scale=0 disables the cap.
  */
-static double backdrop_scale_cap = 0.35;
+static double backdrop_scale_cap = 0.25;
 static void (*original_backdrop_set_scale)(id self, SEL sel, double scale);
 static id (*original_backdrop_init)(id self, SEL sel);
 static id (*original_backdrop_init_with_layer)(id self, SEL sel, id layer);
@@ -2075,7 +2075,7 @@ backdrop_blur_scale(void)
 {
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
-	int pct = 35;
+	int pct = 25;
 
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 		const char *at = strstr(arguments, "blur_scale=");

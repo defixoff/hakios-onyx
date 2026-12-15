@@ -126,9 +126,9 @@ static uint32_t epss_saved_top[4];
 static uint32_t epss_saved_rows[4];
 static uint32_t epss_cur_row[4];
 static uint32_t epss_gov_on = 1;
-static uint32_t epss_gov_main_min_mhz = 1200;
-static uint32_t epss_gov_prime_min_mhz = 1200;
-static uint32_t epss_gov_silver_min_mhz = 1100;
+static uint32_t epss_gov_main_min_mhz = 950;
+static uint32_t epss_gov_prime_min_mhz = 950;
+static uint32_t epss_gov_silver_min_mhz = 900;
 static volatile uint64_t cpu_boost_until = 0;
 static int epss_thermal_zone = 0;
 static int epss_cap_pct = 100;
@@ -181,9 +181,9 @@ raise_domain(uint32_t domain, uint32_t cores, bool dry_run)
 		if (!allow_turbo && domain_max_cores > 1 && EPSS_CORE_COUNT(entry) == 1 && row > 0) {
 			continue;               /* skip single-core turbo row unless cpufreq_turbo=1 */
 		}
-		/* Soft thermal ceiling on Prime X4 (domain 2): default 2500 MHz (boot-arg cpufreq_prime_mhz=N, 0=uncapped). */
+		/* Soft thermal ceiling on Prime X4 (domain 2): default 2000 MHz (boot-arg cpufreq_prime_mhz=N, 0=uncapped). */
 		if (domain == 2 && row > 0) {
-			uint32_t prime_mhz = 2500;
+			uint32_t prime_mhz = 2000;
 			PE_parse_boot_argn("cpufreq_prime_mhz", &prime_mhz, sizeof(prime_mhz));
 			if (prime_mhz != 0 && khz > prime_mhz * 1000u) {
 				continue;
@@ -404,7 +404,7 @@ epss_gov_thread(__unused void *param, __unused wait_result_t result)
 				at = cap;
 			}
 			uint32_t want;
-			if (boosted) {
+			if (boosted && d != 2) {
 				want = cap;
 			} else {
 				uint32_t jump = (d == 2) ? 75u : 60u;
@@ -1015,9 +1015,12 @@ hakios_cpufreq_touch_boost(void)
 	uint64_t now = mach_absolute_time();
 	if (epss_gov_on) {
 		uint64_t chold = 0;
-		nanoseconds_to_absolutetime(250ULL * NSEC_PER_MSEC, &chold);
+		nanoseconds_to_absolutetime(120ULL * NSEC_PER_MSEC, &chold);
 		__atomic_store_n(&cpu_boost_until, now + chold, __ATOMIC_RELEASE);
 		for (uint32_t d = 1; d < 4; d++) {
+			if (d == 2) {
+				continue; /* Keep Prime X4 cool during UI touches; A720 handles UI */
+			}
 			if (epss_saved_base[d] != 0) {
 				uint32_t cap = epss_domain_cap_row(d);
 				if (epss_cur_row[d] < cap) {

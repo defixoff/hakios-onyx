@@ -606,12 +606,12 @@ static TUNABLE(uint32_t, gGPUSurfCache, "gpu_surf_cache", 1);
  * Pre-allocates, zeroes, cache-cleans, and SMMU-maps recently seen 1-32 MB buffer sizes on a
  * background thread so first-time allocations (opening apps, Safari tabs, keyboard) never stall a 120 Hz frame.
  */
-#define GPU_SPARE_SIZES         6u
-#define GPU_SPARE_EACH          2u
+#define GPU_SPARE_SIZES         8u
+#define GPU_SPARE_EACH          3u
 #define GPU_SPARES              (GPU_SPARE_SIZES * GPU_SPARE_EACH)
 #define GPU_SPARE_FROM          (1ull << 20)
 #define GPU_SPARE_TO            (32ull << 20)
-#define GPU_SPARE_BYTES         (96ull << 20)
+#define GPU_SPARE_BYTES         (128ull << 20)
 #define GPU_SPARE_SECONDS       45u
 #define GPU_SPARE_RUN           64u             /* pages mapped per lock acquisition */
 static TUNABLE(uint32_t, gGPUSpare, "gpu_spare", 1);
@@ -633,6 +633,7 @@ static struct gpu_spare_size gSpareSizes[GPU_SPARE_SIZES];
 static struct gpu_spare      gSpares[GPU_SPARES];
 static uint64_t              gSpareBytes;
 static uint32_t              gSpareMade, gSpareGiven, gSpareMissed;
+static uint64_t              gSpareLastMissSize;
 static bool                  gSpareThreadStarted;
 static volatile uint64_t     gGPUCompositorLastSubmit;
 static uint64_t              gGPUFairWaits;
@@ -664,6 +665,12 @@ spareAskedLocked(uint64_t size, bool missed)
 	if (missed) {
 		e->asked++;
 		gSpareMissed++;
+		gSpareLastMissSize = size;
+		if (size > (4ull << 20)) {
+			IOLog("HakiosGPU: spare >4M miss size=%llu KB (asked=%u, pool=%llu/%llu MB)\n",
+			    (unsigned long long)(size >> 10), e->asked,
+			    (unsigned long long)(gSpareBytes >> 20), (unsigned long long)(GPU_SPARE_BYTES >> 20));
+		}
 	}
 	IOLockWakeup(gGPULock, &gSpares, false);
 }

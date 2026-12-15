@@ -157,7 +157,11 @@ my_begin_update(void *display, void *update)
 	uintptr_t r = orig_begin_update(display, update);
 
 	if (calls_begin++ < 6) {
-		say("hakios: begin_update -> %#lx (flags %#llx)\n", r, (unsigned long long)DISPLAY_FLAGS(display));
+		uint32_t swap_cur = *(uint32_t *)((char *)display + 856);
+		uint32_t swap_prev = *(uint32_t *)((char *)display + 860);
+		uint32_t swap_slots = *(uint32_t *)((char *)display + 864);
+		say("hakios: begin_update -> %#lx (flags %#llx, swap_slots=%u cur=%u prev=%u)\n", r,
+		    (unsigned long long)DISPLAY_FLAGS(display), swap_slots, swap_cur, swap_prev);
 	}
 	return r;
 }
@@ -1266,9 +1270,14 @@ hakios_init(void)
 		 * (CADeviceUseVBL()); on the iPhone X it runs a timer of its own instead (CADisplayTimer),
 		 * whose phase it would set from the frame timings of a display driver this one is not.
 		 */
-		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 && strstr(arguments, "ca_vbl=1") != NULL) {
-			setenv("CA_FORCE_TIMER", "1", 1);
-			say("hakios: ca_vbl=1: CoreAnimation is to take the display driver's refresh notifications\n");
+		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
+			if (strstr(arguments, "ca_vbl=1") != NULL) {
+				setenv("CA_FORCE_TIMER", "1", 1);
+				say("hakios: ca_vbl=1: CoreAnimation is to take the display driver's refresh notifications\n");
+			}
+			if (strstr(arguments, "anim_max=1") != NULL) {
+				setenv("CA_FORCE_120HZ", "1", 0);
+			}
 		}
 		/*
 		 * Boot-arg caenv=NAME=VALUE (as many as wanted): into the window server's environment, for

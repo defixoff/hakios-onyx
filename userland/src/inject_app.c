@@ -333,7 +333,7 @@ watch(const char *name, const char *selector, IMP ours, void *theirs)
 	}
 }
 
-static double app_backdrop_scale_cap = 0.5;
+static double app_backdrop_scale_cap = 0.25;
 static void (*app_orig_backdrop_set_scale)(id self, SEL sel, double scale);
 static id (*app_orig_backdrop_init)(id self, SEL sel);
 
@@ -365,7 +365,7 @@ app_backdrop_blur_scale(void)
 {
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
-	int pct = 35;
+	int pct = 25;
 
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
 		const char *at = strstr(arguments, "blur_scale=");

@@ -295,6 +295,12 @@ static TUNABLE(uint32_t, gDirectDoubleRetire, "fb_direct_double_retire", 0);
 static TUNABLE(uint32_t, gDirectMaxInFlight, "fb_direct_max_inflight", 1);
 /* Boot-arg fb_direct_per_surface=0 (default): airtight kernel-side MiniFBWaitDirectFlipDone + SwapWait (0 flicker on 2-buffer swapchain). */
 static TUNABLE(uint32_t, gDirectPerSurface, "fb_direct_per_surface", 1);
+/* P0-1: non-blocking SwapWait(swap_id, 0x80000000) reports kIOReturnBusy while swap_id is still scanning/in-flight -> unlocks dsids=3. */
+static TUNABLE(uint32_t, gSwapWaitPoll, "fb_swap_wait_poll", 1);
+/* P0-2: tunable DPU latch/retire/guard-band margins for lower gsync latency. */
+static TUNABLE(uint32_t, gDirectLatchLines, "fb_direct_latch_lines", 16);
+static TUNABLE(uint32_t, gDirectRetireUs, "fb_direct_retire_us", 150);
+static TUNABLE(uint32_t, gDirectGuardLines, "fb_direct_guard_lines", 48);
 /* Boot-arg fb_direct_smmu=1 (ported from ios-hyper dd_setup/dd_map): program APPS SMMU stream 0x800 so DPU VIG0
  * can scan out ANY scattered >4GB RAM IOSurface directly via 32-bit IOVA slots (0x10000000..), while keeping low 4GB 1:1. */
 static TUNABLE(uint32_t, gDirectSmmu, "fb_direct_smmu", 1);
@@ -903,6 +909,8 @@ public:
 	uint32_t        fDirectFlipFrame;
 	uint32_t        fDirectRetireFrame;
 	uint32_t        fDirectFallbackStride;  /* compact row stride for slot 0 fallback when 3 packed direct slots are active */
+	uint32_t        fDirectCurSwapID;       /* SWAP_ID of fDirectCur */
+	uint32_t        fDirectRetiringSwapID;  /* SWAP_ID of fDirectRetiring */
 	uint32_t        fDirectPendingSwapID;   /* SWAP_ID of fDirectPending */
 	uint32_t        fDirectLatchedSwapID;   /* last SWAP_ID latched onto DPU (for optional SwapWait) */
 	uint32_t        fDirectInFlight;        /* direct swaps queued or pending VSYNC latch */
@@ -984,6 +992,7 @@ public:
 	void scheduleDirectRetireLocked(void);
 	void waitDirectFlipDone(void);
 	void waitDirectSurfaceReady(uint32_t sid);
+	IOReturn swapWaitPoll(uint32_t swapID, uint32_t flags);
 	bool isDirectSurfaceQueued(uint32_t sid) const;
 	bool isDirectKnownSid(uint32_t sid) const;
 	void noteDirectKnownSid(uint32_t sid);
@@ -2373,7 +2382,8 @@ IOMobileFramebuffer::directFramePastLatch(uint32_t waitFrame) const
 		return (int32_t)(f1 - waitFrame) >= 2;
 	}
 	uint32_t blank = (fBeamLines > fPanelHeight) ? (fBeamLines - fPanelHeight) : 0;
-	uint32_t minLine = blank + 64u;
+	uint32_t latchLines = (gDirectLatchLines <= 256u) ? gDirectLatchLines : 16u;
+	uint32_t minLine = blank + latchLines;
 	if (fBeamLines > 0 && minLine >= fBeamLines) {
 		minLine = fBeamLines / 4u;
 	}
@@ -2384,13 +2394,13 @@ IOMobileFramebuffer::directFramePastLatch(uint32_t waitFrame) const
 bool
 IOMobileFramebuffer::waitDirectFlushUnlocked(uint32_t waitFrame, uint32_t maxUs)
 {
-	unsigned steps = maxUs / 50u;
+	unsigned steps = maxUs / 25u;
 	for (unsigned w = 0; w < steps; w++) {
 		bool flushBusy = (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0;
 		if (!flushBusy && directFramePastLatch(waitFrame)) {
 			return true;
 		}
-		delay_for_interval(50, NSEC_PER_USEC);
+		delay_for_interval(25, NSEC_PER_USEC);
 	}
 	bool flushBusy = (*(volatile uint32_t *)(fFlipMdp + fFlipCtlOff + CTL_FLUSH) & fFlipFlushBit) != 0;
 	return !flushBusy && directFramePastLatch(waitFrame);
@@ -2414,6 +2424,7 @@ IOMobileFramebuffer::releaseDirectRetiringLocked(bool force)
 	}
 	fDirectRetiring->release();
 	fDirectRetiring = NULL;
+	fDirectRetiringSwapID = 0;
 	__atomic_store_n(&fDirectRetiringSid, 0u, __ATOMIC_RELEASE);
 	IOLockWakeup(fLock, &fDirectInFlight, false);
 }
@@ -2448,6 +2459,7 @@ IOMobileFramebuffer::retireDirectPendingLocked(bool force)
 				releaseDirectRetiringLocked(true);
 			}
 			fDirectRetiring = fDirectCur;
+			fDirectRetiringSwapID = fDirectCurSwapID;
 			__atomic_store_n(&fDirectRetiringSid, fDirectRetiring->sid, __ATOMIC_RELEASE);
 			fDirectRetireFrame = *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT);
 		} else {
@@ -2458,10 +2470,12 @@ IOMobileFramebuffer::retireDirectPendingLocked(bool force)
 		}
 	}
 	fDirectCur = fDirectPending;
+	fDirectCurSwapID = fDirectPendingSwapID;
 	fDirectPending = NULL;
+	fDirectPendingSwapID = 0;
 	__atomic_store_n(&fDirectCurSid, fDirectCur != NULL ? fDirectCur->sid : 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&fDirectPendingSid, 0u, __ATOMIC_RELEASE);
-	fDirectLatchedSwapID = fDirectPendingSwapID;
+	fDirectLatchedSwapID = fDirectCurSwapID;
 	fDirectRetireRetries = 0;
 	if (fDirectInFlight > 0) {
 		__atomic_sub_fetch(&fDirectInFlight, 1, __ATOMIC_RELEASE);
@@ -2486,7 +2500,8 @@ IOMobileFramebuffer::scheduleDirectRetireLocked(void)
 		uint32_t line = *(volatile uint32_t *)(fBeamIntf + INTF_LINE_COUNT);
 		uint64_t rem = fBeamPeriod * (line < fBeamLines ? (fBeamLines - line) : 1) / fBeamLines;
 		uint64_t margin;
-		nanoseconds_to_absolutetime(250 * NSEC_PER_USEC, &margin);
+		uint32_t retireUs = (gDirectRetireUs >= 20u && gDirectRetireUs <= 2000u) ? gDirectRetireUs : 150u;
+		nanoseconds_to_absolutetime((uint64_t)retireUs * NSEC_PER_USEC, &margin);
 		delayTicks = rem + margin;
 	} else {
 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &delayTicks);
@@ -2736,7 +2751,7 @@ IOMobileFramebuffer::waitDirectSurfaceReady(uint32_t sid)
 		uint32_t lastCom = __atomic_load_n(&fDirectLastCommittedSid, __ATOMIC_ACQUIRE);
 		uint64_t lastComAt = __atomic_load_n(&fDirectLastCommittedAt, __ATOMIC_ACQUIRE);
 		uint64_t lastComLimit = 0;
-		nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &lastComLimit);
+		nanoseconds_to_absolutetime(20 * NSEC_PER_MSEC, &lastComLimit);
 		bool lastComRecent = (lastCom != 0 && lastCom != sid && lastComAt != 0 &&
 		    (mach_absolute_time() - lastComAt) < lastComLimit);
 		bool isCurBusy = (fDirectCur != NULL && fDirectCur->sid == sid &&
@@ -2793,6 +2808,33 @@ IOMobileFramebuffer::waitDirectSurfaceReady(uint32_t sid)
 		fStatDirectSyncTime += mach_absolute_time() - waitStart;
 	}
 	IOLockUnlock(fLock);
+}
+
+IOReturn
+IOMobileFramebuffer::swapWaitPoll(uint32_t swapID, uint32_t flags)
+{
+	if (!gSwapWaitPoll || !gDirectReady || !gDirectVsync || !fFlipEnabled || fLock == NULL || swapID == 0) {
+		return kIOReturnSuccess;
+	}
+	if ((flags & 0x80000000u) == 0) {
+		return kIOReturnSuccess;
+	}
+	retireDirectPending();
+	IOLockLock(fLock);
+	retireDirectPendingLocked(false);
+	bool busy = false;
+	if (fDirectCur != NULL && fDirectCurSwapID == swapID) {
+		busy = true;
+	} else if (fDirectPending != NULL && fDirectPendingSwapID == swapID) {
+		busy = true;
+	} else if (fDirectRetiring != NULL && fDirectRetiringSwapID == swapID) {
+		busy = true;
+	} else if (__atomic_load_n(&fDirectInFlight, __ATOMIC_ACQUIRE) > 0 &&
+	    (int32_t)(swapID - fDirectLatchedSwapID) > 0) {
+		busy = true;
+	}
+	IOLockUnlock(fLock);
+	return busy ? kIOReturnBusy : kIOReturnSuccess;
 }
 
 void
@@ -3564,7 +3606,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 			}
 			if (fDirectCur == directSurf) {
 				/* DPU is already scanning directSurf; do not re-arm a dangling CTL_FLUSH without fDirectPending. */
-				fDirectLatchedSwapID = swapWord(swap, SWAP_ID);
+				fDirectCurSwapID = swapWord(swap, SWAP_ID);
+				fDirectLatchedSwapID = fDirectCurSwapID;
 				fStatDirectSameCur++;
 				__atomic_store_n(&fDirectPresentingSid, 0u, __ATOMIC_RELEASE);
 				if (directPinned) {
@@ -3578,7 +3621,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const
 			} else {
 				/* Guard-band (~240 us before VSYNC): avoid splitting SSPP_SRC0_ADDR + CTL_FLUSH across VSYNC/VFP. */
 				if (fBeamIntf != 0 && fBeamLines > 96) {
-					uint32_t guardStart = fBeamLines - 80;
+					uint32_t gLines = (gDirectGuardLines >= 16u && gDirectGuardLines <= 128u) ? gDirectGuardLines : 48u;
+					uint32_t guardStart = fBeamLines - gLines;
 					uint32_t curLine = *(volatile uint32_t *)(fBeamIntf + INTF_LINE_COUNT);
 					if (curLine >= guardStart) {
 						uint32_t gFrame = *(volatile uint32_t *)(fBeamIntf + INTF_FRAME_COUNT);
@@ -4137,6 +4181,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		if (gTouchLat) {
 			hakios_tl("tl: w %llu %#llx %#llx at %llu\n", args->scalarInputCount > 0 ? in[0] : 0,
 			    args->scalarInputCount > 1 ? in[1] : 0, args->scalarInputCount > 2 ? in[2] : 0, micros(mach_absolute_time()));
+		}
+		if (fOwner != NULL && args->scalarInputCount >= 2 && (((uint32_t)in[1]) & 0x80000000u) != 0) {
+			return fOwner->swapWaitPoll((uint32_t)in[0], (uint32_t)in[1]);
 		}
 		if (gDirectPerSurface == 0 && gDirectSwapWait && gDirectReady && gDirectVsync && fOwner != NULL) {
 			fOwner->waitDirectFlipDone();

@@ -1915,7 +1915,8 @@ static uint32_t gmu_gov_look_ms = 16u;  /* ios-hyper a05035a: 16 ms (2 frames at
 #define GOV_JUMP                85u
 #define GOV_DOWN_LOOKS          ((200u + GOV_LOOK_MS - 1u) / GOV_LOOK_MS)
 #define GOV_LEAST               3u      /* 510 MHz active floor (cooler light frames) */
-#define GOV_WAKE                8u      /* 937 MHz wake from idle */
+static uint32_t gmu_gov_wake_opp = 10u; /* P0-9: 1100 MHz wake from idle for instant 120 Hz animation start */
+#define GOV_WAKE                (gmu_gov_wake_opp <= GMU_OPP_MAX ? gmu_gov_wake_opp : 10u)
 #define GOV_SAY_MS              30000u
 
 static uint32_t gmu_gov_on = 1;
@@ -2400,6 +2401,9 @@ step_core_power(void)
 		}
 		if (PE_parse_boot_argn("gpu_gov_look_ms", &v, sizeof(v)) && v >= 4u && v <= 200u) {
 			gmu_gov_look_ms = v;
+		}
+		if (PE_parse_boot_argn("gpu_gov_wake_opp", &v, sizeof(v)) && v <= GMU_OPP_MAX) {
+			gmu_gov_wake_opp = v;
 		}
 		gmu_gov_opp = vote[2];
 		if (gmu_idle_call == NULL) {

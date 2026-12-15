@@ -2398,7 +2398,12 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 			}
 		}
 		before = looked;
-		if (polls % (60 * (1000000 / poll_us)) == 0) {
+		static uint64_t last_stat_us = 0;
+		uint64_t stat_now_us = onyx_micros_now();
+		if (last_stat_us == 0) {
+			last_stat_us = stat_now_us;
+		} else if (stat_now_us - last_stat_us >= 30000000ULL) {
+			last_stat_us = stat_now_us;
 			uint32_t spi_avg = spi_full_cnt ? (uint32_t)(spi_full_us_sum / spi_full_cnt) : 0;
 			printf("onyx-touch: %u reads in %u polls, %u pts, irq=%u (ok=%u same=%u win=%u crc_bad=%u hdr_bad=%u max_v=%d spi=%uus seq=%#x)\n",
 			    reads, polls, touches, onyx_gpio_get(ONYX_PIN_IRQ),
