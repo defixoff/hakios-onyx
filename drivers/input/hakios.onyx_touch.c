@@ -2328,14 +2328,15 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 				}
 			}
 		}
-		/* Streaming THP path (P0-5: column-windowed read [c-3..c+3] up to 15 frames in a row + 3-frame lift tail). */
+		/* Streaming THP path (v39 P0-1: zero blind-zone 2D window — win_tail=0, velocity prediction, instant full-screen fallback). */
+		static uint32_t prev_col[ONYX_NVT_MAX_TOUCHES], prev_row[ONYX_NVT_MAX_TOUCHES];
+		static bool prev_valid[ONYX_NVT_MAX_TOUCHES];
 		if (!skip_full && onyx_spi_transfer == onyx_bitbang_transfer && onyx_bb_delay_us == 0) {
-			static uint32_t last_wx0 = 0, last_wx1 = 0, last_wy0 = 0, last_wy1 = ONYX_NVT_THP_Y - 1u, win_tail = 0;
 			bool same_seq = false;
 			uint32_t wx0 = 0, wx1 = ONYX_NVT_THP_X - 1u;
 			uint32_t wy0 = 0, wy1 = ONYX_NVT_THP_Y - 1u;
 			bool use_win = false;
-			if (touch_window && seq_init && win_streak < 64u) {
+			if (touch_window && seq_init && win_streak < 12u) {
 				uint32_t cmin = ONYX_NVT_THP_X, cmax = 0;
 				uint32_t rmin = ONYX_NVT_THP_Y, rmax = 0;
 				unsigned nact = 0;
@@ -2347,29 +2348,35 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 						if (col > cmax) cmax = col;
 						if (row < rmin) rmin = row;
 						if (row > rmax) rmax = row;
+						if (prev_valid[id]) {
+							int32_t dx = (int32_t)col - (int32_t)prev_col[id];
+							int32_t dy = (int32_t)row - (int32_t)prev_row[id];
+							if (dx < -4) dx = -4; else if (dx > 4) dx = 4;
+							if (dy < -8) dy = -8; else if (dy > 8) dy = 8;
+							int32_t pc = (int32_t)col + dx;
+							int32_t pr = (int32_t)row + dy;
+							if (pc < 0) pc = 0; else if (pc >= (int32_t)ONYX_NVT_THP_X) pc = (int32_t)ONYX_NVT_THP_X - 1;
+							if (pr < 0) pr = 0; else if (pr >= (int32_t)ONYX_NVT_THP_Y) pr = (int32_t)ONYX_NVT_THP_Y - 1;
+							if ((uint32_t)pc < cmin) cmin = (uint32_t)pc;
+							if ((uint32_t)pc > cmax) cmax = (uint32_t)pc;
+							if ((uint32_t)pr < rmin) rmin = (uint32_t)pr;
+							if ((uint32_t)pr > rmax) rmax = (uint32_t)pr;
+						}
 						nact++;
 					}
 				}
 				if (nact > 0) {
-					uint32_t pad = (nact == 1u) ? 2u : 3u;
-					uint32_t ypad = (nact == 1u) ? 3u : 5u;
+					uint32_t pad = 3u;
+					uint32_t ypad = 6u;
 					uint32_t lo = cmin >= pad ? cmin - pad : 0u;
 					uint32_t hi = (cmax + pad < ONYX_NVT_THP_X) ? (cmax + pad) : (ONYX_NVT_THP_X - 1u);
 					uint32_t ylo = rmin >= ypad ? rmin - ypad : 0u;
 					uint32_t yhi = (rmax + ypad < ONYX_NVT_THP_Y) ? (rmax + ypad) : (ONYX_NVT_THP_Y - 1u);
-					if (hi - lo + 1u <= 11u) {
+					if (hi - lo + 1u <= 13u) {
 						wx0 = lo; wx1 = hi;
 						wy0 = ylo; wy1 = yhi;
-						last_wx0 = lo; last_wx1 = hi;
-						last_wy0 = ylo; last_wy1 = yhi;
-						win_tail = 8u;
 						use_win = true;
 					}
-				} else if (win_tail > 0 && last_wx1 > last_wx0) {
-					wx0 = last_wx0; wx1 = last_wx1;
-					wy0 = last_wy0; wy1 = last_wy1;
-					win_tail--;
-					use_win = true;
 				}
 			}
 			if (onyx_bitbang_thp_window_read(ONYX_NVT_THP_BUF, thp_pkt, ONYX_NVT_THP_FRAME_BYTES,
@@ -2381,6 +2388,35 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 					reads++;
 					skip_full = true;
 				} else {
+					if (use_win && thp_pkt[1] == 0xa5 && thp_pkt[2] == 0x5c) {
+						const uint8_t *grid = thp_pkt + 1 + ONYX_NVT_THP_HDR;
+						int32_t hold_thresh = (thresh * 60) / 100;
+						if (hold_thresh < 40) hold_thresh = 40;
+						int32_t win_max_v = 0;
+						uint32_t win_max_c = wx0, win_max_r = wy0;
+						for (uint32_t c = wx0; c <= wx1; c++) {
+							const uint8_t *colp = grid + c * (ONYX_NVT_THP_Y * 2u);
+							for (uint32_t r = wy0; r <= wy1; r++) {
+								int16_t v = (int16_t)((uint16_t)colp[r * 2u] | ((uint16_t)colp[r * 2u + 1u] << 8));
+								if (v > win_max_v) {
+									win_max_v = v;
+									win_max_c = c;
+									win_max_r = r;
+								}
+							}
+						}
+						bool at_edge = (wx0 > 0u && win_max_c == wx0) ||
+						    (wx1 + 1u < ONYX_NVT_THP_X && win_max_c == wx1) ||
+						    (wy0 > 0u && win_max_r == wy0) ||
+						    (wy1 + 1u < ONYX_NVT_THP_Y && win_max_r == wy1);
+						if (win_max_v < hold_thresh || at_edge) {
+							bool fb_same = false;
+							if (onyx_bitbang_thp_read(ONYX_NVT_THP_BUF, thp_pkt, ONYX_NVT_THP_FRAME_BYTES,
+							    false, last_seq, &fb_same)) {
+								use_win = false;
+							}
+						}
+					}
 					spi_full_us_sum += onyx_micros_now() - looked;
 					spi_full_cnt++;
 					if (use_win) {
@@ -2424,6 +2460,15 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 					uint64_t dt = looked - last_new_seq_us;
 					if (dt >= 3500 && dt <= 18000) {
 						frame_period_us = (uint32_t)((frame_period_us * 3u + (uint32_t)dt) / 4u);
+					}
+				}
+				for (unsigned id = 0; id < ONYX_NVT_MAX_TOUCHES; id++) {
+					if (onyx_contact[id].down) {
+						prev_col[id] = (onyx_contact[id].x * (ONYX_NVT_THP_X - 1u) + 32767u) / 65535u;
+						prev_row[id] = (onyx_contact[id].y * (ONYX_NVT_THP_Y - 1u) + 32767u) / 65535u;
+						prev_valid[id] = true;
+					} else {
+						prev_valid[id] = false;
 					}
 				}
 				last_new_seq_us = looked;
