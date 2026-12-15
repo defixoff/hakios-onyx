@@ -291,6 +291,25 @@ epss_row_for_max_khz(vm_offset_t base, uint32_t top, uint32_t max_khz)
 	return best;
 }
 
+static uint32_t
+epss_domain_cap_row(uint32_t d)
+{
+	uint32_t top = epss_saved_top[d];
+	if (epss_saved_base[d] == 0) {
+		return 0;
+	}
+	if (epss_thermal_zone == 1 && d == 2) {
+		uint32_t r = epss_row_for_max_khz(epss_saved_base[d], top, 1920000u);
+		return r <= top ? r : top;
+	}
+	if (epss_thermal_zone >= 2 && d >= 1) {
+		uint32_t cap_khz = (d == 2) ? 1800000u : 2300000u;
+		uint32_t r = epss_row_for_max_khz(epss_saved_base[d], top, cap_khz);
+		return r <= top ? r : top;
+	}
+	return top;
+}
+
 void
 hakios_cpufreq_set_thermal_cap(int zone)
 {
@@ -301,48 +320,36 @@ hakios_cpufreq_set_thermal_cap(int zone)
 	}
 	epss_thermal_zone = zone;
 	epss_cap_pct = (zone == 0) ? 100 : (zone == 1) ? 90 : 80;
-	/* Never throttle domain 0 (Silver / CPU0 Wi-Fi). On SM8735: 1,3 = Gold A720, 2 = Prime X4. */
+	/* Never throttle domain 0 (Silver / CPU0 Wi-Fi). On SM8735: 1,3 = Gold A720, 2 = Prime X4.
+	 * P0-5: only clamp downward (never wake idle domains to max cap), and always clamp <= epss_saved_top[d]. */
 	uint32_t live_mhz[4] = { 0, 0, 0, 0 };
+	uint32_t hw_row[4] = { 0, 0, 0, 0 };
 	for (uint32_t d = 1; d < 4; d++) {
 		if (epss_saved_base[d] == 0) {
 			continue;
 		}
-		uint32_t target = epss_saved_top[d];
-		if (zone == 1 && d == 2) {
-			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], 2000000u);
-		} else if (zone >= 2) {
-			uint32_t cap_khz = (d == 2) ? 1800000u : 2300000u;
-			target = epss_row_for_max_khz(epss_saved_base[d], epss_saved_top[d], cap_khz);
+		uint32_t cap = epss_domain_cap_row(d);
+		uint32_t cur = epss_cur_row[d];
+		if (cur > cap) {
+			/* If Prime X4 (d==2) latched above cap, toggle cap-1 -> cap to force EPSS relatch. */
+			if (d == 2 && cap > 0) {
+				*(volatile uint32_t *)(epss_saved_base[d] + EPSS_PERF_STATE) = cap - 1;
+			}
+			*(volatile uint32_t *)(epss_saved_base[d] + EPSS_PERF_STATE) = cap;
+			epss_cur_row[d] = cap;
 		}
-		*(volatile uint32_t *)(epss_saved_base[d] + EPSS_PERF_STATE) = target;
-		epss_cur_row[d] = target;
 		uint32_t ds = *(volatile uint32_t *)(epss_saved_base[d] + EPSS_DOMAIN_STATE);
+		hw_row[d] = (ds >> 8) & 0xffu;
 		live_mhz[d] = ((ds & 0xffu) * XO_KHZ) / 1000u;
 	}
-	tell("cpufreq: thermal cap zone=%d live MHz: d1=%u d2=%u d3=%u\n", zone, live_mhz[1], live_mhz[2], live_mhz[3]);
+	tell("cpufreq: thermal cap zone=%d live MHz: d1=%u(hw%u) d2=%u(hw%u) d3=%u(hw%u)\n",
+	    zone, live_mhz[1], hw_row[1], live_mhz[2], hw_row[2], live_mhz[3], hw_row[3]);
 }
 
 int
 hakios_cpufreq_cap_pct(void)
 {
 	return epss_cap_pct;
-}
-
-static uint32_t
-epss_domain_cap_row(uint32_t d)
-{
-	uint32_t top = epss_saved_top[d];
-	if (epss_saved_base[d] == 0) {
-		return 0;
-	}
-	if (epss_thermal_zone == 1 && d == 2) {
-		return epss_row_for_max_khz(epss_saved_base[d], top, 2200000u);
-	}
-	if (epss_thermal_zone >= 2 && d >= 1) {
-		uint32_t cap_khz = (d == 2) ? 1900000u : 2500000u;
-		return epss_row_for_max_khz(epss_saved_base[d], top, cap_khz);
-	}
-	return top;
 }
 
 static uint32_t
@@ -451,6 +458,14 @@ epss_gov_thread(__unused void *param, __unused wait_result_t result)
 				*(volatile uint32_t *)(epss_saved_base[d] + EPSS_PERF_STATE) = want;
 				epss_cur_row[d] = want;
 				sets[d]++;
+			} else if (d == 2) {
+				uint32_t hw = (*(volatile uint32_t *)(epss_saved_base[2] + EPSS_DOMAIN_STATE) >> 8) & 0xffu;
+				if (hw > cap) {
+					if (want > 0) {
+						*(volatile uint32_t *)(epss_saved_base[2] + EPSS_PERF_STATE) = want - 1;
+					}
+					*(volatile uint32_t *)(epss_saved_base[2] + EPSS_PERF_STATE) = want;
+				}
 			}
 			uint32_t mhz = epss_row_khz(epss_saved_base[d], epss_cur_row[d]) / 1000u;
 			if (mhz < min_mhz_seen[d]) min_mhz_seen[d] = mhz;

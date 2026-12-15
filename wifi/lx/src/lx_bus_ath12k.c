@@ -966,6 +966,7 @@ lx_stop(void)
 	bus_quiet();
 	if (bus.use_irq)
 		lx_os_irq_detach_all();
+	set_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
 	if (ab->ag)
 		ath12k_core_hw_group_cleanup(ab->ag);
 	ath12k_core_deinit(ab);

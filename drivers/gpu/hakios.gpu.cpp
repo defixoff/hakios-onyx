@@ -610,8 +610,8 @@ static TUNABLE(uint32_t, gGPUSurfCache, "gpu_surf_cache", 1);
 #define GPU_SPARE_EACH          3u
 #define GPU_SPARES              (GPU_SPARE_SIZES * GPU_SPARE_EACH)
 #define GPU_SPARE_FROM          (256ull << 10)
-#define GPU_SPARE_TO            (32ull << 20)
-#define GPU_SPARE_BYTES         (128ull << 20)
+#define GPU_SPARE_TO            (64ull << 20)
+#define GPU_SPARE_BYTES         (192ull << 20)
 #define GPU_SPARE_SECONDS       240u
 #define GPU_SPARE_RUN           64u             /* pages mapped per lock acquisition */
 static TUNABLE(uint32_t, gGPUSpare, "gpu_spare", 1);
@@ -750,12 +750,12 @@ prewarmKeptPool(uint64_t size, uint32_t flags, uint32_t count)
 static void
 spareThread(__unused void * parameter, __unused wait_result_t result)
 {
-	/* P0-2: pre-warm unified RW small/medium CS & staging BOs in gKept off the critical path (~5.25 MB total) to eliminate miss e/f. */
+	/* P0-6: pre-warm unified RW small/medium CS & staging BOs in gKept off the critical path (~24 MB total) to absorb app-launch bursts. */
 	if (gGPUKeep != 0) {
-		prewarmKeptPool(32ull << 10, 0, 8);
-		prewarmKeptPool(64ull << 10, 0, 16);
-		prewarmKeptPool(128ull << 10, 0, 16);
-		prewarmKeptPool(256ull << 10, 0, 8);
+		prewarmKeptPool(32ull << 10, 0, 16);
+		prewarmKeptPool(64ull << 10, 0, 64);
+		prewarmKeptPool(128ull << 10, 0, 32);
+		prewarmKeptPool(256ull << 10, 0, 64);
 	}
 	IOLockLock(gGPULock);
 	/* P0-5: pre-warm one 32 MB BO at startup to prevent the first large-alloc stall (~t=155s). */
@@ -1741,7 +1741,10 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		else if (size <= (256u << 10)) gGPUStat.made_bins[2]++;
 		else if (size <= (1u << 20)) gGPUStat.made_bins[3]++;
 		else if (size <= (4u << 20)) gGPUStat.made_bins[4]++;
-		else gGPUStat.made_bins[5]++;
+		else {
+			gGPUStat.made_bins[5]++;
+			IOLog("HakiosGPU: >4M alloc size=%llu KB flags=%#x\n", (unsigned long long)(size >> 10), request->flags);
+		}
 		gGPUStat.making += mach_absolute_time() - began;
 	}
 	IOLockUnlock(gGPULock);
