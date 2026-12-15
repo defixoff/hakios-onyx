@@ -758,17 +758,11 @@ spareThread(__unused void * parameter, __unused wait_result_t result)
 		prewarmKeptPool(256ull << 10, 0, 64);
 	}
 	IOLockLock(gGPULock);
-	/* v40 P0-5: pre-warm 32 MB, 16 MB, and 8 MB spares (2 each) at startup to eliminate >4M stalls on app launches. */
-	{
-		const uint64_t seed_sizes[3] = { 32ull << 20, 16ull << 20, 8ull << 20 };
-		uint64_t tnow = mach_absolute_time();
-		for (uint32_t si = 0; si < 3; si++) {
-			if (gSpareSizes[si].size == 0) {
-				gSpareSizes[si].size = seed_sizes[si];
-				gSpareSizes[si].last = tnow;
-				gSpareSizes[si].asked = 2;
-			}
-		}
+	/* P0-5: pre-warm one 32 MB BO at startup without crowding out 38-64 MB allocations in the 192 MB pool. */
+	if (gSpareSizes[0].size == 0) {
+		gSpareSizes[0].size = 32ull << 20;
+		gSpareSizes[0].last = mach_absolute_time();
+		gSpareSizes[0].asked = 1;
 	}
 	for (;;) {
 		uint64_t now = mach_absolute_time(), old = 0, size = 0;
