@@ -185,7 +185,7 @@ static vm_offset_t tm_va[TM_MAX_BLOCKS];
 static uint32_t tm_pa[TM_MAX_BLOCKS] = { REFERENCE_TM0, REFERENCE_TM1, 0, 0 };
 static uint32_t tm_ref[TM_MAX_BLOCKS] = { REFERENCE_TM0, REFERENCE_TM1, 0, 0 };
 static int32_t tenths[NSENSORS_MAX];            /* the last good reading; INT32_MIN: none yet */
-static uint32_t poll_ms = 500, log_seconds = 60, stop_celsius = 105;
+static uint32_t poll_ms = 500, log_seconds = 60, stop_celsius = 112;
 extern int hakios_battery_temperature(void) __attribute__((weak));
 static uint64_t last_log, reads;
 static uint64_t last_gpu_zone_at, last_cpu_zone_at;
@@ -359,19 +359,21 @@ look(void)
 			    ddr_hot != INT32_MIN ? (ddr_hot < 0 ? -ddr_hot % 10 : ddr_hot % 10) : 0, batt_c, cap);
 		}
 		int new_cpu_z = thermal_cpu_zone;
+		/* v41: SM8735 vendor passive trip is 105 C (emerg 118-120 C in onyx-live.dtb).
+		 * Avoid throttling a cool phone (batt 28-30 C) on brief 88-95 C silicon junction spikes. */
 		if (cpu_hot != INT32_MIN || soft_z1 || soft_z2) {
 			if (thermal_cpu_zone == 0) {
-				if ((cpu_hot != INT32_MIN && cpu_hot >= 930) || soft_z2) new_cpu_z = 2;
-				else if ((cpu_hot != INT32_MIN && cpu_hot >= 880) || soft_z1) new_cpu_z = 1;
+				if ((cpu_hot != INT32_MIN && cpu_hot >= 1030) || soft_z2) new_cpu_z = 2;
+				else if ((cpu_hot != INT32_MIN && cpu_hot >= 980) || soft_z1) new_cpu_z = 1;
 			} else if (thermal_cpu_zone == 1) {
-				if ((cpu_hot != INT32_MIN && cpu_hot >= 930) || soft_z2) new_cpu_z = 2;
-				else if ((cpu_hot == INT32_MIN || cpu_hot < 830) && soft_clear_z1) new_cpu_z = 0;
+				if ((cpu_hot != INT32_MIN && cpu_hot >= 1030) || soft_z2) new_cpu_z = 2;
+				else if ((cpu_hot == INT32_MIN || cpu_hot < 920) && soft_clear_z1) new_cpu_z = 0;
 			} else {
-				if ((cpu_hot == INT32_MIN || cpu_hot < 830) && soft_clear_z1) new_cpu_z = 0;
-				else if ((cpu_hot == INT32_MIN || cpu_hot < 880) && soft_clear_z2) new_cpu_z = 1;
+				if ((cpu_hot == INT32_MIN || cpu_hot < 920) && soft_clear_z1) new_cpu_z = 0;
+				else if ((cpu_hot == INT32_MIN || cpu_hot < 970) && soft_clear_z2) new_cpu_z = 1;
 			}
 		}
-		bool cpu_emerg = (new_cpu_z == 2 && cpu_hot != INT32_MIN && cpu_hot >= 960);
+		bool cpu_emerg = (new_cpu_z == 2 && cpu_hot != INT32_MIN && cpu_hot >= 1060);
 		if (new_cpu_z != thermal_cpu_zone &&
 		    (cpu_emerg || last_cpu_zone_at == 0 || (now_dvfs - last_cpu_zone_at) >= cpu_dwell_ticks)) {
 			last_cpu_zone_at = now_dvfs;
