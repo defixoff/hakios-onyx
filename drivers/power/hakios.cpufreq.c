@@ -127,7 +127,7 @@ static uint32_t epss_saved_rows[4];
 static uint32_t epss_cur_row[4];
 static uint32_t epss_gov_on = 1;
 static uint32_t epss_gov_main_min_mhz = 950;
-static uint32_t epss_gov_prime_min_mhz = 950;
+static uint32_t epss_gov_prime_min_mhz = 800;
 static uint32_t epss_gov_silver_min_mhz = 900;
 static volatile uint64_t cpu_boost_until = 0;
 static int epss_thermal_zone = 0;
@@ -428,7 +428,7 @@ epss_gov_thread(__unused void *param, __unused wait_result_t result)
 			if (boosted && d != 2) {
 				want = cap;
 			} else {
-				uint32_t jump = (d == 2) ? 75u : 60u;
+				uint32_t jump = (d == 2) ? 85u : 60u;
 				if (busiest[d] >= jump) {
 					want = cap;
 				} else {

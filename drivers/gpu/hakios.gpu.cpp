@@ -606,12 +606,12 @@ static TUNABLE(uint32_t, gGPUSurfCache, "gpu_surf_cache", 1);
  * Pre-allocates, zeroes, cache-cleans, and SMMU-maps recently seen 1-32 MB buffer sizes on a
  * background thread so first-time allocations (opening apps, Safari tabs, keyboard) never stall a 120 Hz frame.
  */
-#define GPU_SPARE_SIZES         10u
-#define GPU_SPARE_EACH          3u
+#define GPU_SPARE_SIZES         12u
+#define GPU_SPARE_EACH          4u
 #define GPU_SPARES              (GPU_SPARE_SIZES * GPU_SPARE_EACH)
-#define GPU_SPARE_FROM          (256ull << 10)
+#define GPU_SPARE_FROM          (64ull << 10)
 #define GPU_SPARE_TO            (64ull << 20)
-#define GPU_SPARE_BYTES         (192ull << 20)
+#define GPU_SPARE_BYTES         (256ull << 20)
 #define GPU_SPARE_SECONDS       240u
 #define GPU_SPARE_RUN           64u             /* pages mapped per lock acquisition */
 static TUNABLE(uint32_t, gGPUSpare, "gpu_spare", 1);
@@ -752,17 +752,22 @@ spareThread(__unused void * parameter, __unused wait_result_t result)
 {
 	/* P0-6: pre-warm unified RW small/medium CS & staging BOs in gKept off the critical path (~24 MB total) to absorb app-launch bursts. */
 	if (gGPUKeep != 0) {
-		prewarmKeptPool(32ull << 10, 0, 16);
-		prewarmKeptPool(64ull << 10, 0, 64);
-		prewarmKeptPool(128ull << 10, 0, 32);
-		prewarmKeptPool(256ull << 10, 0, 64);
+		prewarmKeptPool(32ull << 10, 0, 24);
+		prewarmKeptPool(64ull << 10, 0, 128);
+		prewarmKeptPool(128ull << 10, 0, 48);
+		prewarmKeptPool(256ull << 10, 0, 128);
 	}
 	IOLockLock(gGPULock);
-	/* P0-5: pre-warm one 32 MB BO at startup without crowding out 38-64 MB allocations in the 192 MB pool. */
+	/* v50 P0-7: pre-warm 32 MB and 48 MB BOs at startup in the 256 MB spare pool. */
 	if (gSpareSizes[0].size == 0) {
 		gSpareSizes[0].size = 32ull << 20;
 		gSpareSizes[0].last = mach_absolute_time();
 		gSpareSizes[0].asked = 1;
+	}
+	if (gSpareSizes[1].size == 0) {
+		gSpareSizes[1].size = 48ull << 20;
+		gSpareSizes[1].last = mach_absolute_time();
+		gSpareSizes[1].asked = 1;
 	}
 	for (;;) {
 		uint64_t now = mach_absolute_time(), old = 0, size = 0;
@@ -812,7 +817,39 @@ spareThread(__unused void * parameter, __unused wait_result_t result)
 			}
 		}
 		if (slot == NULL) {
-			clock_interval_to_deadline(30, NSEC_PER_SEC, &deadline);
+			/* v47: Background refill of 64K kept pool so App Switcher bursts never hit cold allocs. */
+			if (gGPUKeep != 0 && gKept != NULL && hakios_gpu_ready() && gKeptBytes + (4ull << 20) <= GPU_KEPT_BYTES) {
+				uint32_t have64 = 0;
+				for (int32_t k = gKeptBucketHead[keptBucketForSize(64ull << 10)]; k >= 0; k = gKept[k].next) {
+					if (gKept[k].size == (64ull << 10) && gKept[k].flags == 0) {
+						have64++;
+					}
+				}
+				if (have64 < 48) {
+					uint32_t need64 = 96u - have64;
+					IOLockUnlock(gGPULock);
+					prewarmKeptPool(64ull << 10, 0, need64);
+					IOLockLock(gGPULock);
+					continue;
+				}
+				/* v50 P0-7: Background refill of 256K kept pool to eliminate cold 256K alloc bursts. */
+				if (gKeptBytes + (16ull << 20) <= GPU_KEPT_BYTES) {
+					uint32_t have256 = 0;
+					for (int32_t k = gKeptBucketHead[keptBucketForSize(256ull << 10)]; k >= 0; k = gKept[k].next) {
+						if (gKept[k].size == (256ull << 10) && gKept[k].flags == 0) {
+							have256++;
+						}
+					}
+					if (have256 < 32) {
+						uint32_t need256 = 64u - have256;
+						IOLockUnlock(gGPULock);
+						prewarmKeptPool(256ull << 10, 0, need256);
+						IOLockLock(gGPULock);
+						continue;
+					}
+				}
+			}
+			clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
 			(void) IOLockSleepDeadline(gGPULock, &gSpares, deadline, THREAD_UNINT);
 			continue;
 		}

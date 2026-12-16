@@ -302,22 +302,23 @@ look(void)
 
 	if (thermal_dvfs != 0) {
 		int batt_c = (hakios_battery_temperature != NULL) ? hakios_battery_temperature() : 25;
-		bool soft_z1 = (ddr_hot != INT32_MIN && ddr_hot >= 850) || (batt_c >= 44 && batt_c < 100);
-		bool soft_z2 = (ddr_hot != INT32_MIN && ddr_hot >= 880) || (batt_c >= 46 && batt_c < 100);
-		bool soft_clear_z1 = (ddr_hot == INT32_MIN || ddr_hot < 810) && (batt_c < 42 || batt_c >= 100);
-		bool soft_clear_z2 = (ddr_hot == INT32_MIN || ddr_hot < 840) && (batt_c < 44 || batt_c >= 100);
+		/* P0-9: keep GPU at OPP 11/10 across brief App Switcher spikes (batt ~40 C); step down at 88/93 C. */
+		bool soft_z1 = (ddr_hot != INT32_MIN && ddr_hot >= 880) || (batt_c >= 44 && batt_c < 100);
+		bool soft_z2 = (ddr_hot != INT32_MIN && ddr_hot >= 910) || (batt_c >= 46 && batt_c < 100);
+		bool soft_clear_z1 = (ddr_hot == INT32_MIN || ddr_hot < 830) && (batt_c < 42 || batt_c >= 100);
+		bool soft_clear_z2 = (ddr_hot == INT32_MIN || ddr_hot < 860) && (batt_c < 44 || batt_c >= 100);
 
 		int new_gpu_z = thermal_gpu_zone;
 		if (gpu_hot != INT32_MIN || soft_z1 || soft_z2) {
 			if (thermal_gpu_zone == 0) {
-				if ((gpu_hot != INT32_MIN && gpu_hot >= 900) || soft_z2) new_gpu_z = 2;
-				else if ((gpu_hot != INT32_MIN && gpu_hot >= 850) || soft_z1) new_gpu_z = 1;
+				if ((gpu_hot != INT32_MIN && gpu_hot >= 930) || soft_z2) new_gpu_z = 2;
+				else if ((gpu_hot != INT32_MIN && gpu_hot >= 880) || soft_z1) new_gpu_z = 1;
 			} else if (thermal_gpu_zone == 1) {
-				if ((gpu_hot != INT32_MIN && gpu_hot >= 900) || soft_z2) new_gpu_z = 2;
-				else if ((gpu_hot == INT32_MIN || gpu_hot < 800) && soft_clear_z1) new_gpu_z = 0;
+				if ((gpu_hot != INT32_MIN && gpu_hot >= 930) || soft_z2) new_gpu_z = 2;
+				else if ((gpu_hot == INT32_MIN || gpu_hot < 830) && soft_clear_z1) new_gpu_z = 0;
 			} else {
-				if ((gpu_hot == INT32_MIN || gpu_hot < 800) && soft_clear_z1) new_gpu_z = 0;
-				else if ((gpu_hot == INT32_MIN || gpu_hot < 850) && soft_clear_z2) new_gpu_z = 1;
+				if ((gpu_hot == INT32_MIN || gpu_hot < 830) && soft_clear_z1) new_gpu_z = 0;
+				else if ((gpu_hot == INT32_MIN || gpu_hot < 880) && soft_clear_z2) new_gpu_z = 1;
 			}
 		}
 		uint64_t gpu_dwell_ticks = 0, cpu_dwell_ticks = 0;

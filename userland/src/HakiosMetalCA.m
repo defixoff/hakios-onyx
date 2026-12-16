@@ -2532,7 +2532,7 @@ hm_boot_arg_set(const char *what)
 					native_bridge_metal_formats(formats, sizeof(formats));
 					hm_print("metal2vulkan: %s | %s\n", status, formats);
 					if (native_bridge_metal_timing_delta != NULL) {
-						char tbuf[640] = "";
+						char tbuf[1024] = "";
 						if (native_bridge_metal_timing_delta(tbuf, sizeof(tbuf)) > 0)
 							hm_print("metal2vulkan: timing %s\n", tbuf);
 					}

@@ -1872,7 +1872,8 @@ onyx_nvt_probe(bool allow_reset)
 		printf("onyx-touch: passive chip-trim(0x3f004) %02x %02x %02x %02x %02x %02x\n",
 		    trim[1], trim[2], trim[3], trim[4], trim[5], trim[6]);
 	}
-	coord = 1; /* P0-6: try fast 64B 0x31400 coordinate event mode by default (auto-fallback to THP 0x31500) */
+	coord = 0; /* v50 P0-8: opt-in 0x31400 coord mode (touch_coord=1 / onyx_touch_coord=1); pure THP by default */
+	PE_parse_boot_argn("touch_coord", &coord, sizeof(coord));
 	PE_parse_boot_argn("onyx_touch_coord", &coord, sizeof(coord));
 	if (fw_alive && coord != 0) {
 		bool ok15 = onyx_nvt_set_extend_cmd(0x15, 1);
@@ -2532,16 +2533,18 @@ onyx_touch_poll_loop(uint32_t default_poll_us)
 			bool hot = any_down || (now_us < active_until);
 			uint32_t sleep_us;
 			if (hot) {
+				/* P0-10: cap active sleep strictly <= 1500 us (<= 2500 us in tail) so moves never drift >13 ms on 120 Hz. */
+				uint32_t max_hot_sleep = any_down ? 1500u : 2500u;
 				if (!skip_full && last_new_seq_us != 0 && frame_period_us >= 3500) {
-					/* Phase-lock just AFTER next NT38771 seq update (+200 us) to slash wasted same_seq polls. */
-					uint64_t next_due = last_new_seq_us + frame_period_us + 200u;
+					uint32_t cap_period = frame_period_us > 5500u ? 5500u : frame_period_us;
+					uint64_t next_due = last_new_seq_us + cap_period + 150u;
 					sleep_us = (next_due > now_us) ? (uint32_t)(next_due - now_us) : 150u;
-					if (sleep_us > frame_period_us) sleep_us = frame_period_us;
+					if (sleep_us > max_hot_sleep) sleep_us = max_hot_sleep;
 				} else if (skip_full) {
-					sleep_us = (same_streak >= 2u) ? 1100u : 650u;
+					sleep_us = (same_streak >= 2u) ? 800u : 450u;
 				} else {
 					uint64_t elapsed = now_us - looked;
-					sleep_us = elapsed < 1000u ? (uint32_t)(1000u - elapsed) : 150u;
+					sleep_us = elapsed < 800u ? (uint32_t)(800u - elapsed) : 150u;
 				}
 			} else {
 				/* Idle (no finger > 250 ms): phase-locked 1-2x frame_period (~12-16 ms) cuts same_seq & idle CPU burn. */
