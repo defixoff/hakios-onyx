@@ -1,0 +1,2527 @@
+diff --git a/crates/metal2vulkan-runtime/src/argument_table.rs b/crates/metal2vulkan-runtime/src/argument_table.rs
+index a845e083d..648b65390 100644
+--- a/crates/metal2vulkan-runtime/src/argument_table.rs
++++ b/crates/metal2vulkan-runtime/src/argument_table.rs
+@@ -167,6 +167,13 @@ pub(super) struct ArgumentTable {
+     retained: Retained,
+     /// Its contents' stamp, drawn afresh by every call that may change them.
+     stamp: Stamp,
++    /// Stamp bumped only when an object (buffer/texture/sampler/function_table) is bound or unbound;
++    /// `set_bytes` and `set_buffer_offset` do not add objects to retain.
++    objects_stamp: Stamp,
++    /// Stamp bumped on every change except overwriting existing inline bytes with the same stride.
++    non_bytes_stamp: Stamp,
++    /// Stamp bumped on every change except overwriting existing inline bytes or setting textures.
++    non_tex_bytes_stamp: Stamp,
+     /// The slots its last calls changed, by the stamps they took ([`Changes`]).
+     changes: Changes,
+ }
+@@ -187,6 +194,9 @@ impl Clone for ArgumentTable {
+             bytes: self.bytes.clone(),
+             retained: self.retained.clone(),
+             stamp: Stamp::fresh(),
++            objects_stamp: Stamp::fresh(),
++            non_bytes_stamp: Stamp::fresh(),
++            non_tex_bytes_stamp: Stamp::fresh(),
+             changes: Changes::default(),
+         }
+     }
+@@ -515,15 +525,69 @@ impl ArgumentTable {
+         self.stamp
+     }
+ 
++    #[inline]
++    pub(super) fn objects_stamp(&self) -> Stamp {
++        self.objects_stamp
++    }
++
++    #[inline]
++    pub(super) fn non_bytes_stamp(&self) -> Stamp {
++        self.non_bytes_stamp
++    }
++
++    #[inline]
++    pub(super) fn non_tex_bytes_stamp(&self) -> Stamp {
++        self.non_tex_bytes_stamp
++    }
++
++    /// Reset all bindings for table reuse across render encoders while keeping heap allocations.
++    pub(super) fn clear_for_reuse(&mut self) {
++        self.buffers.clear();
++        self.function_tables.clear();
++        self.null_tables.clear();
++        self.attribute_strides.clear();
++        self.textures.clear();
++        self.memoryless.clear();
++        self.samplers.clear();
++        self.bytes.clear();
++        self.retained = Retained::default();
++        self.stamp = Stamp::fresh();
++        self.objects_stamp = Stamp::fresh();
++        self.non_bytes_stamp = Stamp::fresh();
++        self.non_tex_bytes_stamp = Stamp::fresh();
++        self.changes = Changes::default();
++    }
++
+     /// A call that may change the slots of `class` at `indices` (before its checks: a refused one
+     /// may have changed nothing, which a reader then reads again): a fresh stamp, and the slots
+     /// noted ([`Changes`]).
+     fn changed(&mut self, class: SlotClass, indices: Range<u32>) {
+         let before = self.stamp;
+         self.stamp = Stamp::fresh();
++        self.non_bytes_stamp = Stamp::fresh();
++        self.non_tex_bytes_stamp = Stamp::fresh();
+         self.changes.note((before, self.stamp), class, indices);
+     }
+ 
++    fn changed_bytes_only(&mut self, index: u32) {
++        let before = self.stamp;
++        self.stamp = Stamp::fresh();
++        self.changes.note((before, self.stamp), SlotClass::Buffer, index..index.saturating_add(1));
++    }
++
++    fn changed_textures_only(&mut self, indices: Range<u32>) {
++        let before = self.stamp;
++        self.stamp = Stamp::fresh();
++        self.objects_stamp = Stamp::fresh();
++        self.non_bytes_stamp = Stamp::fresh();
++        self.changes.note((before, self.stamp), SlotClass::Texture, indices);
++    }
++
++    fn changed_objects(&mut self, class: SlotClass, indices: Range<u32>) {
++        self.changed(class, indices);
++        self.objects_stamp = Stamp::fresh();
++    }
++
+     /// Refuse `buffer` at `offset` in `call` of an encoder of `core`: a buffer of another device,
+     /// and, in a render stage's table, an offset past its length (a compute table holds it).
+     fn check_buffer(
+@@ -562,12 +626,22 @@ impl ArgumentTable {
+         stride: u64,
+         index: u32,
+     ) -> Result<(), Error> {
+-        self.changed(SlotClass::Buffer, index..index.saturating_add(1));
+         check_index(call, index, BUFFER_SLOTS)?;
+         let stride = attribute_stride(stride);
+         if let Some(buffer) = buffer {
+             self.check_buffer(core, call, buffer, offset)?;
++            if let Some((prev, prev_off)) = self.buffers.get_mut(&index) {
++                if prev.identity().key == buffer.identity().key
++                    && self.attribute_strides.get(&index).copied() == stride
++                    && !self.function_tables.contains_key(&index)
++                {
++                    *prev_off = offset;
++                    self.changed_bytes_only(index);
++                    return Ok(());
++                }
++            }
+         }
++        self.changed_objects(SlotClass::Buffer, index..index.saturating_add(1));
+         let replaced = set_handle(&mut self.buffers, index, buffer, offset);
+         set_entry(&mut self.attribute_strides, index, stride);
+         self.function_tables.remove(&index);
+@@ -605,7 +679,7 @@ impl ArgumentTable {
+         strides: Option<&[u64]>,
+         first: u32,
+     ) -> Result<(), Error> {
+-        self.changed(SlotClass::Buffer, span(first, buffers.len()));
++        self.changed_objects(SlotClass::Buffer, span(first, buffers.len()));
+         if buffers.len() != offsets.len() || strides.is_some_and(|s| s.len() != buffers.len()) {
+             return Err(invalid(call, Problem::LengthMismatch));
+         }
+@@ -666,9 +740,17 @@ impl ArgumentTable {
+         stride: u64,
+         index: u32,
+     ) -> Result<(), Error> {
+-        self.changed(SlotClass::Buffer, index..index.saturating_add(1));
+         check_index(call, index, BUFFER_SLOTS)?;
+         let stride = attribute_stride(stride);
++        if self.buffers.contains_key(&index)
++            && !self.bytes.contains_key(&index)
++            && !self.function_tables.contains_key(&index)
++            && self.attribute_strides.get(&index).copied() == stride
++        {
++            self.changed_bytes_only(index);
++            return self.take_buffer_offset(call, offset, stride, index);
++        }
++        self.changed(SlotClass::Buffer, index..index.saturating_add(1));
+         if let Some(len) = self.bytes.get(&index).map(|bytes| bytes.len) {
+             // Inline bytes then read as zeros, at any offset, until the index is bound again:
+             // plain Metal on an M4 read 64 zero bytes after `setBytes` of 64 then an offset of
+@@ -774,7 +856,16 @@ impl ArgumentTable {
+         stride: Option<u64>,
+         index: u32,
+     ) -> Result<(), Error> {
+-        self.changed(SlotClass::Buffer, index..index.saturating_add(1));
++        let new_stride = stride.map(|s| s as u32);
++        let same_inline_slot = self
++            .bytes
++            .get(&index)
++            .is_some_and(|prev| prev.attribute_stride == new_stride);
++        if same_inline_slot {
++            self.changed_bytes_only(index);
++        } else {
++            self.changed(SlotClass::Buffer, index..index.saturating_add(1));
++        }
+         check_index(call, index, BUFFER_SLOTS)?;
+         let length = bytes.len() as u64;
+         if length > INLINE_BYTES_LIMIT {
+@@ -826,7 +917,7 @@ impl ArgumentTable {
+         textures: &[Option<&Texture>],
+         first: u32,
+     ) -> Result<(), Error> {
+-        self.changed(SlotClass::Texture, span(first, textures.len()));
++        self.changed_textures_only(span(first, textures.len()));
+         check_range(call, first, textures.len(), TEXTURE_SLOTS)?;
+         for texture in textures.iter().flatten() {
+             core.check_device(call, texture.device())?;
+@@ -848,6 +939,11 @@ impl ArgumentTable {
+     /// command that runs such a function (`CommandBufferError::InvalidResource`), whether or not
+     /// its run reads the slot, and of none whose function leaves the slot unused (an M3 Max under
+     /// macOS 27.0.1).
++    #[inline]
++    pub(super) fn has_memoryless(&self) -> bool {
++        !self.memoryless.is_empty()
++    }
++
+     pub(super) fn uses_memoryless(&self, interface: &PipelineInterface, stage: Stage) -> bool {
+         self.memoryless.iter().any(|&index| {
+             let slot = SlotRef {
+@@ -871,7 +967,7 @@ impl ArgumentTable {
+         clamps: Option<(&[f32], &[f32])>,
+         first: u32,
+     ) -> Result<(), Error> {
+-        self.changed(SlotClass::Sampler, span(first, samplers.len()));
++        self.changed_objects(SlotClass::Sampler, span(first, samplers.len()));
+         if let Some((min, max)) = clamps {
+             if min.len() != samplers.len() || max.len() != samplers.len() {
+                 return Err(invalid(call, Problem::LengthMismatch));
+@@ -901,7 +997,7 @@ impl ArgumentTable {
+         tables: &[Option<&VisibleFunctionTable>],
+         first: u32,
+     ) -> Result<(), Error> {
+-        self.changed(SlotClass::Buffer, span(first, tables.len()));
++        self.changed_objects(SlotClass::Buffer, span(first, tables.len()));
+         check_range(call, first, tables.len(), BUFFER_SLOTS)?;
+         for table in tables.iter().flatten() {
+             core.check_device(call, table.device())?;
+@@ -1420,23 +1516,26 @@ impl ArgumentTable {
+     pub(super) fn retain(&self, core: &mut EncoderCore) {
+         let mut retained = lock(&self.retained.0);
+         let objects = (&self.buffers, &self.textures, &self.samplers);
+-        retain_into(objects, self.stamp, &mut retained, core);
++        retain_into(objects, self.objects_stamp, &mut retained, core);
+     }
+ 
+     /// [`retain`](Self::retain) by its only holder: the borrow is exclusive, so no other thread
+     /// can reach the table's record of its last retain, which is read and written without taking
+     /// its lock (a render encoder's own tables, at each draw).
+     pub(super) fn retain_exclusive(&mut self, core: &mut EncoderCore) {
++        if self.buffers.is_empty() && self.textures.is_empty() && self.samplers.is_empty() {
++            return;
++        }
+         let ArgumentTable {
+             buffers,
+             textures,
+             samplers,
+             retained,
+-            stamp,
++            objects_stamp,
+             ..
+         } = self;
+         let retained = retained.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+-        retain_into((buffers, textures, samplers), *stamp, retained, core);
++        retain_into((buffers, textures, samplers), *objects_stamp, retained, core);
+     }
+ 
+     /// Let go of everything the table binds, as its encoder ends or its state is set back:
+@@ -1494,14 +1593,32 @@ fn retain_into(
+         return;
+     }
+     let id = core.id();
+-    let bound = || bound_in(buffers, textures, samplers);
+-    let fresh = |object: &Bound<'_>| !object.held_by().is(id);
+-    core.touch_keys(bound().filter(fresh).filter_map(Bound::key));
+-    let mut taken = 0;
+-    for object in bound().rev().filter(fresh) {
++    let mut fresh_buf: [Option<Bound<'_>>; 16] = [None; 16];
++    let mut fresh_len = 0usize;
++    let mut overflow = Vec::new();
++    for object in bound_in(buffers, textures, samplers) {
++        if !object.held_by().is(id) {
++            if let Some(key) = object.key() {
++                core.touch_keys(std::iter::once(key));
++            }
++            if fresh_len < fresh_buf.len() {
++                fresh_buf[fresh_len] = Some(object);
++                fresh_len += 1;
++            } else {
++                overflow.push(object);
++            }
++        }
++    }
++    let taken = (fresh_len + overflow.len()) as u64;
++    for object in overflow.into_iter().rev() {
+         core.retain_shared(object.held());
+         object.held_by().set(id);
+-        taken += 1;
++    }
++    for slot in fresh_buf[..fresh_len].iter().rev() {
++        if let Some(object) = slot {
++            core.retain_shared(object.held());
++            object.held_by().set(id);
++        }
+     }
+     retained.core = Some(id);
+     retained.stamp = Some(stamp);
+diff --git a/crates/metal2vulkan-runtime/src/binding.rs b/crates/metal2vulkan-runtime/src/binding.rs
+index 1ecb5fcc2..4f1a3fac7 100644
+--- a/crates/metal2vulkan-runtime/src/binding.rs
++++ b/crates/metal2vulkan-runtime/src/binding.rs
+@@ -1400,6 +1400,39 @@ pub(super) struct BindMemo {
+     samplers: Vec<KeptSampler>,
+ }
+ 
++impl BindMemo {
++    /// Fast-path lookup/cache of a non-storage, non-attached sampled `VkImageView`.
++    pub(super) fn cached_sampled_view(
++        &mut self,
++        device: &Device,
++        call: &'static str,
++        texture: &Texture,
++        view: &ImageViewDesc,
++    ) -> Result<vk::ImageView, Error> {
++        let epoch = device.shared().views_epoch.load(Ordering::Acquire);
++        if self.epoch != epoch {
++            self.views.clear();
++            self.epoch = epoch;
++        }
++        let key = (texture.address(), *view, false, false);
++        if let Some(kept) = self.views.get(&key) {
++            return Ok(kept.raw);
++        }
++        let raw = texture.slot_view(call, view, false, false)?;
++        if self.views.len() == KEPT_VIEWS {
++            self.views.clear();
++        }
++        self.views.insert(
++            key,
++            KeptView {
++                texture: texture.downgrade(),
++                raw,
++            },
++        );
++        Ok(raw)
++    }
++}
++
+ /// What a view a bind made or found is a function of ([`BindMemo`]): a binding of the texture at
+ /// the address as the view, a storage one where the first flag is set, of a texture the draw's
+ /// instance renders where the second is (`Tables::attached`).
+diff --git a/crates/metal2vulkan-runtime/src/device/mod.rs b/crates/metal2vulkan-runtime/src/device/mod.rs
+index fce021398..b503a322d 100644
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -27,6 +27,7 @@ pub(super) mod keeper;
+ pub(super) mod prime;
+ pub(super) mod properties;
+ pub(crate) mod relay;
++mod room;
+ mod staging;
+ pub(super) mod submit;
+ pub(crate) mod submit_stalls;
+@@ -485,6 +486,7 @@ pub(super) struct DeviceShared {
+     pub(super) live_binds: crate::live_bind::SpareLiveBinds,
+     /// The bind memos its ended render encoders left, which the next ones take (`binding.rs`).
+     pub(super) bind_memos: crate::binding::SpareBindMemos,
++    pub(super) render_parts: crate::render::SpareRenderParts,
+     /// The rooms of the draws its render encoders kept for instances recorded inline after a
+     /// split, which the next such instances take (`render/inline_splits.rs`).
+     pub(super) kept_rooms: crate::render::SpareKept,
+@@ -501,6 +503,9 @@ pub(super) struct DeviceShared {
+     /// The thread that lets go of what a released state's pool pieces gave back as they ended
+     /// (`pipeline/reaper.rs`).
+     pub(super) reaper: crate::pipeline::reaper::Reaper,
++    /// The thread that keeps room in the pools the encodings and commits place their own
++    /// resources in, asked by the creation calls (`device/room.rs`).
++    room: room::Room,
+     /// The trails its threads open between a signal and their last let-go of what they held for
+     /// the work, which a command buffer's waiters wait for (`trails.rs`).
+     pub(crate) trails: Arc<crate::trails::Trails>,
+@@ -718,6 +723,9 @@ impl Drop for DeviceShared {
+         // What the reaper is handed holds the device: none is left, and it only stops, unless
+         // this teardown runs on its thread.
+         self.reaper.stop();
++        // The room keeper holds the device only for a pass: it stops, unless this teardown runs
++        // on its thread.
++        self.room.stop();
+         // What the residency thread releases holds the device: none is left.
+         #[cfg(unix)]
+         self.residency.stop();
+@@ -1014,13 +1022,24 @@ impl Device {
+     /// a pipeline state's, a buffer's, a texture's, a heap's), so that no encoding or commit makes
+     /// a memory block, whose `vkAllocateMemory` waited 2.37 s for other processes' GPU work on
+     /// NVIDIA's driver. Nothing in a host step, a serial point of the command buffers' stream
+-    /// that makes only what it needs.
++    /// that makes only what it needs. The device's room keeper makes the blocks, so the call
++    /// returns at once (`device/room.rs`).
+     pub(crate) fn keep_room(&self) {
+         if crate::exit_guard::in_host_step() {
+             return;
+         }
++        self.0.room.ask(self);
++    }
++
++    /// Give back the memory kept for later placements: every spare dedicated block and every
++    /// kept empty pooled block (`memory::SPARE_FOR`), as Metal's resource cache gives memory
++    /// back when the system reports memory pressure. How many blocks went. No Metal counterpart.
++    pub fn release_kept_memory(&self) -> usize {
++        let Some(_busy) = crate::exit_guard::enter() else {
++            return 0;
++        };
+         let shared = self.shared();
+-        crate::memory::keep_room(&shared.memory, shared.vk(), &shared.counts);
++        lock(&shared.memory).release_spare(shared.vk())
+     }
+ 
+     /// Whether `other` is this device (the same handle, not merely the same physical device).
+@@ -1503,6 +1522,31 @@ impl Device {
+         // SAFETY: the device is live, of `physical`, and enables timeline semaphores, and
+         // `bufferDeviceAddress` where `device_address` says so; `queues` holds at least one of
+         // its queues, which nothing uses yet.
++        let priming_has = drawn.has(prime::Has {
++            timestamps: timestamp_bits > 0,
++            // A device the runtime created enables it (`enables.rs`).
++            host_query_reset: owned,
++            device_addresses: device_address,
++            generated_commands: generated_commands.is_some(),
++            sparse_binding: sparse.binds(),
++            push_descriptor: push_descriptor.is_some(),
++            calibration: calibrated.is_some(),
++            object_names: object_name.is_some(),
++            extended_dynamic_state: false,
++            primitive_restart: false,
++            color_write_masks: false,
++            sized_index_bind: false,
++            ycbcr_conversion: ycbcr_formats.primer().is_some(),
++        });
++        // Raw disk/cache I/O only: starting the ordinary guarded cache or its
++        // worker before priming would change the destructor ordering it protects.
++        let priming_cache = cache.priming(
++            &unsafe { instance.raw.get_physical_device_properties(physical) },
++            compile.profile_fingerprint(),
++            instance.settings,
++            prime::cache_key(priming_has, queue_family),
++            instance.sink().cloned(),
++        );
+         if let Err(error) = unsafe {
+             prime::prime(
+                 &instance.raw,
+@@ -1518,27 +1562,13 @@ impl Device {
+                 queue_family,
+                 &queues,
+                 Sharing::new(&queue_families),
+-                drawn.has(prime::Has {
+-                    timestamps: timestamp_bits > 0,
+-                    // A device the runtime created enables it (`enables.rs`).
+-                    host_query_reset: owned,
+-                    device_addresses: device_address,
+-                    generated_commands: generated_commands.is_some(),
+-                    sparse_binding: sparse.binds(),
+-                    push_descriptor: push_descriptor.is_some(),
+-                    calibration: calibrated.is_some(),
+-                    object_names: object_name.is_some(),
+-                    extended_dynamic_state: false,
+-                    primitive_restart: false,
+-                    color_write_masks: false,
+-                    sized_index_bind: false,
+-                    ycbcr_conversion: ycbcr_formats.primer().is_some(),
+-                }),
++                priming_has,
+                 generated_commands.as_ref(),
+                 push_descriptor,
+                 calibrated,
+                 drawn,
+                 ycbcr_formats.primer(),
++                priming_cache,
+             )
+         } {
+             scheduler.stop();
+@@ -1881,12 +1911,14 @@ impl Device {
+             spares: Spares::default(),
+             live_binds: Default::default(),
+             bind_memos: Default::default(),
++            render_parts: Default::default(),
+             kept_rooms: Default::default(),
+             counts: Default::default(),
+             parking: parking.map_or_else(OnceLock::new, OnceLock::from),
+             uncommitted: Arc::default(),
+             pipeline_pool: Default::default(),
+             reaper: Default::default(),
++            room: Default::default(),
+             trails: Arc::default(),
+             recoveries: Arc::default(),
+             libraries: graphics_pipeline_library.then(Default::default),
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index ae78ee38a..70e0105ec 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -24,6 +24,7 @@
+ #![warn(missing_docs)]
+ 
+ mod address;
++pub mod stage_trace;
+ mod address_map;
+ mod address_pool;
+ mod amplification;
+@@ -321,7 +322,7 @@ pub use rate_mapped_pass::RegionRefusal;
+ pub use rebind::RebindProblem;
+ #[doc(hidden)]
+ pub use recorder::CommandsReplayed;
+-pub use render::{DrawProblem, RenderCommandEncoder, ResolveTarget};
++pub use render::{render_fast_stats, render_phase_stats, DrawProblem, RenderCommandEncoder, ResolveTarget};
+ pub use render_pass::{
+     Attachment, RenderPassColorAttachmentDescriptor, RenderPassDepthAttachmentDescriptor,
+     RenderPassDescriptor, RenderPassProblem, RenderPassStencilAttachmentDescriptor,
+@@ -336,6 +337,7 @@ pub use render_values::{
+ pub use resource::{ObjectId, ResourceRef};
+ pub use resource_ids::{IdPlacement, ResourceId, ResourceIdKind};
+ pub use sampler::{sampler_border_color, SamplerState, SamplerStateOptions};
++pub use creation::{allocation_sites, AllocationSite};
+ pub use shader_cache::{
+     ShaderCacheOptions, ShaderCacheStatistics, DEFAULT_CAPACITY, DEFAULT_MEMORY_CAPACITY,
+ };
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/render.rs b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+index 641a8a580..ae62417d4 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline/render.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline/render.rs
+@@ -678,6 +678,15 @@ impl Device {
+ }
+ 
+ impl RenderPipelineState {
++    /// Fast identity pointer for same-pipeline draw caching (0 for tile pipelines).
++    #[inline]
++    pub(crate) fn ptr_id(&self) -> usize {
++        match &self.0 {
++            Kind::Graphics(g) => Arc::as_ptr(&g.0) as usize,
++            Kind::Tile(_) => 0,
++        }
++    }
++
+     /// The state of a tile pipeline (`tile.rs`).
+     pub(super) fn of_tile(state: TileState) -> RenderPipelineState {
+         RenderPipelineState(Kind::Tile(state))
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 812f5d086..c85a47279 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -347,6 +347,173 @@ use crate::work_counts::Begun;
+ use crate::work_counts::NotInline;
+ use crate::work_counts::Split;
+ use ash::vk;
++
++static PHASE_PROF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++#[inline]
++fn phase_prof() -> bool {
++    *PHASE_PROF_ON.get_or_init(|| std::env::var_os("M2V_PHASE_PROF").is_some())
++}
++
++static PHASE_D_PRE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static PHASE_D_SETTLE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static PHASE_D_INST_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static PHASE_D_HEAP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static PHASE_D_VK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static PHASE_E_M2V_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static PHASE_E_VK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static FAST_DRAW_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static FAST_DRAW_HIT_TEX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static FAST_DRAW_MISS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static SIMPLE_INLINE_END_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static SIMPLE_INLINE_END_MISS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static FAST_DRAW_FAIL_MASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static FAST_TRY_FAIL_MASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static SIMPLE_END_FAIL_MASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++pub fn render_fast_stats() -> [u64; 7] {
++    use std::sync::atomic::Ordering::Relaxed;
++    [
++        FAST_DRAW_HIT.load(Relaxed),
++        FAST_DRAW_HIT_TEX.load(Relaxed),
++        FAST_DRAW_MISS.load(Relaxed),
++        SIMPLE_INLINE_END_HIT.load(Relaxed),
++        SIMPLE_INLINE_END_MISS.load(Relaxed),
++        FAST_DRAW_FAIL_MASK.swap(0, Relaxed) | (FAST_TRY_FAIL_MASK.swap(0, Relaxed) << 32),
++        SIMPLE_END_FAIL_MASK.swap(0, Relaxed),
++    ]
++}
++
++/// Lever #2: Pooled reusable heap-allocated sub-structures of `RenderLowering`
++/// (`vertex`/`fragment` argument tables and `held_bound`), avoiding ~100k alloc/free per 5s.
++pub(super) struct RenderParts {
++    vertex: ArgumentTable,
++    fragment: ArgumentTable,
++    held_bound: Bound,
++}
++
++#[derive(Default)]
++pub(super) struct SpareRenderParts(Mutex<Vec<RenderParts>>);
++
++impl SpareRenderParts {
++    fn take(&self) -> RenderParts {
++        if let Ok(mut pool) = self.0.lock() {
++            if let Some(parts) = pool.pop() {
++                return parts;
++            }
++        }
++        RenderParts {
++            vertex: ArgumentTable::default(),
++            fragment: ArgumentTable::default(),
++            held_bound: Bound::default(),
++        }
++    }
++
++    fn give(&self, mut parts: RenderParts) {
++        parts.vertex.clear_for_reuse();
++        parts.fragment.clear_for_reuse();
++        parts.held_bound.clear_for_reuse();
++        if let Ok(mut pool) = self.0.lock() {
++            if pool.len() < 4 {
++                pool.push(parts);
++            }
++        }
++    }
++}
++
++struct FastInlineWrite {
++    pushed_idx: usize,
++    stage: Stage,
++    slot_index: u32,
++    planned_offset: u64,
++    planned_range: u64,
++    cached_len: u32,
++}
++
++struct FastInlineVb {
++    vb_idx: usize,
++    slot_index: u32,
++    plan_offset: u64,
++    cached_len: u32,
++}
++
++struct FastBufWrite {
++    pushed_idx: usize,
++    stage: Stage,
++    slot_index: u32,
++    buf_key: ResourceKey,
++    buf_raw: vk::Buffer,
++    space_start: u64,
++    extra_offset: u64,
++    range: u64,
++    cached_align_rem: u64,
++}
++
++struct FastBufVb {
++    vb_idx: usize,
++    slot_index: u32,
++    buf_key: ResourceKey,
++    buf_raw: vk::Buffer,
++    space_start: u64,
++    plan_delta: u64,
++}
++
++struct FastFragTexSlot {
++    pushed_idx: usize,
++    slot_index: u32,
++    view: metal2vulkan::bind::ImageViewDesc,
++    pixel_format: metal2vulkan::metal::PixelFormat,
++    texture_type: metal2vulkan::metal::TextureType,
++    sample_count: u64,
++    usage: metal2vulkan::metal::TextureUsage,
++    linear: bool,
++    address_mode_map: crate::address_map::AddressModeMap,
++    last_tex_key: ResourceKey,
++}
++
++struct FastDrawCache {
++    pipeline_id: usize,
++    state_ver: u64,
++    layout_ver: u64,
++    amp_ver: u64,
++    assembly: Assembly,
++    is_indexed: bool,
++    index_type: metal2vulkan::vk::IndexType,
++    base_vertex: i32,
++    base_instance: u32,
++    last_index_key: Option<ResourceKey>,
++    vertex_non_bytes_stamp: crate::argument_table::Stamp,
++    fragment_non_bytes_stamp: crate::argument_table::Stamp,
++    fragment_non_tex_bytes_stamp: crate::argument_table::Stamp,
++    has_dynamic_scissor: bool,
++    dynamic_strides: bool,
++    pushes_empty: bool,
++    vk_pipeline: vk::Pipeline,
++    vk_layout: vk::PipelineLayout,
++    set_zero_shape: u64,
++    pushed: Vec<binding::SetWrite>,
++    vertex_buffers: Vec<(u32, vk::Buffer, u64, u64)>,
++    inline_writes: Vec<FastInlineWrite>,
++    inline_vbs: Vec<FastInlineVb>,
++    buf_writes: Vec<FastBufWrite>,
++    buf_vbs: Vec<FastBufVb>,
++    can_swap_frag_tex: bool,
++    frag_tex_slots: Vec<FastFragTexSlot>,
++    pass_color_keys: Vec<ResourceKey>,
++}
++
++pub fn render_phase_stats() -> [u64; 7] {
++    use std::sync::atomic::Ordering::Relaxed;
++    [
++        PHASE_D_PRE_NS.load(Relaxed) / 1000,
++        PHASE_D_SETTLE_NS.load(Relaxed) / 1000,
++        PHASE_D_INST_NS.load(Relaxed) / 1000,
++        PHASE_D_HEAP_NS.load(Relaxed) / 1000,
++        PHASE_D_VK_NS.load(Relaxed) / 1000,
++        PHASE_E_M2V_NS.load(Relaxed) / 1000,
++        PHASE_E_VK_NS.load(Relaxed) / 1000,
++    ]
++}
++
+ use draw_shape::{PipelineInputs, ShapeInputs, ShapeMemo, ShapeToken, ShapedState};
+ pub(super) use executions::DeferredPass;
+ use executions::{PassInstance, PassStorage, RenderExecution, RunPasses};
+@@ -1515,6 +1682,11 @@ pub(crate) struct RenderLowering {
+     /// What the pass's draws write of each color, and blend, for the choice of a bound linear
+     /// attachment's rendering (`linear_attachment::Coverage`).
+     coverage: linear_attachment::Coverage,
++    /// Cached pass-level attachment flags (immutable per pass) to skip per-draw linear coverage
++    /// and extended-range/YCbCr degradation scans on 99%+ of CoreAnimation passes.
++    any_linear_color: bool,
++    has_extended_color: bool,
++    has_ycbcr_color: bool,
+     /// The color indices a draw of the pass read as input attachments (framebuffer fetch's input
+     /// form): its descriptor sets view the attachment's image, which then stays the pass's
+     /// (`kept_bytes.rs`).
+@@ -1540,7 +1712,7 @@ pub(crate) struct RenderLowering {
+     /// The bind state the encoder's last draw bound, with its shape, which each draw brings to
+     /// its own in place (`live_bind.rs`). Shared only so that a draw holds it while it calls the
+     /// encoder's other methods.
+-    live: Arc<Mutex<LiveBind>>,
++    live: Option<Box<LiveBind>>,
+     /// Its pass's descriptor and its calls so far, where the device had a buffer over host pages
+     /// as it opened (`render/replay.rs`): `None` where it logs nothing, as when it is encoded
+     /// again.
+@@ -1566,6 +1738,11 @@ pub(crate) struct RenderLowering {
+     /// The pass's color group, where the device draws its colors in groups: the encoder draws
+     /// that group's (`render/color_groups.rs`).
+     grouped: Option<Box<color_groups::Grouped>>,
++    /// Lever #1: Same-pipeline inline fast-draw cache.
++    fast_draw: Option<FastDrawCache>,
++    /// Tracks `self.state.version()` when only `set_scissor_rect(s)` mutated `self.state` since
++    /// `fast_draw` was built.
++    scissor_only_ver: Option<u64>,
+ }
+ 
+ /// What a render encoder's draws retained of their own (their pipeline states, their variants'
+@@ -1935,9 +2112,29 @@ impl RenderLowering {
+         } = opening;
+         let rerecord = extended.keeps_draws();
+         // The bind state the device's last ended render encoder left (`live_bind.rs`).
+-        let live = core.device().shared().live_binds.take();
++        let live = Some(core.device().shared().live_binds.take());
+         // The views and sampler descriptions its binds made or found (`binding::BindMemo`).
+         let bind_memo = core.device().shared().bind_memos.take();
++        let RenderParts {
++            vertex: pooled_vertex,
++            fragment: pooled_fragment,
++            held_bound: pooled_held_bound,
++        } = core.device().shared().render_parts.take();
++        let any_linear_color = layout
++            .colors
++            .iter()
++            .flatten()
++            .any(|c| c.target.texture.linear_image().unwrap_or(false));
++        let has_extended_color = layout
++            .colors
++            .iter()
++            .flatten()
++            .any(|c| ExtendedRange::of(c.target.texture.pixel_format()).is_some());
++        let has_ycbcr_color = layout
++            .colors
++            .iter()
++            .flatten()
++            .any(|c| ycbcr_renders(c.target.texture.pixel_format()));
+         Box::new(RenderLowering {
+             core,
+             earlier: Vec::new(),
+@@ -1981,8 +2178,8 @@ impl RenderLowering {
+             passes: vec![(shape, compatible)],
+             pipeline: None,
+             routed: None,
+-            vertex: ArgumentTable::default(),
+-            fragment: ArgumentTable::default(),
++            vertex: pooled_vertex,
++            fragment: pooled_fragment,
+             object: ArgumentTable::default(),
+             mesh: ArgumentTable::default(),
+             object_threadgroup_lengths: BTreeMap::new(),
+@@ -2030,6 +2227,9 @@ impl RenderLowering {
+             drew: false,
+             drawn: clear_reach::DrawnArea::default(),
+             coverage: linear_attachment::Coverage::default(),
++            any_linear_color,
++            has_extended_color,
++            has_ycbcr_color,
+             inputs_read: BTreeSet::new(),
+             kept_attachments: None,
+             extended_written,
+@@ -2047,8 +2247,10 @@ impl RenderLowering {
+                 Some(splits) => inline_first::Inline::Open { splits },
+                 None => inline_first::Inline::Never,
+             },
+-            held_bound: Bound::default(),
++            held_bound: pooled_held_bound,
+             grouped,
++            fast_draw: None,
++            scissor_only_ver: None,
+         })
+     }
+ }
+@@ -3044,13 +3246,23 @@ impl RenderLowering {
+     /// The lowering of [`RenderCommandEncoder::set_scissor_rect`].
+     pub(crate) fn set_scissor_rect(&mut self, rect: ScissorRect) -> Result<(), Error> {
+         self.log(|_| RenderCall::ScissorRect(rect));
+-        self.state.set_scissors("set_scissor_rect", &[rect])
++        let prev = self.state.version();
++        let res = self.state.set_scissors("set_scissor_rect", &[rect]);
++        if res.is_ok() && self.scissor_only_ver == Some(prev) {
++            self.scissor_only_ver = Some(self.state.version());
++        }
++        res
+     }
+ 
+     /// The lowering of [`RenderCommandEncoder::set_scissor_rects`].
+     pub(crate) fn set_scissor_rects(&mut self, rects: &[ScissorRect]) -> Result<(), Error> {
+         self.log(|_| RenderCall::ScissorRects(rects.into()));
+-        self.state.set_scissors("set_scissor_rects", rects)
++        let prev = self.state.version();
++        let res = self.state.set_scissors("set_scissor_rects", rects);
++        if res.is_ok() && self.scissor_only_ver == Some(prev) {
++            self.scissor_only_ver = Some(self.state.version());
++        }
++        res
+     }
+ 
+     /// The lowering of [`RenderCommandEncoder::set_cull_mode`].
+@@ -3897,7 +4109,15 @@ impl RenderLowering {
+     pub(crate) fn end_encoding(self: Box<Self>) -> Result<(), Error> {
+         self.core.device().shared().counts.render_encoder_ended();
+         // And the pass's later color groups, where it draws in groups (`render/color_groups.rs`).
++        let _prof = phase_prof();
++        let _t_ee0 = _prof.then(std::time::Instant::now);
++        let _e_vk_before = if _prof { PHASE_E_VK_NS.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+         let (mut core, residency, log) = self.end_pass()?.with_later_groups()?;
++        if let Some(t0) = _t_ee0 {
++            let _ee_tot = t0.elapsed().as_nanos() as u64;
++            let _e_vk_delta = PHASE_E_VK_NS.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(_e_vk_before);
++            PHASE_E_M2V_NS.fetch_add(_ee_tot.saturating_sub(_e_vk_delta), std::sync::atomic::Ordering::Relaxed);
++        }
+         // A notice of a kind the device refuses while lowering, announced by the end of an encoder
+         // that logged its calls, refuses the end (`render/deferral.rs`).
+         if let (Some(call), Some(notice)) = (lowering::current(), lowering::take_refusal()) {
+@@ -4009,6 +4229,12 @@ impl RenderLowering {
+             log,
+             depth_writes,
+             drew_depth_writes,
++            vertex,
++            fragment,
++            held_bound,
++            any_linear_color,
++            has_extended_color,
++            has_ycbcr_color,
+             inline,
+             grouped,
+             live,
+@@ -4020,7 +4246,14 @@ impl RenderLowering {
+         core.device().shared().bind_memos.give(bind_memo);
+         // The bind state its last draw left, which the device's next render encoder starts from
+         // (`live_bind.rs`): no draw holds it once the encoder ends.
+-        core.device().shared().live_binds.give(live);
++        if let Some(live) = live {
++            core.device().shared().live_binds.give(live);
++        }
++        core.device().shared().render_parts.give(RenderParts {
++            vertex,
++            fragment,
++            held_bound,
++        });
+         earlier.push(current);
+         let mut instances = earlier;
+         // The first instance's render pass and framebuffer, where it recorded inline in the
+@@ -4124,6 +4357,164 @@ impl RenderLowering {
+                 later: None,
+             });
+         }
++        // Lever #2: Fast-path for simple 1-instance render passes (BOTH inline and secondary CB,
++        // with optional simple depth/stencil): skips ~1,500 lines of multi-instance/resolve/shadow/
++        // stand-in/plane planning while preserving FreshUnwritten::cleared, end_raw (for secondary),
++        // render pass begin/execute/end (or release_pass for inline), attachment barrier tracking,
++        // and resource retention.
++        let mut sie_fail: u64 = 0;
++        if instances.len() != 1 { sie_fail |= 1 << 0; }
++        if grouped.is_some() || !executions.is_empty() || !pending.is_empty() || !dispatches.is_empty() { sie_fail |= 1 << 1; }
++        if any_linear_color || has_extended_color || has_ycbcr_color { sie_fail |= 1 << 2; }
++        if layout.visibility.is_some() || shadow.is_some() || depth_stand_in.is_some() || imageblock.is_some() || !reload_at.is_empty() || core.used_shadows() { sie_fail |= 1 << 3; }
++        if !instances[0].before.is_empty() || !instances[0].shadows.is_empty() || !instances[0].reformats.is_empty() || !instances[0].pieces.is_empty() || instances[0].kept.is_some() || instances[0].positioned.is_some() || instances[0].feedback != Feedback::NONE { sie_fail |= 1 << 4; }
++        let colors_ok = layout.colors.iter().flatten().all(|c| {
++            let load_ok = match c.load {
++                LoadAction::Load => true,
++                LoadAction::Clear => clear_reach::cleared(&layout, c.target.extent, true) == layout.extent,
++                LoadAction::DontCare => c.store == StoreAction::DontCare,
++            };
++            load_ok
++                && c.resolve.is_none()
++                && c.copied_resolve.is_none()
++                && c.stand_in.is_none()
++                && c.planes.is_none()
++                && c.target.texture.shadow().is_none()
++                && c.target.texture.sparse_image().is_none()
++                && c.target.texture.buffer_texels().is_none()
++        });
++        if !colors_ok { sie_fail |= 1 << 5; }
++        let ds_ok = match layout.depth_stencil.as_ref() {
++            None => true,
++            Some(ds) => {
++                !inline
++                    && ds.separate.is_none()
++                    && ds.stand_in.is_none()
++                    && ds.resolve.is_none()
++                    && !ds.hidden
++                    && ds.target.texture.shadow().is_none()
++                    && ds.target.texture.sparse_image().is_none()
++                    && ds.depth.map_or(true, |d| match d.load {
++                        LoadAction::Load => true,
++                        LoadAction::Clear => clear_reach::cleared(&layout, ds.target.extent, true) == layout.extent,
++                        LoadAction::DontCare => d.store == StoreAction::DontCare,
++                    })
++                    && ds.stencil.map_or(true, |st| match st.load {
++                        LoadAction::Load => true,
++                        LoadAction::Clear => clear_reach::cleared(&layout, ds.target.extent, true) == layout.extent,
++                        LoadAction::DontCare => st.store == StoreAction::DontCare,
++                    })
++            }
++        };
++        if !ds_ok { sie_fail |= 1 << 6; }
++        if inline && inlined != 1 { sie_fail |= 1 << 7; }
++        if sie_fail == 0 {
++            let device = core.device().clone();
++            let depth_layout = if inline {
++                vk::ImageLayout::GENERAL
++            } else {
++                render_target::depth_layout(&device, &layout)?
++            };
++            if depth_layout == vk::ImageLayout::GENERAL {
++                FreshUnwritten::cleared(&device, &layout)?;
++                let uses = render_target::attachment_uses(&layout)?;
++                let targets: Vec<Texture> = layout
++                    .colors
++                    .iter()
++                    .flatten()
++                    .map(|c| c.target.texture.clone())
++                    .chain(
++                        layout
++                            .depth_stencil
++                            .iter()
++                            .map(|ds| ds.target.texture.clone()),
++                    )
++                    .collect();
++                if inline {
++                    let _t_evk0 = phase_prof().then(std::time::Instant::now);
++                    core.release_pass()?;
++                    if let Some(t0) = _t_evk0 {
++                        PHASE_E_VK_NS.fetch_add(
++                            t0.elapsed().as_nanos() as u64,
++                            std::sync::atomic::Ordering::Relaxed,
++                        );
++                    }
++                    core.command(render_target::ATTACHMENT_STAGES, &uses, |_, _| {});
++                    core.retain((inline_objects, passes, targets));
++                } else {
++                    let only = &instances[0];
++                    let draws = only.draws;
++                    if draws != vk::CommandBuffer::null() {
++                        unsafe { core.command_buffer().end_raw(draws) }.map_err(vulkan)?;
++                    }
++                    let at = Position {
++                        first: true,
++                        last: true,
++                    };
++                    let pass = render_target::final_pass(
++                        &device,
++                        &layout,
++                        &only.shape,
++                        at,
++                        Feedback::NONE,
++                        vk::ImageLayout::GENERAL,
++                    )?;
++                    let framebuffer = render_target::framebuffer(
++                        &device,
++                        &pass,
++                        &layout,
++                        &only.shape,
++                        only.views,
++                        Feedback::NONE,
++                    )?;
++                    let clear_values = render_target::clear_values(&layout);
++                    let [width, height] = layout.extent;
++                    let render_area = vk::Rect2D {
++                        offset: vk::Offset2D { x: 0, y: 0 },
++                        extent: vk::Extent2D { width, height },
++                    };
++                    let pass_raw = pass.raw;
++                    let fb_raw = framebuffer.raw;
++                    core.command(render_target::ATTACHMENT_STAGES, &uses, |raw, cb| {
++                        let _t_evk0 = phase_prof().then(std::time::Instant::now);
++                        let info = vk::RenderPassBeginInfo::default()
++                            .render_pass(pass_raw)
++                            .framebuffer(fb_raw)
++                            .render_area(render_area)
++                            .clear_values(clear_values.as_slice());
++                        unsafe {
++                            raw.cmd_begin_render_pass(
++                                cb,
++                                &info,
++                                vk::SubpassContents::SECONDARY_COMMAND_BUFFERS,
++                            );
++                            if draws != vk::CommandBuffer::null() {
++                                raw.cmd_execute_commands(cb, &[draws]);
++                            }
++                            raw.cmd_end_render_pass(cb);
++                        }
++                        if let Some(t0) = _t_evk0 {
++                            PHASE_E_VK_NS.fetch_add(
++                                t0.elapsed().as_nanos() as u64,
++                                std::sync::atomic::Ordering::Relaxed,
++                            );
++                        }
++                    });
++                    core.retain((pass, framebuffer, passes, targets));
++                }
++                SIMPLE_INLINE_END_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++                return Ok(color_groups::Ended {
++                    core,
++                    residency,
++                    log,
++                    later: None,
++                });
++            } else {
++                sie_fail |= 1 << 8;
++            }
++        }
++        SIMPLE_END_FAIL_MASK.fetch_or(sie_fail, std::sync::atomic::Ordering::Relaxed);
++        SIMPLE_INLINE_END_MISS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         // An extended-range attachment's clear takes Metal's straight route where Metal keeps its
+         // level compressed and the pass has no draw call, where a `half` NaN clear keeps its sign
+         // (`nan_clear::keeps_nan_sign`), and goes through `half` elsewhere (bfloat: the consumer's
+@@ -4219,63 +4610,69 @@ impl RenderLowering {
+         // keeps, so the buffer keeps its bytes, as Metal's does, where the pass does not hand it
+         // to Metal's own `DontCare` and no draw took a view of its image (`kept_bytes.rs`).
+         // Before the linear attachments settle: it is not linear.
+-        kept_bytes::settle(
+-            core.command_buffer(),
+-            &mut layout.colors,
+-            executes,
+-            |index| handed.contains(index),
+-            |index| viewed.contains(index),
+-            |index| taken.contains(index),
+-        )?;
+-        // A multisampled color attachment whose samples a resolve the runtime draws after the
+-        // pass reads, where the pass stores nothing of it (`MultisampleResolve`): it renders
+-        // through an image its texture keeps, so the texture keeps the samples it held before the
+-        // pass, as Metal's does, while the resolve reads what the pass rendered
+-        // (`resolve::keep_samples`).
+-        resolve::keep_samples(
+-            core.command_buffer(),
+-            &mut layout.colors,
+-            executes,
+-            |index| viewed.contains(index),
+-        )?;
+-        linear_attachment::settle(core.command_buffer(), &mut layout.colors, other, |index| {
+-            taken.contains(index)
+-        })?;
+-        // One the pass loads renders in place, apart over the box its draws write in; one it
+-        // clears through such an image, copied back, only where no command of the pass may read
+-        // its bytes: no barrier inside it, no command reaching memory it does not name, and no
+-        // command naming the attachment's bytes or a resource over its host pages or in a heap
+-        // (`linear_attachment::choose`).
+-        let reached_heaps = core.reached_heaps();
+-        let rebinds = &core.device().shared().rebinds;
+-        let may_read = ColorIndices::of((0..layout.colors.len()).filter(|&index| {
+-            let Some(color) = layout.colors[index].as_ref() else {
+-                return false;
+-            };
+-            if unnamed_reads || reached_heaps {
+-                return true;
+-            }
+-            let none = crate::tracker::Access::NONE;
+-            let key = color.target.texture.bound_use(none, none).key;
+-            let named = core.named_keys();
+-            if named.contains(&key) {
+-                return true;
+-            }
+-            rebinds.host_range(key).is_some_and(|bytes| {
+-                named.iter().any(|&other| {
+-                    rebinds
+-                        .host_range(other)
+-                        .is_some_and(|other| other.start < bytes.end && bytes.start < other.end)
++        let any_aliases_buffer = layout
++            .colors
++            .iter()
++            .flatten()
++            .any(|c| c.target.texture.aliases_buffer());
++        if any_aliases_buffer {
++            kept_bytes::settle(
++                core.command_buffer(),
++                &mut layout.colors,
++                executes,
++                |index| handed.contains(index),
++                |index| viewed.contains(index),
++                |index| taken.contains(index),
++            )?;
++        }
++        if layout.samples > 1 {
++            resolve::keep_samples(
++                core.command_buffer(),
++                &mut layout.colors,
++                executes,
++                |index| viewed.contains(index),
++            )?;
++        }
++        let any_linear_color = layout
++            .colors
++            .iter()
++            .flatten()
++            .any(|c| c.target.texture.linear_image().unwrap_or(false));
++        if any_linear_color {
++            linear_attachment::settle(core.command_buffer(), &mut layout.colors, other, |index| {
++                taken.contains(index)
++            })?;
++            let reached_heaps = core.reached_heaps();
++            let rebinds = &core.device().shared().rebinds;
++            let may_read = ColorIndices::of((0..layout.colors.len()).filter(|&index| {
++                let Some(color) = layout.colors[index].as_ref() else {
++                    return false;
++                };
++                if unnamed_reads || reached_heaps {
++                    return true;
++                }
++                let none = crate::tracker::Access::NONE;
++                let key = color.target.texture.bound_use(none, none).key;
++                let named = core.named_keys();
++                if named.contains(&key) {
++                    return true;
++                }
++                rebinds.host_range(key).is_some_and(|bytes| {
++                    named.iter().any(|&other| {
++                        rebinds
++                            .host_range(other)
++                            .is_some_and(|other| other.start < bytes.end && bytes.start < other.end)
++                    })
+                 })
+-            })
+-        }));
+-        linear_attachment::choose(
+-            core.command_buffer(),
+-            &mut layout.colors,
+-            &coverage,
+-            |index| taken.contains(index),
+-            |index| may_read.contains(index),
+-        )?;
++            }));
++            linear_attachment::choose(
++                core.command_buffer(),
++                &mut layout.colors,
++                &coverage,
++                |index| taken.contains(index),
++                |index| may_read.contains(index),
++            )?;
++        }
+         let device = core.device().clone();
+         // The pass's clears write a new texture's unwritten texels where they reach it: through
+         // another image only where the pass stores the aspect, whose copy back writes it
+@@ -4792,43 +5189,64 @@ impl RenderLowering {
+             .transpose()?;
+         // A single-sampled attachment's resolve: its texels, from the image the pass rendered
+         // (a stand-in's where one stands in), copied into the resolve texture after the pass.
+-        let copied: Vec<Resolve> = layout
++        let has_any_resolve = layout
+             .colors
+             .iter()
+             .flatten()
+-            .filter_map(|c| {
+-                Some(Resolve {
+-                    attachment: c.target.clone(),
+-                    copy_to: Some(c.copied_resolve.clone()?),
+-                    shader: None,
+-                    twin: false,
+-                    clear: None,
++            .any(|c| c.resolve.is_some() || c.copied_resolve.is_some())
++            || layout
++                .depth_stencil
++                .as_ref()
++                .is_some_and(|ds| ds.resolve.is_some());
++        let copied: Vec<Resolve> = if has_any_resolve {
++            layout
++                .colors
++                .iter()
++                .flatten()
++                .filter_map(|c| {
++                    Some(Resolve {
++                        attachment: c.target.clone(),
++                        copy_to: Some(c.copied_resolve.clone()?),
++                        shader: None,
++                        twin: false,
++                        clear: None,
++                    })
+                 })
+-            })
+-            .collect();
+-        // Resolves into scratch images: copied into their textures after the pass
+-        // (`resolve.rs`).
+-        let resolved: Vec<(&Resolve, metal2vulkan::vk::ImageAspectFlags)> = layout
+-            .colors
+-            .iter()
+-            .flatten()
+-            .filter_map(|c| c.resolve.as_ref())
+-            .chain(&copied)
+-            .map(|r| (r, metal2vulkan::vk::ImageAspectFlags::COLOR))
+-            .chain(
+-                layout
+-                    .depth_stencil
+-                    .iter()
+-                    .filter_map(|ds| ds.resolve.as_ref())
+-                    .flat_map(DepthStencilResolve::written),
+-            )
+-            .collect();
+-        // The depth/stencil resolves past the first, each in a pass of its own after the pass's
+-        // instances (`render_target.rs`).
+-        let later_resolves = render_target::later_steps(&layout)
+-            .map(|step| render_target::later_resolve(&device, resolving_layout, step))
+-            .collect::<Result<Vec<_>, Error>>()?;
+-        let resolve_copies = ResolveCopies::plan(&device, &resolved, layout.extent)?;
++                .collect()
++        } else {
++            Vec::new()
++        };
++        let resolved: Vec<(&Resolve, metal2vulkan::vk::ImageAspectFlags)> = if has_any_resolve {
++            layout
++                .colors
++                .iter()
++                .flatten()
++                .filter_map(|c| c.resolve.as_ref())
++                .chain(&copied)
++                .map(|r| (r, metal2vulkan::vk::ImageAspectFlags::COLOR))
++                .chain(
++                    layout
++                        .depth_stencil
++                        .iter()
++                        .filter_map(|ds| ds.resolve.as_ref())
++                        .flat_map(DepthStencilResolve::written),
++                )
++                .collect()
++        } else {
++            Vec::new()
++        };
++        let later_resolves = if has_any_resolve {
++            render_target::later_steps(&layout)
++                .map(|step| render_target::later_resolve(&device, resolving_layout, step))
++                .collect::<Result<Vec<_>, Error>>()?
++        } else {
++            Vec::new()
++        };
++        let resolve_copies = if resolved.is_empty() {
++            None
++        } else {
++            ResolveCopies::plan(&device, &resolved, layout.extent)?
++        };
+         // The tile dispatches' copies, from the pass's attachments as it ends.
+         let mut staging = Vec::with_capacity(dispatches.len());
+         for dispatch in &dispatches {
+@@ -5315,10 +5733,14 @@ impl RenderLowering {
+                             steps.begin(raw, command_buffer, index, pass.raw, framebuffer.raw);
+                             // An instance whose secondary never began recorded nothing: its
+                             // render pass instance runs its loads and stores alone.
++                            let _t_evk0 = phase_prof().then(std::time::Instant::now);
+                             if *draws != vk::CommandBuffer::null() {
+                                 raw.cmd_execute_commands(command_buffer, &[*draws]);
+                             }
+                             raw.cmd_end_render_pass(command_buffer);
++                            if let Some(t0) = _t_evk0 {
++                                PHASE_E_VK_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
++                            }
+                             steps.ended(raw, command_buffer, index);
+                             steps.after(raw, command_buffer, index, tiles);
+                         }
+@@ -5472,49 +5894,68 @@ impl RenderLowering {
+         }
+         // Metal drops the pass's stores into a sparse texture's unmapped tiles: each sparse
+         // texture it wrote is scrubbed after it (`sparse/emulated.rs`).
+-        let written = layout
++        let any_sparse = layout
+             .colors
+             .iter()
+             .flatten()
+-            .flat_map(|c| std::iter::once(&c.target).chain(c.stand_in.iter().map(|s| &s.own)))
+-            .chain(layout.depth_stencil.iter().flat_map(|ds| {
+-                let separate = ds.separate.iter().flat_map(Separate::targets);
+-                std::iter::once(&ds.target)
+-                    .chain(separate)
+-                    .chain(ds.stand_in.iter().map(|s| &s.own))
+-            }))
+-            .chain(
+-                resolved
+-                    .iter()
+-                    .flat_map(|(r, _)| std::iter::once(&r.attachment).chain(r.copy_to.as_ref())),
+-            );
+-        for scrub in Scrub::of_pass(written, layout.extent) {
+-            core.defer(Deferred::SparseScrub(Arc::new(scrub)))?;
++            .any(|c| c.target.texture.sparse_image().is_some())
++            || layout
++                .depth_stencil
++                .as_ref()
++                .is_some_and(|ds| ds.target.texture.sparse_image().is_some())
++            || !resolved.is_empty();
++        if any_sparse {
++            let written = layout
++                .colors
++                .iter()
++                .flatten()
++                .flat_map(|c| std::iter::once(&c.target).chain(c.stand_in.iter().map(|s| &s.own)))
++                .chain(layout.depth_stencil.iter().flat_map(|ds| {
++                    let separate = ds.separate.iter().flat_map(Separate::targets);
++                    std::iter::once(&ds.target)
++                        .chain(separate)
++                        .chain(ds.stand_in.iter().map(|s| &s.own))
++                }))
++                .chain(
++                    resolved
++                        .iter()
++                        .flat_map(|(r, _)| std::iter::once(&r.attachment).chain(r.copy_to.as_ref())),
++                );
++            for scrub in Scrub::of_pass(written, layout.extent) {
++                core.defer(Deferred::SparseScrub(Arc::new(scrub)))?;
++            }
++        }
++        if !resolved.is_empty() {
++            FreshUnwritten::resolved(&device, &resolved, layout.extent)?;
+         }
+-        // The resolve textures' texels the pass's resolves wrote are no longer a new texture's
+-        // unwritten pattern (`fresh_unwritten.rs`).
+-        FreshUnwritten::resolved(&device, &resolved, layout.extent)?;
+-        // The pass's one instance, where nothing recorded restarts a driver's Metal pass.
+         let whole = (shapes.len() == 1 && unbroken).then(|| WholePass {
+             shape: &shapes[0],
+             drew,
+         });
+         device.degrade_pass(&layout, whole);
+-        device.degrade_instances(
+-            &layout,
+-            &shapes,
+-            SplitCauses {
+-                shadow: shadow.is_some(),
+-                shader_tests: depth_stand_in.is_some(),
+-                dispatches: dispatch_count,
+-                barriers: barrier_splits,
+-                tile_memory: tile_memory_splits,
+-                viewed: views,
+-            },
+-        );
+-        device.degrade_planes(&layout);
+-        device.degrade_shadow_stencil(&layout, returned_stencil);
+-        device.degrade_shader_tests(&layout, depth_stand_in.is_some());
++        if shapes.len() > 1 {
++            device.degrade_instances(
++                &layout,
++                &shapes,
++                SplitCauses {
++                    shadow: shadow.is_some(),
++                    shader_tests: depth_stand_in.is_some(),
++                    dispatches: dispatch_count,
++                    barriers: barrier_splits,
++                    tile_memory: tile_memory_splits,
++                    viewed: views,
++                },
++            );
++        }
++        if layout.colors.iter().flatten().any(|c| c.planes.is_some()) {
++            device.degrade_planes(&layout);
++        }
++        if returned_stencil || shadow.is_some() {
++            device.degrade_shadow_stencil(&layout, returned_stencil);
++        }
++        if depth_stand_in.is_some() {
++            device.degrade_shader_tests(&layout, true);
++        }
+         if let Some(imageblock) = &imageblock {
+             device.degrade_fragment_imageblock(imageblock);
+         }
+@@ -7075,9 +7516,15 @@ impl RenderLowering {
+         // Every draw, one of nothing too; an execution's commands announce at the
+         // execution (`executions.rs`).
+         if !self.replaying {
+-            self.degrade_kept_attachments();
+-            self.degrade_extended_range_blends();
+-            self.degrade_ycbcr_blends();
++            if !self.called {
++                self.degrade_kept_attachments();
++            }
++            if self.has_extended_color {
++                self.degrade_extended_range_blends();
++            }
++            if self.has_ycbcr_color {
++                self.degrade_ycbcr_blends();
++            }
+         }
+         self.draw_calls += 1;
+         self.command_encoded(reads);
+@@ -7100,27 +7547,25 @@ impl RenderLowering {
+                     self.drawn.add(rects);
+                     // And its instance's, the one it recorded into.
+                     self.current.drawn.add(rects);
+-                    // What it writes of each color, and blends, inside its Vulkan scissors
+-                    // (`linear_attachment::Coverage`).
+-                    // Of each pass color its draws store into: a state color where its routing
+-                    // places it, and the pass colors its variant zeroes.
+-                    match self.pipeline.as_ref().map(RenderPipelineState::kind) {
+-                        Some(RenderStateKind::Graphics(state)) => {
+-                            let colors = &state.base().graphics.color_attachments;
+-                            let routing = self
+-                                .shape_inputs()
+-                                .routing(state)
+-                                .map_err(|_| internal("a draw of a state its pass refuses"))?;
+-                            let zeroed = !self
+-                                .shape_inputs()
+-                                .routed_colors(state, &routing)
+-                                .zeroed
+-                                .is_empty();
+-                            let writes = linear_attachment::writes(colors);
+-                            let writes = linear_attachment::pass_writes(&writes, &routing, zeroed);
+-                            self.coverage.add(&writes, rects)
++                    if self.any_linear_color {
++                        match self.pipeline.as_ref().map(RenderPipelineState::kind) {
++                            Some(RenderStateKind::Graphics(state)) => {
++                                let colors = &state.base().graphics.color_attachments;
++                                let routing = self
++                                    .shape_inputs()
++                                    .routing(state)
++                                    .map_err(|_| internal("a draw of a state its pass refuses"))?;
++                                let zeroed = !self
++                                    .shape_inputs()
++                                    .routed_colors(state, &routing)
++                                    .zeroed
++                                    .is_empty();
++                                let writes = linear_attachment::writes(colors);
++                                let writes = linear_attachment::pass_writes(&writes, &routing, zeroed);
++                                self.coverage.add(&writes, rects)
++                            }
++                            _ => self.coverage.everywhere(),
+                         }
+-                        _ => self.coverage.everywhere(),
+                     }
+                 }
+             }
+@@ -7140,6 +7585,13 @@ impl RenderLowering {
+     /// Whether a function of `interface` statically uses a texture slot of its stage's table
+     /// that holds a memoryless texture (`ArgumentTable::uses_memoryless`).
+     fn uses_memoryless(&self, interface: &PipelineInterface) -> bool {
++        if self.vertex.textures.is_empty()
++            && self.fragment.textures.is_empty()
++            && self.object.textures.is_empty()
++            && self.mesh.textures.is_empty()
++        {
++            return false;
++        }
+         [
+             (Stage::Vertex, &self.vertex),
+             (Stage::Fragment, &self.fragment),
+@@ -7147,7 +7599,433 @@ impl RenderLowering {
+             (Stage::Mesh, &self.mesh),
+         ]
+         .into_iter()
+-        .any(|(stage, table)| table.uses_memoryless(interface, stage))
++        .any(|(stage, table)| !table.textures.is_empty() && table.uses_memoryless(interface, stage))
++    }
++
++    /// Lever #1: Fast-path for consecutive draws in an inline pass sharing the same pipeline,
++    /// pass layout, and state (or scissor-only change), updating only inline bytes, optional
++    /// compatible fragment textures, and index buffer.
++    fn try_fast_draw(
++        &mut self,
++        call: &'static str,
++        assembly: Assembly,
++        draw: &DrawCall,
++        buffers: &DrawBuffers<'_>,
++        empty: bool,
++    ) -> Result<bool, Error> {
++        if empty
++            || self.current.draws == vk::CommandBuffer::null()
++            || self.current.kept.is_some()
++            || self.barrier
++            || self.dispatched
++            || self.replaying
++            || self.rerouting
++            || self.replayed.is_some()
++            || buffers.indirect.is_some()
++            || buffers.patch_indices.is_some()
++            || buffers.control_point_indices.is_some()
++        {
++            return Ok(false);
++        }
++        let Some(cache) = self.fast_draw.as_mut() else {
++            return Ok(false);
++        };
++        let Some(pipeline) = self.pipeline.as_ref() else {
++            return Ok(false);
++        };
++        let fail_try = |bit: u32| -> Result<bool, Error> {
++            FAST_TRY_FAIL_MASK.fetch_or(1u64 << bit, std::sync::atomic::Ordering::Relaxed);
++            Ok(false)
++        };
++        if pipeline.ptr_id() != cache.pipeline_id { return fail_try(0); }
++        if self.layout.version() != cache.layout_ver { return fail_try(1); }
++        if self.amplification.version() != cache.amp_ver { return fail_try(2); }
++        if assembly != cache.assembly { return fail_try(3); }
++        if self.vertex.non_bytes_stamp() != cache.vertex_non_bytes_stamp { return fail_try(4); }
++        let cur_state_ver = self.state.version();
++        let new_scissor = if cur_state_ver == cache.state_ver {
++            None
++        } else if self.scissor_only_ver == Some(cur_state_ver) && cache.has_dynamic_scissor {
++            let Some(rect) = self.state.single_scissor_vk() else {
++                return fail_try(5);
++            };
++            Some(rect)
++        } else {
++            return fail_try(5);
++        };
++        enum FastVkDraw {
++            Primitives {
++                vertex_start: u32,
++                vertex_count: u32,
++                instance_count: u32,
++                base_instance: u32,
++            },
++            Indexed {
++                index_count: u32,
++                index_type: metal2vulkan::vk::IndexType,
++                index_offset: u64,
++                instance_count: u32,
++                base_vertex: i32,
++                base_instance: u32,
++            },
++        }
++        let fast_draw_cmd = match (*draw, cache.is_indexed) {
++            (
++                DrawCall::Primitives {
++                    vertex_start,
++                    vertex_count,
++                    instance_count,
++                    base_instance,
++                },
++                false,
++            ) if buffers.index.is_none() && base_instance == cache.base_instance => {
++                FastVkDraw::Primitives {
++                    vertex_start,
++                    vertex_count,
++                    instance_count,
++                    base_instance,
++                }
++            }
++            (
++                DrawCall::Indexed {
++                    index_count,
++                    index_type,
++                    index_offset,
++                    instance_count,
++                    base_vertex,
++                    base_instance,
++                    ..
++                },
++                true,
++            ) if buffers.index.is_some()
++                && index_type == cache.index_type
++                && base_vertex == cache.base_vertex
++                && base_instance == cache.base_instance =>
++            {
++                FastVkDraw::Indexed {
++                    index_count,
++                    index_type,
++                    index_offset,
++                    instance_count,
++                    base_vertex,
++                    base_instance,
++                }
++            }
++            _ => return fail_try(6),
++        };
++        if let FastVkDraw::Indexed { .. } = fast_draw_cmd {
++            let Some(source) = buffers.index.as_ref() else {
++                return Ok(false);
++            };
++            if !source.in_place() || source.padding().is_some() {
++                return Ok(false);
++            }
++            if self.core.may_skip_detached()
++                && self
++                    .core
++                    .skips(std::iter::once(source.metal().0.identity().key))
++            {
++                return Ok(false);
++            }
++        }
++        let frag_tex_changed =
++            self.fragment.non_bytes_stamp() != cache.fragment_non_bytes_stamp;
++        if frag_tex_changed {
++            if !cache.can_swap_frag_tex { return fail_try(7); }
++            if self.fragment.non_tex_bytes_stamp() != cache.fragment_non_tex_bytes_stamp { return fail_try(8); }
++            if self.fragment.has_memoryless() { return fail_try(9); }
++            for slot in &cache.frag_tex_slots {
++                let Some(tex) = self.fragment.textures.get(&slot.slot_index) else {
++                    return Ok(false);
++                };
++                let key = tex.bound_use(Access::NONE, Access::NONE).key;
++                if key == slot.last_tex_key {
++                    continue;
++                }
++                if tex.pixel_format() != slot.pixel_format
++                    || tex.texture_type() != slot.texture_type
++                    || tex.sample_count() != slot.sample_count
++                    || tex.usage() != slot.usage
++                    || tex.shadow().is_some()
++                    || tex.buffer_texels().is_some()
++                    || tex.linear_image().unwrap_or(true) != slot.linear
++                    || tex.address_mode_map() != slot.address_mode_map
++                    || cache.pass_color_keys.contains(&key)
++                {
++                    return Ok(false);
++                }
++            }
++        }
++        for w in &cache.inline_writes {
++            let table = match w.stage {
++                Stage::Vertex => &self.vertex,
++                Stage::Fragment => &self.fragment,
++                _ => return Ok(false),
++            };
++            let Some(bytes) = table.bytes.get(&w.slot_index) else {
++                return Ok(false);
++            };
++            if w.planned_offset + w.planned_range > bytes.region.len() {
++                return Ok(false);
++            }
++            if !cache.pushes_empty && bytes.len != w.cached_len {
++                return Ok(false);
++            }
++        }
++        for vb in &cache.inline_vbs {
++            let Some(bytes) = self.vertex.bytes.get(&vb.slot_index) else {
++                return Ok(false);
++            };
++            if !cache.pushes_empty && bytes.len != vb.cached_len {
++                return Ok(false);
++            }
++        }
++        for bw in &cache.buf_writes {
++            let table = match bw.stage {
++                Stage::Vertex => &self.vertex,
++                Stage::Fragment => &self.fragment,
++                _ => return fail_try(10),
++            };
++            let Some((buf, off)) = table.buffers.get(&bw.slot_index) else {
++                return fail_try(10);
++            };
++            if buf.identity().key != bw.buf_key
++                || (*off & 255) != bw.cached_align_rem
++                || *off + bw.extra_offset + bw.range > buf.length()
++            {
++                return fail_try(11);
++            }
++        }
++        for bvb in &cache.buf_vbs {
++            let Some((buf, _)) = self.vertex.buffers.get(&bvb.slot_index) else {
++                return fail_try(12);
++            };
++            if buf.identity().key != bvb.buf_key {
++                return fail_try(12);
++            }
++        }
++
++        let device = self.core.device().clone();
++        let empty_resident = BTreeSet::new();
++
++        if frag_tex_changed {
++            let read = Access {
++                stages: vk::PipelineStageFlags2::FRAGMENT_SHADER,
++                access: vk::AccessFlags2::SHADER_SAMPLED_READ,
++            };
++            for slot in &mut cache.frag_tex_slots {
++                let tex = self.fragment.textures.get(&slot.slot_index).unwrap();
++                let key = tex.bound_use(Access::NONE, Access::NONE).key;
++                if key != slot.last_tex_key {
++                    let new_view = self
++                        .bind_memo
++                        .cached_sampled_view(&device, call, tex, &slot.view)?;
++                    if let binding::Info::Image(ref mut info) = cache.pushed[slot.pushed_idx].info {
++                        info.image_view = new_view;
++                    }
++                    let tex_use = tex.bound_use(read, Access::NONE);
++                    self.core.note_reaching(
++                        vk::PipelineStageFlags2::FRAGMENT_SHADER,
++                        (&[tex_use], &empty_resident),
++                        None,
++                    )?;
++                    slot.last_tex_key = key;
++                }
++            }
++            self.fragment.retain_exclusive(&mut self.core);
++            cache.fragment_non_bytes_stamp = self.fragment.non_bytes_stamp();
++            FAST_DRAW_HIT_TEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        } else {
++            FAST_DRAW_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        }
++
++        for w in &cache.inline_writes {
++            let table = match w.stage {
++                Stage::Vertex => &self.vertex,
++                Stage::Fragment => &self.fragment,
++                _ => unreachable!(),
++            };
++            let bytes = table.bytes.get(&w.slot_index).unwrap();
++            cache.pushed[w.pushed_idx].info = binding::Info::Buffer(
++                vk::DescriptorBufferInfo::default()
++                    .buffer(bytes.region.raw())
++                    .offset(bytes.region.offset() + w.planned_offset)
++                    .range(w.planned_range),
++            );
++        }
++
++        for vb in &cache.inline_vbs {
++            let bytes = self.vertex.bytes.get(&vb.slot_index).unwrap();
++            let entry = &mut cache.vertex_buffers[vb.vb_idx];
++            entry.1 = bytes.region.raw();
++            entry.2 = bytes.region.offset() + vb.plan_offset;
++        }
++        for bw in &cache.buf_writes {
++            let table = match bw.stage {
++                Stage::Vertex => &self.vertex,
++                Stage::Fragment => &self.fragment,
++                _ => unreachable!(),
++            };
++            let (_, off) = table.buffers.get(&bw.slot_index).unwrap();
++            cache.pushed[bw.pushed_idx].info = binding::Info::Buffer(
++                vk::DescriptorBufferInfo::default()
++                    .buffer(bw.buf_raw)
++                    .offset(bw.space_start + *off + bw.extra_offset)
++                    .range(bw.range),
++            );
++        }
++        for bvb in &cache.buf_vbs {
++            let (_, off) = self.vertex.buffers.get(&bvb.slot_index).unwrap();
++            let entry = &mut cache.vertex_buffers[bvb.vb_idx];
++            entry.1 = bvb.buf_raw;
++            entry.2 = bvb.space_start + *off + bvb.plan_delta;
++        }
++
++        let index_bind = if let FastVkDraw::Indexed {
++            index_count,
++            index_type,
++            index_offset,
++            instance_count,
++            base_vertex,
++            base_instance,
++        } = fast_draw_cmd
++        {
++            let source = buffers.index.as_ref().unwrap();
++            let key = source.metal().0.identity().key;
++            if cache.last_index_key != Some(key) {
++                self.core.retain_shared(source.buffer.held());
++                let idx_buf = source.metal().0;
++                let idx_id = idx_buf.identity();
++                let idx_use = Use {
++                    key: idx_id.key,
++                    tracked: idx_id.tracked,
++                    range: crate::tracker::UseRange::Bytes(0..idx_buf.length()),
++                    read: Access {
++                        stages: vk::PipelineStageFlags2::INDEX_INPUT,
++                        access: vk::AccessFlags2::INDEX_READ,
++                    },
++                    write: Access::NONE,
++                };
++                self.core.note_reaching(
++                    vk::PipelineStageFlags2::INDEX_INPUT,
++                    (&[idx_use], &empty_resident),
++                    None,
++                )?;
++                cache.last_index_key = Some(key);
++            }
++            let vk_cmd = metal2vulkan::vk::DrawCommand::DrawIndexed {
++                index_count,
++                instance_count,
++                first_index: 0,
++                vertex_offset: base_vertex,
++                first_instance: base_instance,
++                index_type,
++                index_buffer_offset: index_offset,
++            };
++            IndexBind::of(source, vk_cmd, device.shared().sized_index_bind)
++        } else {
++            None
++        };
++
++        let _t_vk0 = phase_prof().then(std::time::Instant::now);
++        let raw = device.shared().vk();
++        let cb = self.current.draws;
++        let bound = if self.current.inline {
++            &mut self.held_bound
++        } else {
++            &mut self.current.bound
++        };
++        bound.follow(cb);
++        unsafe {
++            if let Some(push) = device
++                .shared()
++                .push_descriptor
++                .filter(|_| !cache.pushed.is_empty())
++            {
++                let (writes, _) =
++                    bound.pushed_set(cache.vk_layout, cache.set_zero_shape, &cache.pushed);
++                if !writes.is_empty() {
++                    binding::push_set(
++                        push,
++                        cb,
++                        vk::PipelineBindPoint::GRAPHICS,
++                        cache.vk_layout,
++                        writes,
++                    );
++                }
++            }
++            if !cache.inline_vbs.is_empty() || !cache.buf_vbs.is_empty() {
++                let extended = device.shared().extended_dynamic_state;
++                for &(binding, buffer, offset, stride) in &cache.vertex_buffers {
++                    match (cache.dynamic_strides, extended) {
++                        (true, Some(ext)) => {
++                            if bound.vertex_buffer(binding, buffer, offset, Some(stride)) {
++                                (ext.bind_vertex_buffers2)(
++                                    cb,
++                                    binding,
++                                    1,
++                                    &buffer,
++                                    &offset,
++                                    std::ptr::null(),
++                                    &stride,
++                                );
++                            }
++                        }
++                        _ => {
++                            if bound.vertex_buffer(binding, buffer, offset, None) {
++                                raw.cmd_bind_vertex_buffers(cb, binding, &[buffer], &[offset]);
++                            }
++                        }
++                    }
++                }
++            }
++            if let Some(idx) = index_bind.filter(|idx| bound.index_buffer(idx)) {
++                match idx.sized {
++                    Some((bind, size)) => bind(cb, idx.buffer, idx.offset, size, idx.index_type),
++                    None => raw.cmd_bind_index_buffer(cb, idx.buffer, idx.offset, idx.index_type),
++                }
++            }
++            if let Some(rect) = new_scissor {
++                if bound.set_single_scissor(rect) {
++                    raw.cmd_set_scissor(cb, 0, &[rect]);
++                }
++                self.drawn.add(&[rect]);
++                cache.state_ver = cur_state_ver;
++            }
++            match fast_draw_cmd {
++                FastVkDraw::Primitives {
++                    vertex_start,
++                    vertex_count,
++                    instance_count,
++                    base_instance,
++                } => raw.cmd_draw(cb, vertex_count, instance_count, vertex_start, base_instance),
++                FastVkDraw::Indexed {
++                    index_count,
++                    instance_count,
++                    base_vertex,
++                    base_instance,
++                    ..
++                } => raw.cmd_draw_indexed(
++                    cb,
++                    index_count,
++                    instance_count,
++                    0,
++                    base_vertex,
++                    base_instance,
++                ),
++            }
++        }
++        if let Some(tvk) = _t_vk0 {
++            PHASE_D_VK_NS.fetch_add(
++                tvk.elapsed().as_nanos() as u64,
++                std::sync::atomic::Ordering::Relaxed,
++            );
++        }
++        self.called = true;
++        self.drew = true;
++        self.draw_calls += 1;
++        self.current.recorded = true;
++        Ok(true)
+     }
+ 
+     /// [`draw`](Self::draw) with the heaps' textures resident.
+@@ -7159,6 +8037,17 @@ impl RenderLowering {
+         buffers: DrawBuffers<'_>,
+         empty: bool,
+     ) -> Result<(), Error> {
++        if self.fast_draw.is_some()
++            && !self.core.records_executions()
++            && self.try_fast_draw(call, assembly, &draw, &buffers, empty)?
++        {
++            return Ok(());
++        }
++        if !empty {
++            FAST_DRAW_MISS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        }
++        let _prof = phase_prof();
++        let _t_d0 = _prof.then(std::time::Instant::now);
+         let Some(pipeline) = drawn_by(call, self.pipeline.as_ref(), assembly, empty)? else {
+             return Ok(());
+         };
+@@ -7287,9 +8176,12 @@ impl RenderLowering {
+         }
+         // The encoder's kept bind state, brought to the draw's (`live_bind.rs`), held for the
+         // draw: no draw of the encoder runs inside another past here.
+-        let live = Arc::clone(&self.live);
+-        let mut held = lock(&live);
+-        let live = &mut *held;
++        let _t_d1 = _prof.then(std::time::Instant::now);
++        if let (Some(t0), Some(t1)) = (_t_d0, _t_d1) {
++            PHASE_D_PRE_NS.fetch_add(t1.duration_since(t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
++        }
++        let mut live_box = self.live.take().unwrap_or_default();
++        let live = &mut *live_box;
+         // A draw that reads its pass's texture after a barrier inside its instance reads it
+         // through a snapshot where it can (`render/snapshot.rs`): asked of the plan, kept where
+         // the plan reads so, else `None` and the split.
+@@ -7421,8 +8313,16 @@ impl RenderLowering {
+             (true, Some(restarted)) => listed_call(restarted.program, &draw),
+             _ => draw,
+         };
++        let _t_d2 = _prof.then(std::time::Instant::now);
++        if let (Some(t1), Some(t2)) = (_t_d1, _t_d2) {
++            PHASE_D_SETTLE_NS.fetch_add(t2.duration_since(t1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
++        }
+         plan.instantiate_draw_into(&live.state, &bound, &mut live.commands)
+             .map_err(Error::Bind)?;
++        let _t_d3 = _prof.then(std::time::Instant::now);
++        if let (Some(t2), Some(t3)) = (_t_d2, _t_d3) {
++            PHASE_D_INST_NS.fetch_add(t3.duration_since(t2).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
++        }
+         // A mesh draw's own key, its residual form where the plan's is (`RenderVariant::plan`).
+         if let Some(own) = live.commands.specialization.as_mut() {
+             if !super::pipeline::reads_views_at_bind(self.core.device()) {
+@@ -7467,10 +8367,15 @@ impl RenderLowering {
+         // Set 1, the heap: its writes at the elements of their resource IDs, and the device's
+         // texture and sampler tables at the handle tables.
+         let compiled = variant.pipeline();
+-        let heap = heap_sets::heap_elements(&compiled.layout, &plan, &live.state)?;
+-        let texture_table = heap_sets::texture_table(self.core.device(), &compiled.layout)?;
+-        let sampler_table =
+-            heap_sets::sampler_table(self.core.device(), &compiled.layout, &compiled.dependencies)?;
++        let (heap, texture_table, sampler_table) = if compiled.layout.sets.len() > 1 {
++            (
++                heap_sets::heap_elements(&compiled.layout, &plan, &live.state)?,
++                heap_sets::texture_table(self.core.device(), &compiled.layout)?,
++                heap_sets::sampler_table(self.core.device(), &compiled.layout, &compiled.dependencies)?,
++            )
++        } else {
++            (None, None, None)
++        };
+         // The arguments are GPU memory an earlier command may write; the exact paths are GPU
+         // passes over them. The index bounds pass is one (`index_bounds.rs`). An indexed indirect
+         // draw takes it where the binder asks for its arguments on the CPU only for its index
+@@ -8180,6 +9085,7 @@ impl RenderLowering {
+             .transpose()?;
+         let pipeline_objects = variant.pipeline();
+         let mut blobs = Vec::new();
++        if pipeline_objects.stages.iter().any(|m| m.constant_blob.is_some()) {
+         for (index, module) in pipeline_objects.stages.iter().enumerate() {
+             // A tessellation pipeline's synthesized stages are its vertex function's.
+             let stage = match module.stage {
+@@ -8202,6 +9108,7 @@ impl RenderLowering {
+                 blobs.push((stage, blob));
+             }
+         }
++        }
+         let command = binding::Command {
+             descriptor_bytes: &commands.descriptor_bytes,
+             descriptor_ranges: &commands.descriptor_ranges,
+@@ -8256,24 +9163,35 @@ impl RenderLowering {
+         }
+         uses.extend(snapshot_texels.iter().map(Texture::snapshot_use));
+         // A draw that names a detached buffer records nothing: its submission fails.
+-        let named = uses
+-            .iter()
+-            .map(|used| used.key)
+-            .filter(|key| !uses.resident().contains(key));
+-        if self.core.skips(named) {
+-            self.skipped_draw();
+-            return Ok(());
++        if self.core.may_skip_detached() {
++            let named = uses
++                .iter()
++                .map(|used| used.key)
++                .filter(|key| !uses.resident().contains(key));
++            if self.core.skips(named) {
++                self.skipped_draw();
++                return Ok(());
++            }
+         }
+         // The shadowed textures the draw uses, copied around its instance (`render/shadows.rs`).
+-        let textures = self
+-            .vertex
+-            .textures
+-            .values()
+-            .chain(self.fragment.textures.values())
+-            .chain(self.object.textures.values())
+-            .chain(self.mesh.textures.values())
+-            .chain(self.residency.textures());
+-        let mut draw_shadows = shadow::shadow_uses(textures, uses);
++        let mut draw_shadows = if self.vertex.textures.is_empty()
++            && self.fragment.textures.is_empty()
++            && self.object.textures.is_empty()
++            && self.mesh.textures.is_empty()
++            && self.residency.textures().next().is_none()
++        {
++            Vec::new()
++        } else {
++            let textures = self
++                .vertex
++                .textures
++                .values()
++                .chain(self.fragment.textures.values())
++                .chain(self.object.textures.values())
++                .chain(self.mesh.textures.values())
++                .chain(self.residency.textures());
++            shadow::shadow_uses(textures, uses)
++        };
+         // A draw that reads an attachment's texture at its fragments' own pixels alone copies in
+         // only the texels around its scissors (`texture/attached_reads.rs`).
+         if attached {
+@@ -8647,7 +9565,11 @@ impl RenderLowering {
+                 .collect(),
+             _ => Vec::new(),
+         };
+-        let heap_writes: Vec<_> = writes.extract_if(.., |write| write.set > 0).collect();
++        let heap_writes: Vec<_> = if heap.is_some() {
++            writes.extract_if(.., |write| write.set > 0).collect()
++        } else {
++            Vec::new()
++        };
+         // Set 0: pushed, or the encoder's last set where it holds the same writes, else one from
+         // the command buffer's arena, written (`EncoderCore::set_zero`), with its dynamic
+         // offsets.
+@@ -8796,20 +9718,25 @@ impl RenderLowering {
+         // The draw's steps before the pass (its copies, its index bounds or rewrite pass) read
+         // what an earlier draw or tile dispatch of the encoder wrote behind a memory barrier: they
+         // record before the draw's render pass instance instead, which follows the writer's.
+-        let before_instance = !self.replaying && {
+-            let reads: Vec<Use<ResourceKey>> = index
+-                .into_iter()
+-                .chain(indirect)
+-                .filter_map(DrawSource::copy_reads)
+-                .chain(
+-                    bounds
+-                        .iter()
+-                        .flat_map(|bounded| bounded.uses().iter().cloned()),
+-                )
+-                .chain(rewrite.iter().flat_map(|pass| pass.uses().iter().cloned()))
+-                .collect();
+-            self.core.uses().written(&reads) && !self.unordered.written(&reads)
+-        };
++        let before_instance = !self.replaying
++            && (bounds.is_some()
++                || rewrite.is_some()
++                || index.is_some_and(|s| s.copy_reads().is_some())
++                || indirect.is_some_and(|s| s.copy_reads().is_some()))
++            && {
++                let reads: Vec<Use<ResourceKey>> = index
++                    .into_iter()
++                    .chain(indirect)
++                    .filter_map(DrawSource::copy_reads)
++                    .chain(
++                        bounds
++                            .iter()
++                            .flat_map(|bounded| bounded.uses().iter().cloned()),
++                    )
++                    .chain(rewrite.iter().flat_map(|pass| pass.uses().iter().cloned()))
++                    .collect();
++                self.core.uses().written(&reads) && !self.unordered.written(&reads)
++            };
+         // An emulated mesh draw's dispatch, or an emulated tessellation draw's scan, which reads
+         // what an earlier draw or tile dispatch of the encoder wrote behind a memory barrier, or
+         // writes what one read or wrote, records before the draw's render pass instance too.
+@@ -8875,12 +9802,16 @@ impl RenderLowering {
+         }
+         // A scan reads Metal's arguments where the draw reads them, after their copy. An arguments
+         // pass, which writes no Metal resource, waits only for what wrote them.
+-        let mesh_before = match self.replaying {
+-            true => after_geometry,
+-            false => {
+-                (self.core.uses().written(&mesh_uses) && !self.unordered.written(&mesh_uses))
+-                    || (arguments.is_none() && self.core.uses().accessed(&mesh_uses))
+-                    || before_instance
++        let mesh_before = if !scanned {
++            before_instance
++        } else {
++            match self.replaying {
++                true => after_geometry,
++                false => {
++                    (self.core.uses().written(&mesh_uses) && !self.unordered.written(&mesh_uses))
++                        || (arguments.is_none() && self.core.uses().accessed(&mesh_uses))
++                        || before_instance
++                }
+             }
+         };
+         let stages = uses
+@@ -9477,11 +10408,18 @@ impl RenderLowering {
+                                     };
+                                     // A device replay's: each command's draw after it
+                                     // (`render/executions/gpu.rs`).
++                                    let _t_vk0 = _prof.then(std::time::Instant::now);
++                                    if let (Some(t3), Some(tvk)) = (_t_d3, _t_vk0) {
++                                        PHASE_D_HEAP_NS.fetch_add(tvk.duration_since(t3).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
++                                    }
+                                     states_recorded += match &self.replayed {
+                                         Some(replayed) => unsafe {
+                                             replayed.record(&recording, bound, &replay_holes)
+                                         },
+                                         None => unsafe { recording.record(bound) },
++                                    };
++                                    if let Some(tvk) = _t_vk0 {
++                                        PHASE_D_VK_NS.fetch_add(tvk.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                                     }
+                                 }
+                                 (None, _) => owned.push(recording.owned()),
+@@ -9596,6 +10534,8 @@ impl RenderLowering {
+             DrawPipeline::Made(made) => Some(made),
+             DrawPipeline::Making(_) => None,
+         };
++        let made_raw_for_cache = made.as_ref().map(|m| m.raw);
++        let objects_for_cache = (objects.pushes_set_zero(), objects.layout(), objects.set_zero_shape());
+         self.last_retained
+             .retain_draw(&mut self.core, (pipeline, objects, made));
+         self.vertex.retain_exclusive(&mut self.core);
+@@ -9632,6 +10572,265 @@ impl RenderLowering {
+         if heap.is_some() && !function_tables.is_empty() {
+             self.core.retain(function_tables);
+         }
++        // Lever #1: Populate FastDrawCache for subsequent same-pipeline draws (inline OR secondary CB).
++        self.fast_draw = None;
++        self.scissor_only_ver = None;
++        let mut fd_fail: u64 = 0;
++        if made_raw_for_cache.is_none() { fd_fail |= 1 << 0; }
++        if self.current.draws == vk::CommandBuffer::null() || self.current.kept.is_some() { fd_fail |= 1 << 1; }
++        if self.replaying || self.rerouting || self.replayed.is_some() || self.core.records_executions() { fd_fail |= 1 << 2; }
++        if !again { fd_fail |= 1 << 3; }
++        if !objects_for_cache.0 { fd_fail |= 1 << 4; }
++        if heap.is_some() { fd_fail |= 1 << 5; }
++        if restarted.is_some() || !matches!(provoking, provoking::Provoking::AsIs | provoking::Provoking::Native) || primitive_id_indices.is_some() || private.private_list { fd_fail |= 1 << 6; }
++        if !commands.push_holes.is_empty() || !commands.root_tables.is_empty() || !commands.descriptor_bytes.is_empty() { fd_fail |= 1 << 7; }
++        if !chunked.is_empty() || pair_base.is_some() || mesh_before || !self.layout.sample_positions.is_empty() { fd_fail |= 1 << 8; }
++        if fd_fail != 0 {
++            FAST_DRAW_FAIL_MASK.fetch_or(fd_fail, std::sync::atomic::Ordering::Relaxed);
++        }
++        if let (Some(made_vk), 0) = (made_raw_for_cache, fd_fail) {
++            let draw_kind = match draw {
++                DrawCall::Primitives { base_instance, .. } if buffers.index.is_none() => {
++                    Some((false, metal2vulkan::vk::IndexType::UINT16, 0i32, base_instance))
++                }
++                DrawCall::Indexed {
++                    index_type,
++                    base_vertex,
++                    base_instance,
++                    ..
++                } if buffers
++                    .index
++                    .as_ref()
++                    .is_some_and(|s| s.in_place() && s.padding().is_none()) =>
++                {
++                    Some((true, index_type, base_vertex, base_instance))
++                }
++                _ => None,
++            };
++            if let Some((is_indexed, index_type, base_vertex, base_instance)) = draw_kind {
++                let mut ok = true;
++                let mut inline_writes = Vec::new();
++                let mut buf_writes = Vec::new();
++                let mut frag_tex_slots = Vec::new();
++                let mut can_swap_frag_tex = true;
++                if writes.len() == plan.descriptors.len() {
++                    for (idx, desc_w) in plan.descriptors.iter().enumerate() {
++                        match &desc_w.source {
++                            WriteSource::Buffer { slot } => {
++                                let table = match slot.stage {
++                                    Stage::Vertex => &self.vertex,
++                                    Stage::Fragment => &self.fragment,
++                                    _ => {
++                                        ok = false;
++                                        break;
++                                    }
++                                };
++                                if let (Some((buf, off)), binding::Info::Buffer(binfo)) =
++                                    (table.buffers.get(&slot.index), live.pushed[idx].info)
++                                {
++                                    let (buf_raw, space_start) = buf.space();
++                                    let base = space_start + *off;
++                                    if binfo.buffer == buf_raw && binfo.offset >= base {
++                                        buf_writes.push(FastBufWrite {
++                                            pushed_idx: idx,
++                                            stage: slot.stage,
++                                            slot_index: slot.index,
++                                            buf_key: buf.identity().key,
++                                            buf_raw,
++                                            space_start,
++                                            extra_offset: binfo.offset - base,
++                                            range: binfo.range,
++                                            cached_align_rem: *off & 255,
++                                        });
++                                    } else {
++                                        ok = false;
++                                        break;
++                                    }
++                                } else {
++                                    ok = false;
++                                    break;
++                                }
++                            }
++                            WriteSource::InlineBytes { slot } => {
++                                let table = match slot.stage {
++                                    Stage::Vertex => &self.vertex,
++                                    Stage::Fragment => &self.fragment,
++                                    _ => {
++                                        ok = false;
++                                        break;
++                                    }
++                                };
++                                if let (Some(bytes), binding::Info::Buffer(binfo)) =
++                                    (table.bytes.get(&slot.index), live.pushed[idx].info)
++                                {
++                                    inline_writes.push(FastInlineWrite {
++                                        pushed_idx: idx,
++                                        stage: slot.stage,
++                                        slot_index: slot.index,
++                                        planned_offset: binfo
++                                            .offset
++                                            .saturating_sub(bytes.region.offset()),
++                                        planned_range: binfo.range,
++                                        cached_len: bytes.len,
++                                    });
++                                } else {
++                                    ok = false;
++                                    break;
++                                }
++                            }
++                            WriteSource::Texture { slot, view }
++                                if slot.stage == Stage::Fragment
++                                    && vk::DescriptorType::from(desc_w.ty)
++                                        != vk::DescriptorType::STORAGE_IMAGE =>
++                            {
++                                if let Some(tex) = self.fragment.textures.get(&slot.index) {
++                                    if tex.shadow().is_none() && tex.buffer_texels().is_none() {
++                                        frag_tex_slots.push(FastFragTexSlot {
++                                            pushed_idx: idx,
++                                            slot_index: slot.index,
++                                            view: *view,
++                                            pixel_format: tex.pixel_format(),
++                                            texture_type: tex.texture_type(),
++                                            sample_count: tex.sample_count(),
++                                            usage: tex.usage(),
++                                            linear: tex.linear_image().unwrap_or(false),
++                                            address_mode_map: tex.address_mode_map(),
++                                            last_tex_key: tex
++                                                .bound_use(Access::NONE, Access::NONE)
++                                                .key,
++                                        });
++                                    } else {
++                                        can_swap_frag_tex = false;
++                                    }
++                                } else {
++                                    can_swap_frag_tex = false;
++                                }
++                            }
++                            WriteSource::CombinedImageSampler {
++                                image: metal2vulkan::bind::ImageSource::Texture { slot, view },
++                                ..
++                            } if slot.stage == Stage::Fragment => {
++                                if let Some(tex) = self.fragment.textures.get(&slot.index) {
++                                    if tex.shadow().is_none() && tex.buffer_texels().is_none() {
++                                        frag_tex_slots.push(FastFragTexSlot {
++                                            pushed_idx: idx,
++                                            slot_index: slot.index,
++                                            view: *view,
++                                            pixel_format: tex.pixel_format(),
++                                            texture_type: tex.texture_type(),
++                                            sample_count: tex.sample_count(),
++                                            usage: tex.usage(),
++                                            linear: tex.linear_image().unwrap_or(false),
++                                            address_mode_map: tex.address_mode_map(),
++                                            last_tex_key: tex
++                                                .bound_use(Access::NONE, Access::NONE)
++                                                .key,
++                                        });
++                                    } else {
++                                        can_swap_frag_tex = false;
++                                    }
++                                } else {
++                                    can_swap_frag_tex = false;
++                                }
++                            }
++                            other => {
++                                if matches!(
++                                    other,
++                                    WriteSource::Texture { slot, .. }
++                                        if slot.stage == Stage::Fragment
++                                ) {
++                                    can_swap_frag_tex = false;
++                                }
++                            }
++                        }
++                    }
++                } else {
++                    ok = false;
++                }
++                let mut inline_vbs = Vec::new();
++                let mut buf_vbs = Vec::new();
++                if ok {
++                    for (vb_idx, bind) in plan.vertex_buffers.iter().enumerate() {
++                        if let Some(bytes) = self.vertex.bytes.get(&bind.buffer_index) {
++                            let plan_offset = live.vertex_buffers[vb_idx]
++                                .2
++                                .saturating_sub(bytes.region.offset());
++                            inline_vbs.push(FastInlineVb {
++                                vb_idx,
++                                slot_index: bind.buffer_index,
++                                plan_offset,
++                                cached_len: bytes.len,
++                            });
++                        } else if let Some((buf, off)) = self.vertex.buffers.get(&bind.buffer_index) {
++                            let (buf_raw, space_start) = buf.space();
++                            let base = space_start + *off;
++                            if live.vertex_buffers[vb_idx].1 == buf_raw
++                                && live.vertex_buffers[vb_idx].2 >= base
++                            {
++                                buf_vbs.push(FastBufVb {
++                                    vb_idx,
++                                    slot_index: bind.buffer_index,
++                                    buf_key: buf.identity().key,
++                                    buf_raw,
++                                    space_start,
++                                    plan_delta: live.vertex_buffers[vb_idx].2 - base,
++                                });
++                            } else {
++                                ok = false;
++                                break;
++                            }
++                        }
++                    }
++                }
++                if ok {
++                    let pass_color_keys: Vec<ResourceKey> = self
++                        .layout
++                        .colors
++                        .iter()
++                        .flatten()
++                        .map(|c| c.target.texture.bound_use(Access::NONE, Access::NONE).key)
++                        .collect();
++                    let state_ver = self.state.version();
++                    self.scissor_only_ver = Some(state_ver);
++                    self.fast_draw = Some(FastDrawCache {
++                        pipeline_id: self.pipeline.as_ref().map_or(0, RenderPipelineState::ptr_id),
++                        state_ver,
++                        layout_ver: self.layout.version(),
++                        amp_ver: self.amplification.version(),
++                        assembly,
++                        is_indexed,
++                        index_type,
++                        base_vertex,
++                        base_instance,
++                        last_index_key: buffers
++                            .index
++                            .as_ref()
++                            .map(|s| s.metal().0.identity().key),
++                        vertex_non_bytes_stamp: self.vertex.non_bytes_stamp(),
++                        fragment_non_bytes_stamp: self.fragment.non_bytes_stamp(),
++                        fragment_non_tex_bytes_stamp: self.fragment.non_tex_bytes_stamp(),
++                        has_dynamic_scissor: dynamic.contains(&vk::DynamicState::SCISSOR),
++                        dynamic_strides,
++                        pushes_empty: pushes[0].is_empty(),
++                        vk_pipeline: made_vk,
++                        vk_layout: objects_for_cache.1,
++                        set_zero_shape: objects_for_cache.2,
++                        pushed: live.pushed.clone(),
++                        vertex_buffers: live.vertex_buffers.clone(),
++                        inline_writes,
++                        inline_vbs,
++                        buf_writes,
++                        buf_vbs,
++                        can_swap_frag_tex: can_swap_frag_tex && !frag_tex_slots.is_empty(),
++                        frag_tex_slots,
++                        pass_color_keys,
++                    });
++                }
++            }
++        }
++        drop(samplers);
++        drop(writes);
++        self.live = Some(live_box);
+         Ok(())
+     }
+ 
+@@ -10970,6 +12169,11 @@ impl Recording<'_> {
+     /// recorded into it bound (each recorded through it). With a pair, the pass is one
+     /// `render_target` made, of no views (`snapshot::Pair::record`).
+     unsafe fn record(&self, bound: &mut Bound) -> Recorded {
++        // A draw whose pipeline could not be created (the compile was refused) has a null pipeline; binding it crashes the driver
++        // (int-170: tu_CmdBindPipeline in the render server). The draw is dropped instead, and nothing is recorded for it.
++        if self.pipeline == vk::Pipeline::null() {
++            return Recorded::default();
++        }
+         let (raw, cb) = (self.raw, self.command_buffer);
+         let dynamic = |state| self.dynamic.contains(&state);
+         bound.follow(cb);
+diff --git a/crates/metal2vulkan-runtime/src/render/bound.rs b/crates/metal2vulkan-runtime/src/render/bound.rs
+index f2a5cbaa6..47e67edda 100644
+--- a/crates/metal2vulkan-runtime/src/render/bound.rs
++++ b/crates/metal2vulkan-runtime/src/render/bound.rs
+@@ -453,6 +453,45 @@ impl Bound {
+     /// Whether setting dynamic `state` to its value `now` sets anything: noted as set where it
+     /// does. A state no value here holds is always set.
+     #[inline]
++    /// Fast-path single scissor update: returns `true` if `cmd_set_scissor` must be recorded.
++    #[inline]
++    pub(super) fn set_single_scissor(&mut self, r: vk::Rect2D) -> bool {
++        let Some(bit) = States::bit(vk::DynamicState::SCISSOR) else {
++            return true;
++        };
++        if let Some(values) = self.values.as_mut() {
++            if (self.set.0 & bit) != 0
++                && values.scissors.len() == 1
++                && rect(&values.scissors[0]) == rect(&r)
++            {
++                return false;
++            }
++            values.scissors = ViewportList::One(r);
++            self.set.0 |= bit;
++            return true;
++        }
++        true
++    }
++
++    /// Reset bound state for reuse across render encoders without freeing Vec capacities.
++    pub(super) fn clear_for_reuse(&mut self) {
++        self.command_buffer = vk::CommandBuffer::null();
++        self.pipeline = vk::Pipeline::null();
++        self.sets_layout = vk::PipelineLayout::null();
++        self.sets.clear();
++        self.offsets.clear();
++        self.pushed.clear();
++        self.pushed_shape = 0;
++        self.forgotten = false;
++        self.changed.clear();
++        self.push_layout = vk::PipelineLayout::null();
++        self.pushes.clear();
++        self.push_bytes.clear();
++        self.vertex.clear();
++        self.index = None;
++        self.set = States(0);
++    }
++
+     pub(super) fn dynamic(&mut self, state: vk::DynamicState, now: Now<'_>) -> bool {
+         let Some(bit) = States::bit(state) else {
+             return true;
+diff --git a/crates/metal2vulkan-runtime/src/render/executions.rs b/crates/metal2vulkan-runtime/src/render/executions.rs
+index 6eb8b1404..d8495206d 100644
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -1858,11 +1858,11 @@ impl RenderLowering {
+         let settings = self.draw_settings(CALL, state, assembly, false)?;
+         let mut argument_samplers = ArgumentSamplers::taken(self.core.device());
+         let function_tables = state.function_tables();
+-        let live = Arc::clone(&self.live);
++        let mut live_box = crate::render::LiveBind::default();
+         let pass_start = PassStartTables::default();
+         let sampler_maps = self.sampler_maps(state, &pass_start)?;
+         let settled = self.settle_draw(
+-            &mut lock(&live),
++            &mut live_box,
+             (
+                 state,
+                 &settings,
+@@ -2417,6 +2417,9 @@ impl RenderExecution {
+             drew: true,
+             drawn: crate::clear_reach::DrawnArea::unbounded(),
+             coverage: crate::linear_attachment::Coverage::unbounded(),
++            any_linear_color: false,
++            has_extended_color: false,
++            has_ycbcr_color: false,
+             // A pass that executes render commands keeps its attachments over buffers in place
+             // (`kept_bytes.rs`), whatever its draws read.
+             inputs_read: BTreeSet::new(),
+@@ -2428,7 +2431,7 @@ impl RenderExecution {
+             pass_start: snapshot.pass_start.notes(),
+             // An execution's draws restart at the all-ones index whatever the encoder's call.
+             restart: None,
+-            live: Arc::default(),
++            live: Some(Box::default()),
+             log: None,
+             quiet_bound_values: None,
+             bind_memo: crate::binding::BindMemo::default(),
+@@ -2440,6 +2443,8 @@ impl RenderExecution {
+             // No pass of several color groups executes render commands
+             // (`render/color_groups.rs`).
+             grouped: None,
++            fast_draw: None,
++            scissor_only_ver: None,
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/render_state.rs b/crates/metal2vulkan-runtime/src/render_state.rs
+index a5efa4e40..6a6df4362 100644
+--- a/crates/metal2vulkan-runtime/src/render_state.rs
++++ b/crates/metal2vulkan-runtime/src/render_state.rs
+@@ -290,6 +290,25 @@ impl EncoderState {
+ 
+     /// `setScissorRects:count:` (one rectangle for `setScissorRect:`), checked as the module
+     /// says.
++    /// Fast-path single scissor rect in Vulkan coordinates, if exactly one scissor is active.
++    #[inline]
++    pub(super) fn single_scissor_vk(&self) -> Option<vk::Rect2D> {
++        if self.scissors.len() != 1 {
++            return None;
++        }
++        let s = self.scissors[0];
++        Some(vk::Rect2D {
++            offset: vk::Offset2D {
++                x: s.x as i32,
++                y: s.y as i32,
++            },
++            extent: vk::Extent2D {
++                width: s.width as u32,
++                height: s.height as u32,
++            },
++        })
++    }
++
+     pub(super) fn set_scissors(
+         &mut self,
+         call: &'static str,
