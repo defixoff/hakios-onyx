@@ -755,10 +755,10 @@ spareThread(__unused void * parameter, __unused wait_result_t result)
 		prewarmKeptPool(32ull << 10, 0, 24);
 		prewarmKeptPool(64ull << 10, 0, 128);
 		prewarmKeptPool(128ull << 10, 0, 48);
-		prewarmKeptPool(256ull << 10, 0, 128);
+		prewarmKeptPool(256ull << 10, 0, 224);
 	}
 	IOLockLock(gGPULock);
-	/* v50 P0-7: pre-warm 32 MB and 48 MB BOs at startup in the 256 MB spare pool. */
+	/* v51 P0-6: pre-warm 32 MB, 48 MB and 64 MB BOs at startup in the 256 MB spare pool. */
 	if (gSpareSizes[0].size == 0) {
 		gSpareSizes[0].size = 32ull << 20;
 		gSpareSizes[0].last = mach_absolute_time();
@@ -768,6 +768,11 @@ spareThread(__unused void * parameter, __unused wait_result_t result)
 		gSpareSizes[1].size = 48ull << 20;
 		gSpareSizes[1].last = mach_absolute_time();
 		gSpareSizes[1].asked = 1;
+	}
+	if (gSpareSizes[2].size == 0) {
+		gSpareSizes[2].size = 64ull << 20;
+		gSpareSizes[2].last = mach_absolute_time();
+		gSpareSizes[2].asked = 1;
 	}
 	for (;;) {
 		uint64_t now = mach_absolute_time(), old = 0, size = 0;
