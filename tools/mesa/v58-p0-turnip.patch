@@ -1,0 +1,81 @@
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index 830b130..4caa40c 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1045,6 +1045,10 @@ struct tu_autotune::rp_history {
+ 
+          uint64_t total_draw_call_bandwidth = 0;
+          uint64_t mean_samples = mean_samples_passed.get();
++         if (mean_samples == 0 && rp_state->drawcall_count >= 5 && pass_pixel_count > 0) {
++            /* Cold-start estimate for multi-draw transition passes so new rp_keys do not default to SYSMEM. */
++            mean_samples = pass_pixel_count / 2;
++         }
+          if (rp_state->drawcall_count && mean_samples > 0.0) {
+             /* The total draw call bandwidth is estimated as the average samples (collected via tracking samples passed
+              * within the CS) multiplied by the drawcall bandwidth per sample, divided by the amount of draw calls.
+@@ -1625,6 +1629,8 @@ tu_autotune::process_batch_preempt_data(rp_entry_batch &batch)
+ struct tu_cs *
+ tu_autotune::on_submit(struct tu_cmd_buffer **cmd_buffers, uint32_t cmd_buffer_count)
+ {
++   if (!enabled || (active_config.load().is_enabled(algorithm::PREFER_GMEM) && active_batches.empty()))
++      return nullptr;
+ 
+    /* This call occurs regularly and we are single-threaded here, so we use this opportunity to process any available
+     * entries. It's also important that any entries are processed here because we always want to ensure that we've
+@@ -1867,6 +1873,38 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+       return forced("Autotuner is disabled", default_mode);
+    if (simultaneous_use)
+       return forced("VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT", default_mode);
++
++   /* v39 P0-5: Check 1-draw color LOAD_OP_LOAD -> SYSMEM BEFORE ignore_small_rp so
++    * single-draw fullscreen compositing passes don't get stuck in GMEM load+store! */
++   static uint32_t load_sysmem_draws = []() {
++      const char *env = getenv("TU_LOAD_SYSMEM_DRAWS");
++      if (env && env[0]) {
++         long v = strtol(env, nullptr, 10);
++         if (v >= 0 && v <= 16)
++            return static_cast<uint32_t>(v);
++      }
++      return 1u;
++   }();
++   if (config.is_enabled(algorithm::PREFER_GMEM) && load_sysmem_draws > 0 &&
++       rp_state->drawcall_count > 0 && rp_state->drawcall_count <= load_sysmem_draws &&
++       pass->subpass_count == 1 && !pass->has_fdm && !pass->has_msrtss &&
++       !rp_state->sysmem_single_prim_mode &&
++       !rp_state->input_attachment_read_barrier &&
++       !rp_state->read_only_input_attachments) {
++      bool any_load_c = false, has_msaa_or_ds = false;
++      for (uint32_t ai = 0; ai < pass->attachment_count; ai++) {
++         const struct tu_render_pass_attachment *att = &pass->attachments[ai];
++         if (att->samples > 1 || att->will_be_resolved || vk_format_is_depth_or_stencil(att->format)) {
++            has_msaa_or_ds = true;
++            break;
++         }
++         if (att->gmem && att->load)
++            any_load_c = true;
++      }
++      if (any_load_c && !has_msaa_or_ds)
++         return forced("v58 P0-4: 1-draw color LOAD_OP_LOAD (no DS/MSAA) -> SYSMEM", render_mode::SYSMEM);
++   }
++
+    if (ignore_small_rp)
+       return forced("Too few draws to tune", default_mode);
+ 
+@@ -1879,7 +1917,16 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    bool can_early_return = !config.test(mod_flag::PREEMPT_OPTIMIZE);
+    const char *early_return_reason = nullptr;
+    auto early_return_mode = [&]() -> std::optional<render_mode> {
+-      if (config.test(mod_flag::BIG_GMEM) && rp_state->drawcall_count >= 10) {
++      static uint32_t big_gmem_draws = []() {
++         const char *env = getenv("TU_BIG_GMEM_DRAWS");
++         if (env && env[0]) {
++            long v = strtol(env, nullptr, 10);
++            if (v >= 2 && v <= 100)
++               return static_cast<uint32_t>(v);
++         }
++         return 6u;
++      }();
++      if (config.test(mod_flag::BIG_GMEM) && rp_state->drawcall_count >= big_gmem_draws) {
+          early_return_reason = "TU_AUTOTUNE_FLAGS=big_gmem";
+          return render_mode::GMEM;
+       }

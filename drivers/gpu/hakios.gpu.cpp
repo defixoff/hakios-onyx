@@ -611,8 +611,8 @@ static TUNABLE(uint32_t, gGPUSurfCache, "gpu_surf_cache", 1);
 #define GPU_SPARES              (GPU_SPARE_SIZES * GPU_SPARE_EACH)
 #define GPU_SPARE_FROM          (64ull << 10)
 #define GPU_SPARE_TO            (64ull << 20)
-#define GPU_SPARE_BYTES         (256ull << 20)
-#define GPU_SPARE_SECONDS       240u
+#define GPU_SPARE_BYTES         (320ull << 20)
+#define GPU_SPARE_SECONDS       600u
 #define GPU_SPARE_RUN           64u             /* pages mapped per lock acquisition */
 static TUNABLE(uint32_t, gGPUSpare, "gpu_spare", 1);
 static TUNABLE(uint32_t, gGPUFairMs, "gpu_fair_ms", 8);
@@ -772,7 +772,7 @@ spareThread(__unused void * parameter, __unused wait_result_t result)
 	if (gSpareSizes[2].size == 0) {
 		gSpareSizes[2].size = 64ull << 20;
 		gSpareSizes[2].last = mach_absolute_time();
-		gSpareSizes[2].asked = 1;
+		gSpareSizes[2].asked = 2;
 	}
 	for (;;) {
 		uint64_t now = mach_absolute_time(), old = 0, size = 0;
